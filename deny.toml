@@ -1,14 +1,21 @@
 # cargo-deny's baseline (issue #14): the same philosophy as
-# .cargo/audit.toml, where the accepted advisories are explained. By
-# default cargo-deny skips unmaintained and unsound warnings in indirect
-# dependencies (cargo audit covers those), so only chrono, which we use
-# directly, is listed here. Licenses are the allow-list of normal
+# .cargo/audit.toml, where the accepted advisories are explained.
+# cargo-deny fails on unmaintained crates anywhere in the tree, so those
+# are listed here too: prune both files together. By default it skips
+# unsound warnings in indirect dependencies (cargo audit covers those),
+# so heapless's aren't. Licenses are the allow-list of normal
 # permissive OSS; duplicate major versions warn without failing, so the
 # drift stays visible without gating the lock.
 
 [advisories]
 version = 2
 ignore = [
+    "RUSTSEC-2024-0436", # paste (transitive of wry/tao, x11)
+    "RUSTSEC-2026-0206", # rustybuzz (gpui's text shaping)
+    "RUSTSEC-2026-0192", # ttf-parser (rustybuzz's dependency)
+    "RUSTSEC-2026-0371", # zbus_names (zbus, the Linux portal client)
+    "RUSTSEC-2026-0370", # zvariant (zbus, the Linux portal client)
+    "RUSTSEC-2026-0372", # zvariant_derive (zbus, the Linux portal client)
     "RUSTSEC-2026-0543", # chrono (gpui-pre's clock, frozen; baselined Nov 19 2026)
 ]
 
