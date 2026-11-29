@@ -22,7 +22,7 @@ use crate::hints;
 use crate::nip::nip78;
 use crate::nip40;
 use crate::outbox;
-use crate::pool::{INDEXERS, Pool};
+use crate::pool::Pool;
 use crate::relay_latency;
 use crate::secrets;
 use crate::seen;
@@ -35,6 +35,8 @@ use zeroize::Zeroizing;
 // The Core handle's methods, split by surface (review Nov 27 2026: one
 // 10k-line file was the slowest thing in the crate to review). Each
 // child holds one `impl Core` block; shared helpers stay here.
+mod drafts;
+pub use drafts::PrivateRelayList;
 mod feed;
 mod lists;
 mod login;
@@ -190,6 +192,9 @@ pub enum FeedEvent {
     Parents(std::collections::HashMap<String, ParentNote>),
     /// Poll tallies: (option id, count) over each voter's latest ballot.
     PollVotes(Vec<(String, u32)>),
+    /// The user's own ballots: poll id and the options they picked, for
+    /// the asked polls they have voted in.
+    OwnBallots(Vec<(EventId, Vec<String>)>),
     /// NIP-75 zap-goal progress: the goal's raised total in msat (the
     /// receipts' bolt11-authoritative amounts, summed).
     GoalMsat(EventId, u64),
@@ -694,10 +699,14 @@ pub enum Live {
     Post,
     /// NIP-78 app-data sync landed (login): remote prefs won — re-read.
     PrefsSynced,
+    /// The drafts changed: saved, synced or decrypted (D127).
+    Drafts,
     /// Engagement on a viewport note arrived live (WS2, viewport.rs): the
     /// event is already in the store (the SDK saves on receive) — the open
     /// feed re-reads its state and repaints.
     Engagement,
+    /// The user voted in this poll; the ballot is in the store.
+    Voted(EventId),
 }
 
 /// A reply's parent, for the timeline context whisper: author + a plain
@@ -982,11 +991,15 @@ pub struct Core {
     /// Own reposts (NIP-18 kind 6/16) — same shape as own_liked.
     own_reposted: Mutex<HashSet<EventId>>,
     own_bookmarked: Mutex<HashSet<EventId>>,
-    /// Synced composer drafts (D38): NIP-78 kind 30078 d="satori/drafts",
-    /// the array nip44-encrypted — text + reply/quote context (ids; the
-    /// full events live in the store) + the attachment imetas (v1.4; the
-    /// blobs are on Blossom).
-    own_drafts: Mutex<Vec<DraftEntry>>,
+    /// The signed-in account's drafts, mirrored to disk (D127).
+    own_drafts: Mutex<drafts::DraftStash>,
+    /// One draft sync at a time (D125), so a slow signer can't reorder
+    /// them.
+    draft_sync: tokio::sync::Mutex<()>,
+    /// One write of the drafts file at a time.
+    draft_disk: Mutex<()>,
+    /// The session a draft retry is waiting in.
+    draft_retry: Mutex<Option<u64>>,
     /// Muted authors (pubkey hex) — NIP-51 kind:10000, content encrypted.
     muted: Mutex<HashSet<PublicKey>>,
     /// Own zaps: note id (hex) → zapped. The ledger (zaps.json) is the
@@ -1102,7 +1115,10 @@ impl Core {
             own_liked: Mutex::new(HashSet::new()),
             own_reposted: Mutex::new(HashSet::new()),
             own_bookmarked: Mutex::new(HashSet::new()),
-            own_drafts: Mutex::new(Vec::new()),
+            own_drafts: Mutex::new(drafts::DraftStash::default()),
+            draft_sync: tokio::sync::Mutex::new(()),
+            draft_disk: Mutex::new(()),
+            draft_retry: Mutex::new(None),
             muted: Mutex::new(HashSet::new()),
             own_zapped: Mutex::new(HashSet::new()),
             payto_asked: Mutex::new(HashSet::new()),
@@ -1220,10 +1236,7 @@ impl Core {
                     continue;
                 }
                 eprintln!("[core] list refresher: {} stale list(s)", stale.len());
-                let fallback: Vec<String> = crate::pool::INDEXERS
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
+                let fallback: Vec<String> = crate::pool::indexers();
                 for chunk in crate::outbox::chunk(
                     &stale.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
                     200,
@@ -1307,6 +1320,20 @@ impl Core {
     /// failure reason (shown on the login page — silent resume failures are
     /// how users get lost). The bunker signer is rebuilt from the transport
     /// secret without user interaction.
+    /// Change the session's state for `active`'s account, or `Err` if that
+    /// account is no longer signed in (D130). Work that outlives an
+    /// account switch must not fill the next account's lists: they are
+    /// merged into what it publishes. `f` runs under the session lock,
+    /// and teardown takes the session before it clears them, so nothing
+    /// lands in between. `f` may lock the own-list mirrors; nothing may
+    /// lock the session while holding one of those.
+    fn with_session<R>(&self, active: &Active, f: impl FnOnce(&mut Active) -> R) -> Result<R> {
+        match self.active.lock().as_mut() {
+            Some(now) if now.me == active.me => Ok(f(now)),
+            _ => Err(LoginError::Resume("the session ended".into())),
+        }
+    }
+
     /// Shared session teardown (sign_out + logout): shut the bunker
     /// transport down FIRST (zombie kind-24133 subscriptions = phantom
     /// approval prompts in the user's bunker app once the session is
@@ -1343,7 +1370,9 @@ impl Core {
         self.own_liked.lock().clear();
         self.own_reposted.lock().clear();
         self.own_bookmarked.lock().clear();
-        self.own_drafts.lock().clear();
+        // Drafts no relay has yet must be on disk before they're forgotten.
+        self.flush_drafts();
+        self.own_drafts.lock().reset();
         self.own_zapped.lock().clear();
         self.muted.lock().clear();
         // The WoT graph + dedup exemptions are per-session identity
@@ -2056,15 +2085,9 @@ async fn sync_app_data(
     let _ = live.send(Live::PrefsSynced);
 }
 
-/// One synced composer draft (D38): the buffer text plus its context —
-/// reply parent / quoted note as IDS (the full events live in the store).
-/// The array rides NIP-78 kind 30078 d="satori/drafts", nip44-encrypted;
-/// the (reply, quote) pair is the composer slot (top-level = both None).
-///
-/// Entries imported from the web app's NIP-37 kind 31234 wraps (v1.1)
-/// carry `id` (the wrap's d) — Satori's own slot entries have none, and
-/// a close-sync never clobbers an id-marked entry; opening or deleting
-/// one converts it (the empty-content wrap republish, NIP-37's delete).
+/// One entry of the old synced drafts list (D38; NIP-78 kind 30078
+/// d="satori/drafts"), read only to import it (D127). `id` marks an entry
+/// taken from a NIP-37 wrap, or one D125 set aside.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DraftEntry {
     pub text: String,
@@ -2096,13 +2119,6 @@ pub struct DraftEntry {
 /// serde skip predicate: omit `photo_post` when false (the legacy shape).
 fn is_false(b: &bool) -> bool {
     !*b
-}
-
-impl DraftEntry {
-    /// Which composer slot this draft belongs to.
-    pub fn matches(&self, reply_to: Option<&str>, quote: Option<&str>) -> bool {
-        self.reply_to.as_deref() == reply_to && self.quote.as_deref() == quote
-    }
 }
 
 /// One NIP-51 named list (kind 30000, D38's Lists tab): the d tag IS the
@@ -2479,7 +2495,6 @@ mod tests {
         let legacy: DraftEntry = serde_json::from_str(r#"{"text":"old","at":7}"#).unwrap();
         assert!(legacy.attachments.is_empty());
         assert!(!legacy.photo_post, "absent = a note draft");
-        assert!(legacy.matches(None, None));
 
         // The photo_post flag (issue #3 WS1): false is omitted (the legacy
         // shape stays byte-stable), true round-trips.
@@ -3347,8 +3362,6 @@ mod tests {
         // counts fetch filters on.
         let a_val = pic_comment
             .tags
-            .clone()
-            .to_vec()
             .iter()
             .find(|t| t.as_slice().first().map(String::as_str) == Some("a"))
             .map(|t| t.as_slice()[1].to_string())

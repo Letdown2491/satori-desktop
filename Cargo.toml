@@ -19,9 +19,11 @@ gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 # 1.5 GB store pulled a large read: the cold first feed page took
 # 1.5-3.9 s, 0.18 s with NO_READ_AHEAD (one flag in
 # src/store/lmdb/mod.rs from_builder). D121 adds the background copy's
-# hooks: Lmdb::last_txn_id / copy_compact_to (heed's compacting copy) and
-# NostrLmdb's write log (start_journal/stop_journal; save_event, delete
-# and wipe append a line while it runs). Re-port when bumping nostr-lmdb.
+# hooks: Lmdb::copy_compact_to (heed's compacting copy) and NostrLmdb's
+# write log (start_journal/stop_journal; save_event, delete and wipe
+# append a line while it runs). D130 adds finish_copy_of (same events,
+# deletion records carried over) and stops indexing follow lists' tags
+# (new_index). Re-port when bumping nostr-lmdb.
 nostr-lmdb = { path = "vendor/nostr-lmdb" }
 # D72 (Nov 2026): gpui-video-player 0.1.3 rejects caps framerate 0/1 —
 # exactly what GIF-to-MP4 converters emit (nostr.build, 21media) — so

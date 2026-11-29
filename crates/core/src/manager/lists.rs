@@ -79,8 +79,6 @@ impl Core {
             {
                 let Some(d) = ev
                     .tags
-                    .clone()
-                    .to_vec()
                     .iter()
                     .find(|t| t.kind() == "d")
                     .and_then(|t| t.content().map(str::to_string))

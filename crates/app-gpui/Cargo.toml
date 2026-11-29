@@ -28,8 +28,8 @@ depends = "$auto"
 recommends = "gstreamer1-plugins-good, gstreamer1-libav"
 extended-description = """\
 A quiet Nostr client with a GPU-rendered UI and a local-first event
-store: a follows-driven timeline, threads, reactions, zaps, reposts,
-and direct messages, all served from an LMDB cache on your disk and
+store: a follows-driven timeline, threads, reactions, zaps, reposts
+and polls, all served from an LMDB cache on your disk and
 kept fresh by one live subscription. Inline video plays through
 GStreamer, click to play; keys stay in your secret store; relays are
 yours to pick (NIP-65)."""

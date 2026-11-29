@@ -16,12 +16,10 @@ pub const APP_ID: &str = "io.github.Letdown2491.satori";
 pub mod files {
     pub const SESSION: &str = "session.json";
     pub const PREFS: &str = "prefs.json";
-    pub const DRAFTS: &str = "drafts.json";
     pub const HOLDS: &str = "holds.json";
     pub const SCHEDULED: &str = "scheduled.json";
     pub const FILTERS: &str = "filters.json";
     pub const READ_STATE: &str = "read-state.json";
-    pub const DM_READ: &str = "dm-read.json";
     pub const RELAYS_CACHE: &str = "relays-cache.json";
     pub const SEEN_RELAYS: &str = "seen-relays.json";
     pub const SEEN_EVENT: &str = "seen-event.json";
@@ -66,6 +64,36 @@ pub fn data_dir() -> PathBuf {
         .or_else(|| home().map(|h| h.join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("satori")
+}
+
+/// Make the data dir readable by this user only, for existing installs
+/// too (D130). The store and older files inside were created with the
+/// system's default permissions. Best effort: a symlinked data dir is left
+/// alone, and a failure never stops startup.
+pub fn secure_data_dir() {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = data_dir();
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    make_private(&dir, 0o700);
+    make_private(&dir.join("satori.log"), 0o600);
+}
+
+fn make_private(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Never through a link, and never wait on a pipe.
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    if let Ok(file) = opened
+        && let Ok(meta) = file.metadata()
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+    }
 }
 
 /// LMDB event store directory (the projection source of truth).
@@ -121,4 +149,41 @@ pub fn prefs() -> Option<std::sync::Arc<serde_json::Value>> {
 /// Parent of the data dir (for mkdir before files exist).
 pub fn data_dir_parent() -> Option<PathBuf> {
     data_dir().parent().map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_data_dir_is_private_and_links_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = crate::test_env::EnvGuard::new("private-dir");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &std::path::Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let dir = data_dir();
+        let parent = mode(dir.parent().unwrap());
+        // A new install.
+        let _ = std::fs::remove_dir_all(&dir);
+        secure_data_dir();
+        assert_eq!(mode(&dir), 0o700);
+        // An existing one.
+        let log = dir.join("satori.log");
+        std::fs::write(&log, "old").unwrap();
+        set(&log, 0o644);
+        set(&dir, 0o755);
+        secure_data_dir();
+        assert_eq!((mode(&dir), mode(&log)), (0o700, 0o600));
+        assert_eq!(mode(dir.parent().unwrap()), parent);
+
+        let target = dir.join("target");
+        std::fs::write(&target, "").unwrap();
+        set(&target, 0o644);
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        secure_data_dir();
+        assert_eq!(mode(&target), 0o644);
+    }
 }

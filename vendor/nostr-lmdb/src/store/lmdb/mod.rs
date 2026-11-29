@@ -308,11 +308,45 @@ impl Lmdb {
         Ok(self.env.read_txn()?)
     }
 
-    /// Satori patch (D121): the id of the last committed write
-    /// transaction, for the quit-time copy's "nothing was written while
-    /// copying" check.
-    pub(crate) fn last_txn_id(&self) -> usize {
-        self.env.info().last_txn_id
+    /// Satori patch (D130): finish a replayed copy of `source`. Takes
+    /// over its deletion records (the replay can't recreate one whose
+    /// target was saved and deleted while the copy ran), then says
+    /// whether both hold exactly the same events. Nothing is written if
+    /// they don't. Reads index keys only, not the events.
+    pub(crate) fn finish_copy_of(&self, source: &Lmdb) -> Result<bool, StoreError> {
+        let from = source.read_txn()?;
+        let mut txn = self.write_txn()?;
+        if self.events.len(&txn)? != source.events.len(&from)? {
+            return Ok(false);
+        }
+        {
+            let mut ours = self.ci_index.iter(&txn)?;
+            let mut theirs = source.ci_index.iter(&from)?;
+            loop {
+                match (ours.next().transpose()?, theirs.next().transpose()?) {
+                    (None, None) => break,
+                    (Some((a, _)), Some((b, _))) if a == b => {}
+                    _ => return Ok(false),
+                }
+            }
+        }
+        self.deleted_ids.clear(&mut txn)?;
+        for record in source.deleted_ids.iter(&from)? {
+            let (id, ()) = record?;
+            self.deleted_ids.put(&mut txn, id, &())?;
+        }
+        self.deleted_coordinates.clear(&mut txn)?;
+        for record in source.deleted_coordinates.iter(&from)? {
+            let (coordinate, when) = record?;
+            self.deleted_coordinates.put(&mut txn, coordinate, &when)?;
+        }
+        self.vanished_public_keys.clear(&mut txn)?;
+        for record in source.vanished_public_keys.iter(&from)? {
+            let (key, ()) = record?;
+            self.vanished_public_keys.put(&mut txn, key, &())?;
+        }
+        txn.commit()?;
+        Ok(true)
     }
 
     /// Satori patch (D121): LMDB's native compacting copy (free pages
@@ -345,8 +379,21 @@ impl Lmdb {
         self.events.put(txn, event.id, event.encode_flatbuf(fbb))?;
 
         // Index event
-        let index: EventIndexKeys = EventIndexKeys::new(event);
-        self.index_event(txn, index)
+        self.index_event(txn, Self::new_index(event))
+    }
+
+    /// Satori patch (D130): the index entries for a new event. Follow
+    /// lists (kind 3) get none for their tags: that was three entries per
+    /// followed key, all over the file, so saving one list wrote 20 MB or
+    /// more. Filters on a kind 3's tags find nothing. Removing still uses
+    /// every key, so entries from before this patch go with their list.
+    fn new_index(event: DatabaseEvent<'_>) -> EventIndexKeys {
+        let is_follow_list = event.kind == 3;
+        let mut index = EventIndexKeys::new(event);
+        if is_follow_list {
+            index.tags.clear();
+        }
+        index
     }
 
     fn index_event(&self, txn: &mut RwTxn, index: EventIndexKeys) -> Result<(), StoreError> {
@@ -437,8 +484,7 @@ impl Lmdb {
             // Decode event
             if let Ok(event) = DatabaseEvent::from_flatbuf(event) {
                 // Build indexes
-                let index: EventIndexKeys = EventIndexKeys::new(event);
-                indexes.push(index);
+                indexes.push(Self::new_index(event));
             }
         }
 

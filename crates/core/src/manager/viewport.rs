@@ -189,9 +189,7 @@ impl Core {
                                 // the render state — flip them live.
                                 if Some(event.pubkey) == this.pubkey() {
                                     let target = event
-                                        .tags
-                                        .clone()
-                                        .event_ids()
+                                        .tags.event_ids()
                                         .next()
                                         ;
                                     if let Some(target) = target {
@@ -666,7 +664,7 @@ impl Core {
             // The bell wears the notification tier (D109): what the page
             // would move to the receipts strip must not light the dot
             // first. The page re-judges on open; this only keeps quiet.
-            let sig = if event.tags.clone().public_keys().any(|pk| pk == me) {
+            let sig = if event.tags.public_keys().any(|pk| pk == me) {
                 (!super::bell_holds(&event)).then_some(Live::Mention)
             } else {
                 Some(Live::Post)

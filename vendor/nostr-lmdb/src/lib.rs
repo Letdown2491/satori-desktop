@@ -205,9 +205,11 @@ impl NostrLmdb {
         }
     }
 
-    /// Satori patch (D121): id of the last committed write transaction.
-    pub async fn last_txn_id(&self) -> Result<usize, Error> {
-        Ok(self.db.last_txn_id().await?)
+    /// Satori patch (D130): take over `source`'s deletion records, if
+    /// both hold exactly the same events. `false` (nothing written) if
+    /// they don't: this copy is missing something.
+    pub async fn finish_copy_of(&self, source: &NostrLmdb) -> Result<bool, Error> {
+        Ok(self.db.finish_copy_of(&source.db).await?)
     }
 
     /// Satori patch (D121): compacting copy of the environment into a new

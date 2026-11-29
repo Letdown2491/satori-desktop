@@ -19,11 +19,11 @@ use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, Profile, PublishEvent};
 
 use super::{
-    composer::{Composer, Draft, Surface},
+    composer::{Composer, Surface},
     content,
     drafts::DraftsView,
     edit_profile::EditProfileView,
-    feed::Feed,
+    feed::{Browse, Feed},
     lists::ListsView,
     nav::Nav,
     network::NetworkView,
@@ -47,7 +47,7 @@ impl Pane {
     /// urls still pinned by another surface ride on.
     fn release_media(&self, cx: &mut Context<Shell>) {
         let id = match self {
-            Pane::Feed(e) | Pane::Articles(e) | Pane::Hashtag(e) | Pane::Bookmarks(e) => {
+            Pane::Feed(e) | Pane::Browse(e) | Pane::Hashtag(e) | Pane::Bookmarks(e) => {
                 e.entity_id()
             }
             Pane::Thread(e) => e.entity_id(),
@@ -71,8 +71,8 @@ impl Pane {
 #[derive(Clone)]
 pub enum Pane {
     Feed(Entity<Feed>),
-    /// The articles shelf — a second Feed entity in articles mode.
-    Articles(Entity<Feed>),
+    /// A Browse page — a second Feed entity, one type of post.
+    Browse(Entity<Feed>),
     /// A hashtag timeline — a third Feed entity in hashtag mode (Phase 2 §4.2).
     Hashtag(Entity<Feed>),
     Thread(Entity<ThreadView>),
@@ -116,11 +116,22 @@ const COL_MAX_W: f32 = 960.0;
 /// each stacked pane pins its own notes, quotes and engagement maps
 /// for the session; deep nav must not ratchet. Past the cap the
 /// OLDEST drill drops (media released with it). The drop is an
-/// eviction, not a navigation: back()'s pop semantics (composer
-/// draft stash, edit-profile refresh) don't run — a trail deep
+/// eviction, not a navigation: back()'s pop semantics (the
+/// edit-profile refresh) don't run, though a composer still saves its
+/// draft (D127) — a trail deep
 /// enough to hit this means twelve panes were left unattended. The
 /// base feed (single-pane stack[0]) never drops.
 const PANE_CAP: usize = 12;
+
+/// A Browse page's icon: the menu's and its column's.
+fn browse_glyph(which: Browse, color: u32) -> AnyElement {
+    match which {
+        Browse::Articles => icons::article_icon(color).into_any_element(),
+        Browse::Photos => icons::photo_icon(color).into_any_element(),
+        Browse::Videos => icons::film_icon(color).into_any_element(),
+        Browse::Polls => icons::poll_icon(color).into_any_element(),
+    }
+}
 
 /// The stream kinds a column can pin (D68): the ambient surfaces, the
 /// hashtag stream (phase 2, pinned from the hashtag drill's title row),
@@ -133,7 +144,7 @@ const PANE_CAP: usize = 12;
 #[derive(Clone, PartialEq)]
 enum ColumnKind {
     Feed,
-    Articles,
+    Browse(Browse),
     Notifications,
     Search,
     Hashtag(String),
@@ -145,7 +156,7 @@ impl ColumnKind {
     fn label(&self) -> SharedString {
         match self {
             ColumnKind::Feed => "Home".into(),
-            ColumnKind::Articles => "Articles".into(),
+            ColumnKind::Browse(which) => which.label().into(),
             ColumnKind::Notifications => "Notifications".into(),
             ColumnKind::Search => "Search".into(),
             ColumnKind::Hashtag(tag) => format!("#{tag}").into(),
@@ -160,7 +171,7 @@ impl ColumnKind {
     fn icon(&self, color: u32) -> AnyElement {
         match self {
             ColumnKind::Feed => icons::stream_icon(color).into_any_element(),
-            ColumnKind::Articles => icons::article_icon(color).into_any_element(),
+            ColumnKind::Browse(which) => browse_glyph(*which, color),
             ColumnKind::Notifications => icons::bell_icon(color).into_any_element(),
             ColumnKind::Search => icons::search_icon(color).into_any_element(),
             ColumnKind::Hashtag(_) => icons::hash_icon(color).into_any_element(),
@@ -173,7 +184,7 @@ impl ColumnKind {
     fn key(&self) -> &'static str {
         match self {
             ColumnKind::Feed => "feed",
-            ColumnKind::Articles => "articles",
+            ColumnKind::Browse(which) => which.key(),
             ColumnKind::Notifications => "notifications",
             ColumnKind::Search => "search",
             ColumnKind::Hashtag(_) => "hashtag",
@@ -195,9 +206,12 @@ impl ColumnKind {
 
     /// The fixed kinds, menu order — the add-column menu walks this and
     /// offers the ones not already pinned (hashtag pins elsewhere).
-    const ALL: [ColumnKind; 4] = [
+    const ALL: [ColumnKind; 7] = [
         ColumnKind::Feed,
-        ColumnKind::Articles,
+        ColumnKind::Browse(Browse::Articles),
+        ColumnKind::Browse(Browse::Photos),
+        ColumnKind::Browse(Browse::Videos),
+        ColumnKind::Browse(Browse::Polls),
         ColumnKind::Notifications,
         ColumnKind::Search,
     ];
@@ -324,6 +338,8 @@ pub struct Shell {
     /// second signs out, any close disarms (a fat-finger next to
     /// Network must not cost a re-login).
     me_menu: bool,
+    /// The Browse menu is open.
+    browse_menu: bool,
     me_signout_armed: bool,
     /// The column a drag is over right now (phase 2 reorder cue): its
     /// header lights vermilion; cleared on drop.
@@ -371,6 +387,7 @@ impl Shell {
             focused_col: 0,
             add_menu: false,
             me_menu: false,
+            browse_menu: false,
             me_signout_armed: false,
             reorder_over: None,
             row_scroll: ScrollHandle::new(),
@@ -486,9 +503,8 @@ impl Shell {
             Nav::OpenEditProfile(me) => this.open_edit_profile(*me, cx),
             Nav::OpenHashtag(tag) => this.open_hashtag(tag.clone(), cx),
             Nav::OpenReply(ev) => this.open_reply_sheet(ev.clone(), cx),
-            Nav::OpenDraft(text, attachments, reply, quote) => this.open_draft(
-                text,
-                attachments.clone(),
+            Nav::OpenDraft(handle, reply, quote) => this.open_draft(
+                *handle,
                 reply.as_deref().cloned(),
                 quote.as_deref().cloned(),
                 cx,
@@ -560,12 +576,28 @@ impl Shell {
         self.push_drill(Pane::EditProfile(view), cx);
     }
 
-    /// The articles shelf: a second feed entity, kind 30023 from the same
-    /// follows. It stacks on the timeline (back returns to it).
-    fn open_articles(&mut self, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| Feed::articles(self.core.clone(), cx));
+    /// A Browse page (the menu, or `a` for Articles): its column in
+    /// columns mode (from `a`), else a pane. The one already up goes back to the
+    /// top, and another one is replaced, so switching doesn't stack.
+    fn open_browse(&mut self, which: Browse, cx: &mut Context<Self>) {
+        self.browse_menu = false;
+        cx.notify();
+        if self.columns_on {
+            self.ensure_column(ColumnKind::Browse(which), cx);
+            return;
+        }
+        if let Some(Pane::Browse(view)) = self.stack.last() {
+            if view.read(cx).browsing() == Some(which) {
+                self.pane_to_top(cx);
+                return;
+            }
+            if let Some(old) = self.stack.pop() {
+                old.release_media(cx);
+            }
+        }
+        let view = cx.new(|cx| Feed::browse(self.core.clone(), which, cx));
         self.subscribe_nav(&view, cx);
-        self.push_drill(Pane::Articles(view), cx);
+        self.push_drill(Pane::Browse(view), cx);
     }
 
     /// The Bookmarks page (D38): the merged own set (private 10003 +
@@ -597,20 +629,27 @@ impl Shell {
         self.push_drill(Pane::Network(view), cx);
     }
 
-    /// Reopen a synced draft (D38): the composer with its context back, the
-    /// buffer prefilled over any stash restore.
+    /// Open a draft (D127): the composer with its context back, saving to
+    /// the same draft from here.
     fn open_draft(
         &mut self,
-        text: &str,
-        attachments: Vec<Vec<String>>,
+        handle: u64,
         reply: Option<Event>,
         quote: Option<Event>,
         cx: &mut Context<Self>,
     ) {
-        self.open_composer(reply, quote, cx);
-        if let Some(Pane::Composer(c)) = self.stack.last().cloned() {
-            c.update(cx, |composer, cx| composer.prefill(text, attachments, cx));
+        let mut opened = false;
+        let view = cx.new(|cx| {
+            let mut composer = Composer::new(self.core.clone(), reply, quote, cx);
+            opened = composer.open_draft(handle, cx);
+            composer
+        });
+        // Gone meanwhile (deleted on another device): stay on the list.
+        if !opened {
+            return;
         }
+        self.subscribe_nav(&view, cx);
+        self.push_drill(Pane::Composer(view), cx);
     }
 
     /// The hashtag timeline: a Feed entity in hashtag mode — a #tag tap in
@@ -686,15 +725,30 @@ impl Shell {
 
     /// Settings' sign-out row: clear the session + secrets, then hand the
     /// window back to the login doors (Root swaps on SignedOut).
+    /// Save every open composer: once signed out there's no account to
+    /// save to.
+    fn save_open_composers(&self, cx: &mut Context<Self>) {
+        let open = self.stack.iter().filter_map(|pane| match pane {
+            Pane::Composer(c) => Some(c),
+            _ => None,
+        });
+        for c in open.chain(&self.reply_overlay) {
+            c.update(cx, |c, cx| c.save_before_sign_out(cx));
+        }
+    }
+
     fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.save_open_composers(cx);
         self.core.sign_out();
         cx.emit(ShellEvent::SignedOut);
     }
 
-    /// Close the me menu and disarm its sign-out row (D101): every
+    /// Close the sidebar's menus (only one is ever open) and disarm the
+    /// me menu's sign-out row (D101): every
     /// close path goes through here, so a menu reopened after a
     /// near-miss never presents an armed "Really sign out?".
     fn close_me_menu(&mut self) {
+        self.browse_menu = false;
         self.me_menu = false;
         self.me_signout_armed = false;
     }
@@ -745,7 +799,7 @@ impl Shell {
     /// the stream variants a column can hold.
     fn subscribe_pane(&mut self, pane: &Pane, cx: &mut Context<Self>) {
         match pane {
-            Pane::Feed(v) | Pane::Articles(v) | Pane::Hashtag(v) => self.subscribe_nav(v, cx),
+            Pane::Feed(v) | Pane::Browse(v) | Pane::Hashtag(v) => self.subscribe_nav(v, cx),
             Pane::Notifications(v) => self.subscribe_nav(v, cx),
             Pane::Search(v) => self.subscribe_nav(v, cx),
             Pane::Wire(v) => self.subscribe_nav(v, cx),
@@ -770,7 +824,7 @@ impl Shell {
     }
 
     /// Enter the workspace: unwind the drill stack with its earned pop
-    /// semantics (composer draft stash, edit-profile refresh), release
+    /// semantics (the edit-profile refresh), release
     /// the base pane's media pins, then rebuild the columns — the
     /// persisted layout first (phase 2), the Home+Notifications seed
     /// once if nothing is saved. The stack drains EMPTY in columns mode
@@ -798,7 +852,7 @@ impl Shell {
                 // any saved layout exists; the user's own arrangement (any
                 // column set, any order) persists and wins from then on.
                 self.pin_column(ColumnKind::Feed, cx);
-                self.pin_column(ColumnKind::Articles, cx);
+                self.pin_column(ColumnKind::Browse(Browse::Articles), cx);
                 self.pin_column(ColumnKind::Notifications, cx);
             }
         }
@@ -905,8 +959,8 @@ impl Shell {
     fn build_pane(&self, kind: &ColumnKind, cx: &mut Context<Self>) -> Pane {
         match kind {
             ColumnKind::Feed => Pane::Feed(cx.new(|cx| Feed::new(self.core.clone(), cx))),
-            ColumnKind::Articles => {
-                Pane::Articles(cx.new(|cx| Feed::articles(self.core.clone(), cx)))
+            ColumnKind::Browse(which) => {
+                Pane::Browse(cx.new(|cx| Feed::browse(self.core.clone(), *which, cx)))
             }
             // NOTE: the constructor advances the seen marker — a restored
             // notifications column opens quiet at launch (the pre-launch
@@ -941,7 +995,6 @@ impl Shell {
     ) -> Option<Column> {
         let kind = match (pref.kind.as_str(), pref.tag.as_deref()) {
             ("feed", _) => ColumnKind::Feed,
-            ("articles", _) => ColumnKind::Articles,
             ("notifications", _) => ColumnKind::Notifications,
             ("search", _) => ColumnKind::Search,
             ("hashtag", Some(tag)) => ColumnKind::Hashtag(tag.to_string()),
@@ -961,7 +1014,7 @@ impl Shell {
                 }
                 ColumnKind::Relay(url.to_string())
             }
-            _ => return None,
+            (key, _) => ColumnKind::Browse(Browse::from_key(key)?),
         };
         Some(Column {
             pane: self.build_pane(&kind, cx),
@@ -1092,7 +1145,7 @@ impl Shell {
     /// affordance; j/k's cursor lives in the pane).
     fn column_to_top(&self, i: usize, cx: &mut Context<Self>) {
         match self.columns.get(i).map(|c| &c.pane) {
-            Some(Pane::Feed(v)) | Some(Pane::Articles(v)) | Some(Pane::Hashtag(v)) => {
+            Some(Pane::Feed(v)) | Some(Pane::Browse(v)) | Some(Pane::Hashtag(v)) => {
                 v.update(cx, |feed, _| feed.scroll_top());
             }
             Some(Pane::Notifications(v)) => {
@@ -1382,7 +1435,7 @@ impl Shell {
         // The workspace up: the cursor steps the FOCUSED column's feed.
         if self.workspace_up() {
             match self.focused_stream().cloned() {
-                Some(Pane::Feed(view)) | Some(Pane::Articles(view)) | Some(Pane::Hashtag(view)) => {
+                Some(Pane::Feed(view)) | Some(Pane::Browse(view)) | Some(Pane::Hashtag(view)) => {
                     view.update(cx, |feed, _| feed.key_nav(delta));
                 }
                 _ => {}
@@ -1390,7 +1443,7 @@ impl Shell {
             return;
         }
         match self.stack.last().cloned() {
-            Some(Pane::Feed(view)) | Some(Pane::Articles(view)) | Some(Pane::Hashtag(view)) => {
+            Some(Pane::Feed(view)) | Some(Pane::Browse(view)) | Some(Pane::Hashtag(view)) => {
                 view.update(cx, |feed, _| feed.key_nav(delta));
             }
             _ => {}
@@ -1404,7 +1457,7 @@ impl Shell {
         // The workspace up: the FOCUSED column's carousel steps.
         if self.workspace_up() {
             match self.focused_stream().cloned() {
-                Some(Pane::Feed(view)) | Some(Pane::Articles(view)) | Some(Pane::Hashtag(view)) => {
+                Some(Pane::Feed(view)) | Some(Pane::Browse(view)) | Some(Pane::Hashtag(view)) => {
                     view.update(cx, |feed, cx| {
                         feed.carousel_nav(delta, cx);
                     });
@@ -1414,7 +1467,7 @@ impl Shell {
             return;
         }
         match self.stack.last().cloned() {
-            Some(Pane::Feed(view)) | Some(Pane::Articles(view)) | Some(Pane::Hashtag(view)) => {
+            Some(Pane::Feed(view)) | Some(Pane::Browse(view)) | Some(Pane::Hashtag(view)) => {
                 view.update(cx, |feed, cx| {
                     feed.carousel_nav(delta, cx);
                 });
@@ -1479,7 +1532,7 @@ impl Shell {
         }
         // The me menu owns Esc while it's up (the catcher owns clicks) —
         // in either view mode, before anything pops.
-        if self.me_menu {
+        if self.me_menu || self.browse_menu {
             self.close_me_menu();
             cx.notify();
             return;
@@ -1497,23 +1550,7 @@ impl Shell {
         // pops (back to the workspace); single-pane mode keeps the base
         // pane (len 1 is home, nothing to pop).
         if self.stack.len() > 1 || self.columns_on {
-            // Closing a composer stashes the top-level buffer (composer.rs:288);
-            // reply composers leave the draft untouched (`draft_candidate`).
-            if let Some(Pane::Composer(c)) = self.stack.last()
-                && let Some(stash) = c.read(cx).draft_candidate(cx)
-            {
-                cx.default_global::<Draft>().0 = Some(stash);
-            }
-            // D38: the SYNCED draft (NIP-78 kind 30078) — every compose
-            // syncs its buffer on close (replies/quotes keyed; an empty
-            // buffer clears the slot). Fire and forget: the outbox retries
-            // the publish, a failed save leaves the slot intact, and the
-            // session global above still covers the instant reopen.
-            if let Some(Pane::Composer(c)) = self.stack.last()
-                && let Some((reply, quote, text, attachments)) = c.read(cx).draft_sync_candidate(cx)
-            {
-                let _ = self.core.save_draft(reply, quote, text, attachments, false);
-            }
+            // A closing composer saves its own draft (D127, `close_draft`).
             // D38: closing the edit form — a save may have landed a fresh
             // kind 0 while it was up. Refresh the rail's own-profile copy
             // and the profile pane underneath from the store (the profiles
@@ -1550,7 +1587,7 @@ impl Shell {
     fn title(&self, cx: &App) -> SharedString {
         match self.stack.last() {
             Some(Pane::Feed(_)) => "Feed".into(),
-            Some(Pane::Articles(_)) => "Articles".into(),
+            Some(Pane::Browse(f)) => f.read(cx).header().into(),
             Some(Pane::Bookmarks(_)) => "Bookmarks".into(),
             Some(Pane::Drafts(_)) => "Drafts".into(),
             Some(Pane::Lists(_)) => "Lists".into(),
@@ -1604,7 +1641,7 @@ enum Spot {
     /// profile; a visit to someone else's profile doesn't tick it.
     Profile,
     Feed,
-    Articles,
+    Browse,
     Search,
     Notif,
     Compose,
@@ -1618,7 +1655,7 @@ impl Shell {
         if self.workspace_up() {
             return match self.focused_stream() {
                 Some(Pane::Feed(_)) => Some(Spot::Feed),
-                Some(Pane::Articles(_)) => Some(Spot::Articles),
+                Some(Pane::Browse(_)) => Some(Spot::Browse),
                 Some(Pane::Search(_)) => Some(Spot::Search),
                 Some(Pane::Notifications(_)) => Some(Spot::Notif),
                 _ => None,
@@ -1626,7 +1663,7 @@ impl Shell {
         }
         match self.stack.last() {
             Some(Pane::Feed(_)) => Some(Spot::Feed),
-            Some(Pane::Articles(_)) => Some(Spot::Articles),
+            Some(Pane::Browse(_)) => Some(Spot::Browse),
             Some(Pane::Search(_)) => Some(Spot::Search),
             Some(Pane::Notifications(_)) => Some(Spot::Notif),
             Some(Pane::Composer(_)) => Some(Spot::Compose),
@@ -1639,7 +1676,7 @@ impl Shell {
     }
 
     /// Home: back to the feed, unstacking whatever depth we're at (back()
-    /// handles each pop, including the composer draft stash). In columns
+    /// handles each pop). In columns
     /// mode home is the workspace — every drill pops off.
     fn go_home(&mut self, cx: &mut Context<Self>) {
         if self.columns_on {
@@ -1658,10 +1695,9 @@ impl Shell {
     /// pane switches; Nav::PaneDeep is only the repaint signal).
     fn pane_deep(pane: &Pane, cx: &Context<Self>) -> bool {
         match pane {
-            Pane::Feed(view)
-            | Pane::Articles(view)
-            | Pane::Hashtag(view)
-            | Pane::Bookmarks(view) => view.read(cx).deep,
+            Pane::Feed(view) | Pane::Browse(view) | Pane::Hashtag(view) | Pane::Bookmarks(view) => {
+                view.read(cx).deep
+            }
             Pane::Notifications(view) => view.read(cx).deep,
             // The profile pane's notes list is an embedded feed; the view
             // mirrors the child's flag (PaneDeep forwarding).
@@ -1681,7 +1717,7 @@ impl Shell {
         }
         match self.stack.last().cloned() {
             Some(Pane::Feed(view))
-            | Some(Pane::Articles(view))
+            | Some(Pane::Browse(view))
             | Some(Pane::Hashtag(view))
             | Some(Pane::Bookmarks(view)) => {
                 view.update(cx, |feed, _| feed.scroll_top());
@@ -1772,6 +1808,7 @@ impl Shell {
                     // swallowed the toggle there — D80 owner report).
                     // Re-click with the menu open closes it: the catcher
                     // occludes, so the toggle never double-fires.
+                    shell.browse_menu = false;
                     shell.me_menu = !shell.me_menu;
                     shell.me_signout_armed = false;
                     cx.notify();
@@ -1798,18 +1835,19 @@ impl Shell {
                     }),
                 ))
             })
-            .when(!self.rail_hides(&ColumnKind::Articles), |d| {
+            // Browse: a menu of post types. Not in columns mode, where
+            // the + menu offers the same pages as columns (D131).
+            .when(!self.columns_on, |d| {
                 d.child(self.rail_button(
-                    "rail-articles",
-                    "Articles",
-                    icons::article_icon(ink(active == Some(Spot::Articles))),
-                    active == Some(Spot::Articles),
+                    "rail-browse",
+                    "Browse",
+                    icons::browse_icon(ink(self.browse_menu || active == Some(Spot::Browse))),
+                    active == Some(Spot::Browse),
                     cx.listener(move |shell, _, _, cx| {
-                        if shell.columns_on {
-                            shell.ensure_column(ColumnKind::Articles, cx);
-                        } else if shell.active_spot(cx) != Some(Spot::Articles) {
-                            shell.open_articles(cx);
-                        }
+                        let open = !shell.browse_menu;
+                        shell.close_me_menu();
+                        shell.browse_menu = open;
+                        cx.notify();
                     }),
                 ))
             })
@@ -2211,11 +2249,7 @@ impl Render for Shell {
                         shell.carousel_nav(1, cx);
                     }
                     if ev.keystroke.key == "a" {
-                        if shell.columns_on {
-                            shell.ensure_column(ColumnKind::Articles, cx);
-                        } else {
-                            shell.open_articles(cx);
-                        }
+                        shell.open_browse(Browse::Articles, cx);
                     }
                     // No GTK accel — same CSD story: the header Settings seal
                     // needs a keyboard way in.
@@ -2305,7 +2339,7 @@ impl Shell {
                     && matches!(
                         pane,
                         Pane::Feed(_)
-                            | Pane::Articles(_)
+                            | Pane::Browse(_)
                             | Pane::Hashtag(_)
                             | Pane::Bookmarks(_)
                             | Pane::Notifications(_)
@@ -2318,6 +2352,7 @@ impl Shell {
             // root-level anchor can't know (the root row centers the
             // rail+content group).
             .when(self.me_menu, |d| d.child(self.me_menu_card(cx)))
+            .when(self.browse_menu, |d| d.child(self.browse_menu_card(cx)))
     }
 
     /// The columns workspace (D68): the pinned streams side by side, each
@@ -2642,6 +2677,9 @@ impl Shell {
             }),
         ));
         let mut card = div()
+            // Keeps row clicks from the catcher too: it would close the
+            // menu and disarm sign-out right after the first click.
+            .occlude()
             .absolute()
             // Anchored under the rail's avatar slot: the menu mounts inside
             // the CONTENT wrapper (pane_column / workspace — whichever mode
@@ -2724,10 +2762,14 @@ impl Shell {
                 .border_color(rgb(theme::hairline())),
         );
         card = card.child(Self::me_row(
-            if self.me_signout_armed {
-                "Really sign out?"
-            } else {
-                "Sign out"
+            match (self.me_signout_armed, self.core.unsynced_drafts()) {
+                (false, _) => "Sign out",
+                (true, 0) => "Really sign out?",
+                // They stay in this account's file, and sync after the
+                // next sign-in here.
+                (true, _) => {
+                    "Some drafts haven't synced. They'll stay on this computer. Really sign out?"
+                }
             },
             "me-signout",
             theme::vermilion(),
@@ -2737,6 +2779,9 @@ impl Shell {
                     shell.me_signout_armed = false;
                     shell.sign_out(cx);
                 } else {
+                    // Counted in the warning, and given a chance to sync.
+                    shell.save_open_composers(cx);
+                    shell.core.push_drafts();
                     shell.me_signout_armed = true;
                     cx.notify();
                 }
@@ -2744,6 +2789,61 @@ impl Shell {
         ));
         layer = layer.child(card);
         layer
+    }
+
+    /// The Browse menu, beside its sidebar button: the me menu's catcher
+    /// and card, with an icon per row. The page that's up is marked.
+    fn browse_menu_card(&self, cx: &mut Context<Self>) -> Div {
+        let current = match self.stack.last() {
+            Some(Pane::Browse(view)) => view.read(cx).browsing(),
+            _ => None,
+        };
+        // Level with the button: below the avatar and Feed. Columns mode
+        // has no Browse button (see `rail`).
+        let top = 109.0;
+        let mut card = div()
+            .absolute()
+            .top(px(top))
+            .left(px(12.0))
+            .w(px(160.0))
+            .rounded(px(theme::R_EMBED))
+            .border_1()
+            .border_color(rgb(theme::hairline()))
+            .bg(rgb(theme::washi()))
+            .py(px(4.0));
+        for which in Browse::ALL {
+            let color = if current == Some(which) {
+                theme::vermilion()
+            } else {
+                theme::ink()
+            };
+            card = card.child(
+                div()
+                    .id(which.key())
+                    .a11y_tab(which.label(), current == Some(which))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .text_size(px(theme::T_UI))
+                    .text_color(rgb(color))
+                    .hover(|s| s.bg(rgb(theme::hairline())))
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.open_browse(which, cx)))
+                    .child(browse_glyph(which, color))
+                    .child(which.label()),
+            );
+        }
+        let catcher = div()
+            .id("browse-menu-catcher")
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.close_me_menu();
+                cx.notify();
+            }));
+        div().absolute().inset_0().child(catcher).child(card)
     }
 
     /// One me-menu row: text only (the + menu carries the icon duty; the
@@ -2832,7 +2932,7 @@ impl Shell {
     fn pane_element(pane: &Pane) -> AnyElement {
         match pane {
             Pane::Feed(view) => view.clone().into_any_element(),
-            Pane::Articles(view) => view.clone().into_any_element(),
+            Pane::Browse(view) => view.clone().into_any_element(),
             Pane::Bookmarks(view) => view.clone().into_any_element(),
             Pane::Drafts(view) => view.clone().into_any_element(),
             Pane::Lists(view) => view.clone().into_any_element(),

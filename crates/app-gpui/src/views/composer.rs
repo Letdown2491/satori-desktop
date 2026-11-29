@@ -4,20 +4,25 @@
 //! attachments upload through `blossom_upload` one by one, then the note goes
 //! out via `post_note` (text/reply), `post_picture` (kind 20 with imetas),
 //! or `post_video` (NIP-71 kind 22, #18), pops on Held — the countdown toast
-//! lives in the shell. Draft semantics
-//! match the GTK composer: a top-level compose restores whatever was stashed,
-//! and closing with un-published text stashes it again (replies get neither).
+//! lives in the shell.
+//!
+//! Drafts (D127): compose starts blank, with a line to resume the newest
+//! draft that fits. Changes are saved on this computer every couple of
+//! seconds and sync when the composer closes, however it closes. A draft
+//! goes only when its post is out (or safely scheduled), or when its
+//! emptied composer is closed.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::a11y::A11y;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Global, Render,
-    ScrollHandle, SharedString, Window, actions, div, img, prelude::*, px, relative, rgb,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Render, ScrollHandle,
+    SharedString, Window, actions, div, img, prelude::*, px, relative, rgb,
 };
 use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, FeedRx, PostKind, Profile, PublishEvent, PublishRx};
+use satori_core::nip::nip37::{Form, Shape};
 
 use super::{
     content,
@@ -35,54 +40,6 @@ pub fn bind_composer_keys(cx: &mut gpui::App) {
     cx.bind_keys([gpui::KeyBinding::new("ctrl-enter", Publish, Some("Input"))]);
 }
 
-/// The stashed top-level draft (composer.rs's DRAFT thread-local, session
-/// scope like the web app's note.ts saveDraft — one draft at a time).
-/// v1.4: the stash carries the uploaded attachment imetas too, so the
-/// instant reopen restores the gallery, not just the words.
-#[derive(Default)]
-pub struct Draft(pub Option<SessionDraft>);
-impl Global for Draft {}
-
-/// What a session-stashed draft holds (v1.4: buffer + ready imetas; the
-/// 0.4 pass adds the other tabs' fields — an Esc mid-essay keeps the
-/// essay). One draft at a time: the newest close wins.
-#[derive(Default)]
-pub struct SessionDraft {
-    pub text: String,
-    pub attachments: Vec<Vec<String>>,
-    /// The tab the draft was typed in — the restore reopens there.
-    pub tab: Tab,
-    /// Photo title, or the article's NIP-23 fields.
-    pub title: String,
-    pub summary: String,
-    pub cover: String,
-    pub topics: String,
-    /// The poll's form.
-    pub question: String,
-    pub options: Vec<String>,
-    pub multi: bool,
-}
-
-impl SessionDraft {
-    /// The restore gate: the stash must hold something typed (the take
-    /// spends it either way — an empty stash IS the clear).
-    fn restorable(self) -> Option<Self> {
-        let nonempty = !self.text.trim().is_empty()
-            || !self.title.trim().is_empty()
-            || !self.summary.trim().is_empty()
-            || !self.cover.trim().is_empty()
-            || !self.topics.trim().is_empty()
-            || !self.question.trim().is_empty()
-            || self.options.iter().any(|o| !o.trim().is_empty())
-            || !self.attachments.is_empty();
-        nonempty.then_some(self)
-    }
-}
-
-fn draft_take(cx: &mut App) -> Option<SessionDraft> {
-    cx.default_global::<Draft>().0.take()
-}
-
 /// A poll option input: one paragraph (Enter inert, pasted breaks fold) —
 /// a choice is a line of text, and its value rides a tag verbatim.
 fn new_poll_option(cx: &mut App) -> Entity<Input> {
@@ -91,9 +48,24 @@ fn new_poll_option(cx: &mut App) -> Entity<Input> {
     e
 }
 
-/// The synced-draft candidate: (reply parent, quote id, buffer, the ready
-/// attachment imetas) — save_draft's arguments, basically.
-pub type DraftCandidate = (Option<EventId>, Option<EventId>, String, Vec<Vec<String>>);
+/// How often an open composer saves its changes on this computer.
+const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a draft can become `new` without dropping anything: a Note
+/// turned Photo keeps its words, an article turned Note loses its title.
+fn carries(old: &Form, new: &Form) -> bool {
+    let kept = |old: &str, new: &str| old.trim().is_empty() || old == new;
+    kept(&old.text, &new.text)
+        && kept(&old.title, &new.title)
+        && kept(&old.summary, &new.summary)
+        && kept(&old.image, &new.image)
+        && kept(&old.identifier, &new.identifier)
+        && (old.topics.is_empty() || old.topics == new.topics)
+        && (old.options.iter().all(|o| o.trim().is_empty()) || old.options == new.options)
+        && (old.imetas.is_empty() || old.imetas == new.imetas)
+        && (old.mentions.is_empty() || old.mentions == new.mentions)
+        && (old.context.is_empty() || old.context == new.context)
+}
 
 struct Attachment {
     /// Stable within the composer — an upload completion finds its tile
@@ -230,6 +202,18 @@ fn est_lines(text: &str, width: f32) -> f32 {
 pub struct Composer {
     core: Arc<Core>,
     input: Entity<Input>,
+    /// The saved draft behind each tab. A tab switch carries its draft
+    /// along only when nothing would be lost, so there can be several.
+    drafts: HashMap<Tab, u64>,
+    /// The form as last saved, loaded or switched to: only a change from
+    /// this is worth saving.
+    baseline: Form,
+    /// What this replies to and quotes, as draft tags.
+    context: (Shape, Vec<Vec<String>>),
+    /// The `d` of the article a draft continues. Empty for a new one.
+    art_identifier: String,
+    /// The draft offered while the form is untouched.
+    resume: Option<u64>,
     /// The body box's scroller: handed to the note Input (set_scroll_reveal)
     /// so caret motion reveals the caret — End in a tall article used to
     /// jump somewhere invisible.
@@ -374,93 +358,10 @@ impl Composer {
             f.update(cx, |i, _| i.single_paragraph = true);
         }
         // Poll options share the shape (a choice is one line of text).
-        let mut poll_options = (0..2).map(|_| new_poll_option(cx)).collect::<Vec<_>>();
-        let mut poll_multi = false;
+        let poll_options = (0..2).map(|_| new_poll_option(cx)).collect::<Vec<_>>();
         // D17 tripwire: the note field and the alt field are not places a
         // private key belongs — a pasted nsec is intercepted with a strip.
         input.update(cx, |i, _| i.tripwire = true);
-        // Restored attachments (stash or synced entry) build up here.
-        let mut attachments: Vec<Attachment> = Vec::new();
-        let mut restored_tab = Tab::Note;
-        // Draft restore: a top-level compose reopens with whatever was typed
-        // and closed before (composer.rs:114 — the take spends the stash).
-        // A quote compose carries the quote, so it skips the stash too.
-        // Tab-aware (0.4): an article/photo/poll close reopens on its own
-        // tab with its own fields; the note stash's shape is unchanged.
-        if reply_to.is_none()
-            && quote.is_none()
-            && let Some(stash) = draft_take(cx)
-            && let Some(restorable) = stash.restorable()
-        {
-            restored_tab = restorable.tab;
-            // Text + attachments restore for every tab but the poll (its
-            // note buffer is empty by construction — the question is the
-            // text, and it must not wipe a note slot).
-            if restorable.tab != Tab::Poll {
-                input.update(cx, |i, cx| i.set_text(&restorable.text, cx));
-                attachments = restorable
-                    .attachments
-                    .iter()
-                    .filter_map(|m| Attachment::from_imeta(m.clone()))
-                    .collect();
-            }
-            match restorable.tab {
-                Tab::Article => {
-                    art_title.update(cx, |i, cx| i.set_text(&restorable.title, cx));
-                    art_summary.update(cx, |i, cx| i.set_text(&restorable.summary, cx));
-                    art_cover.update(cx, |i, cx| i.set_text(&restorable.cover, cx));
-                    art_topics.update(cx, |i, cx| i.set_text(&restorable.topics, cx));
-                }
-                Tab::Photo | Tab::Video => {
-                    photo_title.update(cx, |i, cx| i.set_text(&restorable.title, cx));
-                }
-                Tab::Poll => {
-                    poll_question.update(cx, |i, cx| i.set_text(&restorable.question, cx));
-                    poll_options = restorable
-                        .options
-                        .iter()
-                        .map(|o| {
-                            let e = new_poll_option(cx);
-                            e.update(cx, |i, cx| i.set_text(o, cx));
-                            e
-                        })
-                        .collect();
-                    poll_multi = restorable.multi;
-                }
-                Tab::Note => {}
-            }
-        } else if reply_to.is_none() && quote.is_none() {
-            // D38: no session stash — the synced one (NIP-78 kind 30078)
-            // survives restarts; the take spends it (a close without a send
-            // saves it right back). The newest top-level entry wins — that
-            // includes the web app's imported wraps (id-marked, v1.1).
-            let synced = core
-                .own_draft_list()
-                .into_iter()
-                .filter(|d| d.matches(None, None))
-                .max_by_key(|d| d.at);
-            if let Some(d) = synced.filter(|d| !d.text.trim().is_empty()) {
-                // Fire and forget: the publish rides the outbox; a failed
-                // save leaves the slot intact (the next close re-syncs).
-                match d.id {
-                    // An import converts: the wrap dies (NIP-37's delete)
-                    // and the text becomes the composer's — its close saves
-                    // a Satori slot entry.
-                    Some(id) => {
-                        let _ = core.drop_draft(id);
-                    }
-                    None => {
-                        let _ = core.save_draft(None, None, String::new(), Vec::new(), false);
-                    }
-                }
-                input.update(cx, |i, cx| i.set_text(&d.text, cx));
-                attachments = d
-                    .attachments
-                    .iter()
-                    .filter_map(|m| Attachment::from_imeta(m.clone()))
-                    .collect();
-            }
-        }
         // @-mention detection: watch the buffer, find an active `@token`.
         cx.observe(&input, |this, _input, cx| this.detect_mention(cx))
             .detach();
@@ -502,21 +403,21 @@ impl Composer {
             this.gifs_query_changed(cx);
         })
         .detach();
-        // Restored attachments get real ids too (the upload chain only
-        // ever targets fresh picks, but the invariant stays simple: ids
-        // are unique within a composer).
-        for (i, a) in attachments.iter_mut().enumerate() {
-            a.id = i as u64;
-        }
-        Self {
+        let context = core.draft_context(reply_to.as_ref(), quote.as_ref());
+        let mut this = Self {
             core,
             input,
             body_scroll,
-            tab: restored_tab,
+            tab: Tab::Note,
+            drafts: HashMap::new(),
+            baseline: Form::default(),
+            context,
+            art_identifier: String::new(),
+            resume: None,
             photo_title,
             poll_question,
             poll_options,
-            poll_multi,
+            poll_multi: false,
             art_title,
             art_summary,
             art_cover,
@@ -529,8 +430,8 @@ impl Composer {
             reply_to,
             surface: Surface::Page,
             quote,
-            next_att: attachments.len() as u64,
-            attachments,
+            next_att: 0,
+            attachments: Vec::new(),
             gifs_open: false,
             gifs_query,
             gifs: vec![],
@@ -554,7 +455,29 @@ impl Composer {
             preview_profiles: HashMap::new(),
             esc_arm: None,
             focus,
-        }
+        };
+        this.baseline = this.form(cx);
+        this.resume = this.find_resume();
+        // Every way a composer can go: Esc, Back, a closed reply sheet, a
+        // pane dropped from a full stack.
+        cx.on_release(|this, cx| this.close_draft(cx)).detach();
+        // Quitting isn't closing: an emptied draft is left as it was.
+        cx.on_app_quit(|this, cx| {
+            this.save_draft(cx);
+            this.core.flush_drafts();
+            async {}
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTOSAVE).await;
+                if this.update(cx, |this, cx| this.save_draft(cx)).is_err() {
+                    break; // closed
+                }
+            }
+        })
+        .detach();
+        this
     }
 
     fn pick_attachments(&mut self, cx: &mut Context<Self>) {
@@ -1226,7 +1149,7 @@ impl Composer {
         self.status.clear();
         let reply = self.reply_to.clone();
         let quote = self.quote.clone();
-        let mentions = std::mem::take(&mut self.mentions);
+        let mentions = self.mentions.clone();
         // Pending uploads keep the schedule from sealing, same as an
         // instant post — the imetas must be final before signing.
         if self.attachments.iter().any(|a| a.imeta.is_none()) {
@@ -1248,8 +1171,7 @@ impl Composer {
             PostKind::Note,
             at,
         );
-        cx.spawn(async move |this, cx| Self::pump_schedule(this, rx, cx).await)
-            .detach();
+        self.track_schedule(rx, cx);
     }
 
     /// The pending scheduled notes (soonest first), the "Scheduled"
@@ -1286,11 +1208,24 @@ impl Composer {
         cx.notify();
     }
 
-    /// Switch tabs (note / poll): buffers keep their text; the mention
+    /// Switch tabs: buffers keep their text; the mention
     /// strip belongs to the note buffer.
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        if self.tab != tab {
+        if self.tab != tab && !self.posting {
+            self.save_draft(cx);
+            let (from, old) = (self.tab, self.form(cx));
             self.tab = tab;
+            let new = self.form(cx);
+            // The draft follows the switch if it stays whole. If not it
+            // stays as it is, and a change here starts another.
+            if !self.drafts.contains_key(&tab)
+                && carries(&old, &new)
+                && let Some(handle) = self.drafts.remove(&from)
+            {
+                self.drafts.insert(tab, handle);
+            } else {
+                self.baseline = new;
+            }
             self.suggest.clear();
             self.mention_token = None;
             self.mention_scanned = None;
@@ -1307,79 +1242,104 @@ impl Composer {
         let _ = this.update(cx, |_this, cx| cx.emit(Nav::Pop));
     }
 
-    /// The publish pump every instant tab shares (poll, article, photo,
-    /// video): Held pops the pane NOW (publish.ts: the composer closes
-    /// and a toast floats the countdown over the feed; the pump dies with
-    /// the pane and core finishes the window regardless — the shell's
-    /// subscribe_hold toast carries Undo and the outcome), Undone/Failed
-    /// settle back into the pane with a word, Committed pops. The note
-    /// tab keeps its hand-rolled pump — its Held/Committed arms spend the
-    /// D38 synced draft slot before popping, so it can't share this
-    /// shape. `fail_word` is the pane's verdict prefix (the poll's
-    /// "failed", the rest's "couldn't post").
-    async fn pump_publish(
-        this: gpui::WeakEntity<Self>,
+    /// Follow a publish to its end, for every tab. Held pops the pane NOW
+    /// (publish.ts: the composer closes and the shell's toast floats the
+    /// countdown and Undo), but this keeps listening: the draft goes only
+    /// when the post is out. Undone or Failed keeps it. `fail_word` is the
+    /// pane's verdict prefix (the poll's "failed", the rest's "couldn't
+    /// post").
+    fn track_publish(
+        &mut self,
         mut rx: PublishRx,
-        cx: &mut gpui::AsyncApp,
         fail_word: &'static str,
+        cx: &mut Context<Self>,
     ) {
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                PublishEvent::Held { .. } => {
-                    Self::settled(&this, cx);
-                    return;
+        let (core, draft) = (self.core.clone(), self.keep_draft(cx));
+        cx.spawn(async move |this, cx| {
+            let mut held = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    PublishEvent::Held { .. } => {
+                        held = true;
+                        Self::settled(&this, cx);
+                    }
+                    PublishEvent::Committed { .. } => {
+                        if let Some(draft) = draft {
+                            core.remove_draft(draft);
+                        }
+                        if !held {
+                            Self::settled(&this, cx);
+                        }
+                        return;
+                    }
+                    PublishEvent::Undone { .. } => {
+                        core.push_drafts();
+                        let _ = this.update(cx, |this, cx| {
+                            this.posting = false;
+                            this.status = "undone, nothing was sent".into();
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    PublishEvent::Failed { error, .. } => {
+                        core.push_drafts();
+                        let _ = this.update(cx, |this, cx| {
+                            this.posting = false;
+                            this.status = format!("{fail_word}: {error}");
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    _ => {}
                 }
-                PublishEvent::Undone { .. } => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.posting = false;
-                        this.status = "undone, nothing was sent".into();
-                        cx.notify();
-                    });
-                    return;
-                }
-                PublishEvent::Committed { .. } => {
-                    Self::settled(&this, cx);
-                    return;
-                }
-                PublishEvent::Failed { error, .. } => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.posting = false;
-                        this.status = format!("{fail_word}: {error}");
-                        cx.notify();
-                    });
-                    return;
-                }
-                _ => {}
             }
-        }
+            if !held {
+                Self::unanswered(&this, cx);
+            }
+        })
+        .detach();
     }
 
-    /// The schedule pump every scheduled tab shares (note, article,
-    /// photo, video): one receipt — Scheduled pops the pane (the sweep
-    /// owns the event from here), Failed settles back with a word.
-    async fn pump_schedule(
-        this: gpui::WeakEntity<Self>,
+    /// The work ended without saying how: give the composer back. It may
+    /// have gone out, so don't invite a second send.
+    fn unanswered(this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
+        let _ = this.update(cx, |this, cx| {
+            this.posting = false;
+            this.status = "no answer. check whether it went out before trying again".into();
+            cx.notify();
+        });
+    }
+
+    /// Follow a schedule, for every tab that has one: one receipt.
+    /// Scheduled pops the pane (the post is on disk, the sweep owns it, so
+    /// the draft goes); Failed settles back with a word.
+    fn track_schedule(
+        &mut self,
         mut rx: tokio::sync::mpsc::UnboundedReceiver<satori_core::manager::ScheduleEvent>,
-        cx: &mut gpui::AsyncApp,
+        cx: &mut Context<Self>,
     ) {
-        if let Some(ev) = rx.recv().await {
-            match ev {
-                satori_core::manager::ScheduleEvent::Scheduled { .. } => {
-                    Self::settled(&this, cx);
+        let (core, draft) = (self.core.clone(), self.keep_draft(cx));
+        cx.spawn(async move |this, cx| match rx.recv().await {
+            Some(satori_core::manager::ScheduleEvent::Scheduled { .. }) => {
+                if let Some(draft) = draft {
+                    core.remove_draft(draft);
                 }
-                satori_core::manager::ScheduleEvent::Failed { error } => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.posting = false;
-                        this.status = format!("couldn't schedule: {error}");
-                        cx.notify();
-                    });
-                }
+                Self::settled(&this, cx);
             }
-        }
+            Some(satori_core::manager::ScheduleEvent::Failed { error }) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.posting = false;
+                    this.status = format!("couldn't schedule: {error}");
+                    cx.notify();
+                });
+            }
+            None => Self::unanswered(&this, cx),
+        })
+        .detach();
     }
 
     /// The poll publish: question + at least two options (NIP-88).
-    /// No attachments, no mentions, no draft — v1 keeps the surface small.
+    /// No attachments, no mentions — v1 keeps the surface small.
     fn post_poll(&mut self, cx: &mut Context<Self>) {
         let question = self.poll_question.read(cx).content.trim().to_string();
         let options: Vec<String> = self
@@ -1398,8 +1358,7 @@ impl Composer {
         cx.notify();
         let core = self.core.clone();
         let rx = core.post_poll(question, options, self.poll_multi, None);
-        cx.spawn(async move |this, cx| Self::pump_publish(this, rx, cx, "failed").await)
-            .detach();
+        self.track_publish(rx, "failed", cx);
     }
 
     /// The article fields off the inputs (the body is the note buffer).
@@ -1435,7 +1394,8 @@ impl Composer {
                 .filter(|t| !t.is_empty())
                 .collect(),
             body: self.input.read(cx).content.clone(),
-            identifier: String::new(), // fresh publishes mint a random d
+            // Empty for a new article: the publish mints a random d.
+            identifier: self.art_identifier.clone(),
         }
     }
 
@@ -1450,8 +1410,7 @@ impl Composer {
     }
 
     /// The article publish (NIP-23): pump mirrors the poll's — Held pops
-    /// the pane (the toast carries Undo), the rest report in place. No
-    /// synced draft (v1) — nothing to spend on a commit.
+    /// the pane (the toast carries Undo), the rest report in place.
     fn post_article(&mut self, cx: &mut Context<Self>) {
         if !self.article_valid(cx) {
             return;
@@ -1462,8 +1421,7 @@ impl Composer {
         let core = self.core.clone();
         let draft = self.article_draft(cx);
         let rx = core.post_article(draft);
-        cx.spawn(async move |this, cx| Self::pump_publish(this, rx, cx, "couldn't post").await)
-            .detach();
+        self.track_publish(rx, "couldn't post", cx);
     }
 
     /// The scheduled article: sign-at-compose (core schedule_article), the
@@ -1489,8 +1447,7 @@ impl Composer {
         let draft = self.article_draft(cx);
         let core = self.core.clone();
         let rx = core.schedule_article(draft, at);
-        cx.spawn(async move |this, cx| Self::pump_schedule(this, rx, cx).await)
-            .detach();
+        self.track_schedule(rx, cx);
     }
 
     /// The cover's Blossom upload: pick one image, the blob URL lands in
@@ -1528,8 +1485,7 @@ impl Composer {
         let caption = self.input.read(cx).content.trim().to_string();
         let imetas = self.ready_imetas();
         let rx = core.post_picture(title, caption, imetas, None);
-        cx.spawn(async move |this, cx| Self::pump_publish(this, rx, cx, "couldn't post").await)
-            .detach();
+        self.track_publish(rx, "couldn't post", cx);
     }
 
     /// The scheduled photo: schedule_note with photo_post=true — core
@@ -1581,8 +1537,7 @@ impl Composer {
             PostKind::Photo,
             at,
         );
-        cx.spawn(async move |this, cx| Self::pump_schedule(this, rx, cx).await)
-            .detach();
+        self.track_schedule(rx, cx);
     }
 
     /// The video publish (NIP-71 kind 22, issue #18): the strip is the
@@ -1618,8 +1573,7 @@ impl Composer {
         let caption = self.input.read(cx).content.trim().to_string();
         let imetas = self.ready_imetas();
         let rx = core.post_video(title, caption, imetas, None);
-        cx.spawn(async move |this, cx| Self::pump_publish(this, rx, cx, "couldn't post").await)
-            .detach();
+        self.track_publish(rx, "couldn't post", cx);
     }
 
     /// The scheduled video: schedule_note with video_post=true — core
@@ -1672,8 +1626,7 @@ impl Composer {
             PostKind::Video,
             at,
         );
-        cx.spawn(async move |this, cx| Self::pump_schedule(this, rx, cx).await)
-            .detach();
+        self.track_schedule(rx, cx);
     }
 
     fn upload_cover(&mut self, cx: &mut Context<Self>) {
@@ -1809,17 +1762,7 @@ impl Composer {
         self.status.clear();
         let reply = self.reply_to.clone();
         let quote = self.quote.clone();
-        // A top-level publish consumes the buffer: the draft is spent
-        // (composer.rs:476). If the send fails, `draft_text` re-stashes on
-        // close.
-        if reply.is_none() {
-            cx.default_global::<Draft>().0 = None;
-        }
         let core = self.core.clone();
-        let draft_key = (
-            self.reply_to.as_ref().map(|e| e.id),
-            self.quote.as_ref().map(|e| e.id),
-        );
         // v1.4: the attachments uploaded at ATTACH time — the publish
         // embeds the finished imetas. Anything still in flight keeps the
         // note unposted for the moment (the seal re-arms when the chain
@@ -1830,93 +1773,29 @@ impl Composer {
             cx.notify();
             return;
         }
-        let this_mentions = std::mem::take(&mut self.mentions);
-        let imetas: Vec<Vec<String>> = self
-            .attachments
-            .iter()
-            .filter_map(|a| a.imeta.clone())
-            .collect();
+        let mentions = self.mentions.clone();
+        let imetas = self.ready_imetas();
         cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            // Publish: a note with media IS a note (issue #3 WS1) — kind 1
-            // + imeta via post_note, signNote's semantics; the imetas ride
-            // comments (kind 1111) the same way when the root isn't a
-            // note. kind 20 (post_picture) belongs to the Photo tab (WS2),
-            // never to "a note happened to carry an attachment". Amethyst's
-            // migration rule still routes replies: kind-1 roots keep
-            // kind-1 replies + NIP-10 tags (every client reads those);
-            // every other root (articles, pictures, highlights…) goes out
-            // as a NIP-22 kind-1111 comment with scope tags.
-            let mentions = this_mentions;
-            let mut rx = if reply.as_ref().is_some_and(|r| u16::from(r.kind) != 1) {
-                let r = reply.clone().expect("checked");
-                core.comment(
-                    text,
-                    satori_core::nip::comment::CommentTarget::for_event(&r),
-                    Some(r),
-                    mentions,
-                    imetas,
-                )
-            } else {
-                core.post_note(text, reply, mentions, quote, imetas)
-            };
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    // Held → the pane pops NOW (publish.ts: the composer
-                    // closes and a toast floats the countdown over the
-                    // feed). The pump dies with the pane; core finishes the
-                    // window regardless — the shell's subscribe_hold toast
-                    // carries Undo and the outcome.
-                    PublishEvent::Held { .. } => {
-                        // D38: the synced slot is spent — the note will go
-                        // out unless undone (then the composer stays open
-                        // and a close re-saves the draft).
-                        let _ = core.save_draft(
-                            draft_key.0,
-                            draft_key.1,
-                            String::new(),
-                            Vec::new(),
-                            false,
-                        );
-                        Self::settled(&this, cx);
-                        return;
-                    }
-                    PublishEvent::Undone { .. } => {
-                        let _ = this.update(cx, |this, cx| {
-                            // Kept on the stack with a quiet word — the draft
-                            // is still there if the user wants it.
-                            this.posting = false;
-                            this.status = "undone, nothing was sent".into();
-                            cx.notify();
-                        });
-                        return;
-                    }
-                    PublishEvent::Committed { .. } => {
-                        // D38: the synced draft slot is spent with the send.
-                        let _ = core.save_draft(
-                            draft_key.0,
-                            draft_key.1,
-                            String::new(),
-                            Vec::new(),
-                            false,
-                        );
-                        Self::settled(&this, cx);
-                        return;
-                    }
-                    PublishEvent::Failed { error, .. } => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.posting = false;
-                            this.status = format!("failed: {error}");
-                            cx.notify();
-                        });
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .detach();
+        // A note with media IS a note (issue #3 WS1) — kind 1 + imeta via
+        // post_note, signNote's semantics; the imetas ride comments (kind
+        // 1111) the same way when the root isn't a note. kind 20
+        // (post_picture) belongs to the Photo tab (WS2), never to "a note
+        // happened to carry an attachment". Amethyst's migration rule
+        // still routes replies: kind-1 roots keep kind-1 replies + NIP-10
+        // tags (every client reads those); every other root (articles,
+        // pictures, highlights…) goes out as a NIP-22 kind-1111 comment
+        // with scope tags.
+        let rx = match reply {
+            Some(r) if u16::from(r.kind) != 1 => core.comment(
+                text,
+                satori_core::nip::comment::CommentTarget::for_event(&r),
+                Some(r),
+                mentions,
+                imetas,
+            ),
+            reply => core.post_note(text, reply, mentions, quote, imetas),
+        };
+        self.track_publish(rx, "failed", cx);
     }
 
     /// The composer's typed-content fingerprint — the two-step Esc's
@@ -1966,85 +1845,206 @@ impl Composer {
         typed.then(|| h.finish())
     }
 
-    /// The two-step Esc's first press: save exactly what a close would
-    /// (the session stash AND the synced slot — the close path repeats
-    /// both, idempotent), then say so and hold the pane.
+    /// The two-step Esc's first press: save on this computer, say whether
+    /// that worked, and hold the pane.
     fn stash_now(&mut self, cx: &mut Context<Self>) {
-        if let Some(stash) = self.draft_candidate(cx) {
-            cx.default_global::<Draft>().0 = Some(stash);
-        }
-        if let Some((reply, quote, text, imetas)) = self.draft_sync_candidate(cx) {
-            let _ = self.core.save_draft(reply, quote, text, imetas, false);
-        }
-        self.status = "draft saved · esc again to close".into();
-    }
-
-    /// Stash candidate, GTK close-handler semantics (composer.rs:509): the
-    /// whole form of a top-level compose that never sent — every tab now
-    /// (the two-step Esc: the first save is this). None = don't touch the
-    /// draft (replies, a send in flight, a completely empty form). v1.4:
-    /// the session stash carries the ready attachment imetas too.
-    pub fn draft_candidate(&self, cx: &App) -> Option<SessionDraft> {
-        if self.reply_to.is_some() || self.quote.is_some() || self.posting {
-            return None;
-        }
-        let stash = SessionDraft {
-            tab: self.tab,
-            text: self.input.read(cx).content.clone(),
-            attachments: self.ready_imetas(),
-            title: match self.tab {
-                Tab::Photo | Tab::Video => self.photo_title.read(cx).content.clone(),
-                Tab::Article => self.art_title.read(cx).content.clone(),
-                _ => String::new(),
-            },
-            summary: self.art_summary.read(cx).content.clone(),
-            cover: self.art_cover.read(cx).content.clone(),
-            topics: self.art_topics.read(cx).content.clone(),
-            question: self.poll_question.read(cx).content.clone(),
-            options: self
-                .poll_options
-                .iter()
-                .map(|e| e.read(cx).content.clone())
-                .collect(),
-            multi: self.poll_multi,
+        self.save_draft(cx);
+        self.status = if self.core.flush_drafts() {
+            "draft saved · esc again to close".into()
+        } else {
+            "couldn't save this draft on this computer · esc again to close anyway".into()
         };
-        // An entirely empty form keeps nothing: the note slot's
-        // close-empty-clears semantics need an empty stash to exist, but
-        // the other tabs have nothing to clear — None is honest.
-        let empty = stash.text.trim().is_empty()
-            && stash.title.trim().is_empty()
-            && stash.summary.trim().is_empty()
-            && stash.cover.trim().is_empty()
-            && stash.topics.trim().is_empty()
-            && stash.question.trim().is_empty()
-            && stash.options.iter().all(|o| o.trim().is_empty())
-            && stash.attachments.is_empty();
-        if empty && self.tab != Tab::Note {
-            return None;
-        }
-        Some(stash)
     }
 
-    /// The SYNCED draft candidate (D38): (reply parent, quote, buffer,
-    /// attachment imetas) for any compose that isn't mid-send — replies and
-    /// quotes sync keyed, not just the top-level slot. Polls don't draft
-    /// (v1 keeps their surface small — and their empty note buffer must not
-    /// wipe the top-level slot). v1.4: the imetas ride the entry (the
-    /// blobs are on Blossom since attach time).
-    pub fn draft_sync_candidate(&self, cx: &App) -> Option<DraftCandidate> {
-        // Polls don't draft (v1 keeps their surface small — and their
-        // empty note buffer must not wipe the top-level slot); the photo
-        // and article tabs join that exclusion (their buffer IS the note
-        // buffer).
-        if self.posting || self.tab != Tab::Note {
-            return None;
+    /// The current tab as a draft. Fields other tabs use stay out.
+    fn form(&self, cx: &App) -> Form {
+        let get = |e: &Entity<Input>| e.read(cx).content.to_string();
+        let form = Form {
+            text: get(&self.input),
+            imetas: self.ready_imetas(),
+            ..Form::default()
+        };
+        match self.tab {
+            Tab::Note => {
+                let (shape, context) = self.context.clone();
+                // Who the reply is to comes first, as in the post.
+                let mut mentions: Vec<PublicKey> = Vec::new();
+                for pk in self
+                    .reply_to
+                    .iter()
+                    .map(|r| r.pubkey)
+                    .chain(self.mentions.iter().copied())
+                {
+                    if !mentions.contains(&pk) {
+                        mentions.push(pk);
+                    }
+                }
+                Form {
+                    shape,
+                    context,
+                    mentions,
+                    ..form
+                }
+            }
+            Tab::Photo | Tab::Video => Form {
+                shape: if self.tab == Tab::Photo {
+                    Shape::Photo
+                } else {
+                    Shape::Video
+                },
+                title: get(&self.photo_title),
+                ..form
+            },
+            Tab::Poll => Form {
+                shape: Shape::Poll,
+                text: get(&self.poll_question),
+                options: self.poll_options.iter().map(get).collect(),
+                multi: self.poll_multi,
+                ..Form::default()
+            },
+            Tab::Article => Form {
+                shape: Shape::Article,
+                text: form.text,
+                title: get(&self.art_title),
+                summary: get(&self.art_summary),
+                image: get(&self.art_cover),
+                topics: get(&self.art_topics)
+                    .split(',')
+                    .map(|t| t.trim().trim_start_matches('#').to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect(),
+                identifier: self.art_identifier.clone(),
+                ..Form::default()
+            },
         }
-        Some((
-            self.reply_to.as_ref().map(|e| e.id),
-            self.quote.as_ref().map(|e| e.id),
-            self.input.read(cx).content.trim().to_string(),
-            self.ready_imetas(),
-        ))
+    }
+
+    /// Nothing typed or attached on this tab (an upload still running
+    /// counts as attached).
+    fn blank(&self, form: &Form) -> bool {
+        form.is_blank() && (self.tab == Tab::Poll || self.attachments.is_empty())
+    }
+
+    /// Save changes on this computer. A blank form is left alone: it may
+    /// be blank for a moment between two thoughts.
+    fn save_draft(&mut self, cx: &App) {
+        if !self.posting {
+            self.keep_draft(cx);
+        }
+    }
+
+    /// Save, even mid-send, and return this tab's draft: what a finished
+    /// publish removes.
+    fn keep_draft(&mut self, cx: &App) -> Option<u64> {
+        let form = self.form(cx);
+        let held = self.drafts.get(&self.tab).copied();
+        if self.blank(&form) || form == self.baseline {
+            return held;
+        }
+        let handle = self.core.put_draft(held, &form)?;
+        self.drafts.insert(self.tab, handle);
+        self.baseline = form;
+        Some(handle)
+    }
+
+    /// The composer is closing: discard a draft the user emptied, save
+    /// anything else, and sync. Mid-send the draft is already saved, and
+    /// `track_publish` decides.
+    pub(crate) fn close_draft(&mut self, cx: &App) {
+        if self.posting {
+            return;
+        }
+        if self.blank(&self.form(cx)) {
+            if let Some(handle) = self.drafts.remove(&self.tab) {
+                self.core.remove_draft(handle);
+            }
+        } else {
+            self.keep_draft(cx);
+        }
+        if !self.drafts.is_empty() {
+            self.core.push_drafts();
+        }
+    }
+
+    /// Signing out with this composer open: save while there's still an
+    /// account to save to.
+    pub(crate) fn save_before_sign_out(&mut self, cx: &App) {
+        self.save_draft(cx);
+    }
+
+    /// The newest draft this composer could hold: same parent, same
+    /// quote, already decrypted, and editable.
+    fn find_resume(&self) -> Option<u64> {
+        let reply = self.reply_to.as_ref().map(|r| r.id.to_hex());
+        let quote = self.quote.as_ref().map(|q| q.id);
+        self.core.draft_rows().into_iter().find_map(|row| {
+            let form = row.inner?.form().ok()?;
+            let to = form.reply().map(|r| r.value());
+            (to == reply && form.quote() == quote && !form.is_blank()).then_some(row.handle)
+        })
+    }
+
+    /// Fill the form from a draft and keep saving to it. The caller has
+    /// already resolved what it replies to and quotes. False when it's
+    /// gone, or can't be edited.
+    pub(crate) fn open_draft(&mut self, handle: u64, cx: &mut Context<Self>) -> bool {
+        let rows = self.core.draft_rows();
+        let Some(form) = rows
+            .into_iter()
+            .find(|r| r.handle == handle)
+            .and_then(|r| r.inner?.form().ok())
+        else {
+            return false;
+        };
+        self.tab = match form.shape {
+            Shape::Note | Shape::Comment => Tab::Note,
+            Shape::Photo => Tab::Photo,
+            Shape::Video => Tab::Video,
+            Shape::Poll => Tab::Poll,
+            Shape::Article => Tab::Article,
+        };
+        let set = |field: &Entity<Input>, text: &str, cx: &mut Context<Self>| {
+            field.update(cx, |i, cx| i.set_text(text, cx));
+        };
+        match self.tab {
+            Tab::Poll => {
+                set(&self.poll_question, &form.text, cx);
+                self.poll_options = (0..form.options.len().max(2))
+                    .map(|_| new_poll_option(cx))
+                    .collect();
+                for (field, text) in self.poll_options.iter().zip(&form.options) {
+                    set(field, text, cx);
+                }
+                self.poll_multi = form.multi;
+            }
+            Tab::Article => {
+                set(&self.input, &form.text, cx);
+                set(&self.art_title, &form.title, cx);
+                set(&self.art_summary, &form.summary, cx);
+                set(&self.art_cover, &form.image, cx);
+                set(&self.art_topics, &form.topics.join(", "), cx);
+                self.art_identifier = form.identifier.clone();
+            }
+            Tab::Photo | Tab::Video => {
+                set(&self.input, &form.text, cx);
+                set(&self.photo_title, &form.title, cx);
+            }
+            Tab::Note => set(&self.input, &form.text, cx),
+        }
+        self.mentions = form.mentions.clone();
+        self.attachments.clear();
+        for imeta in form.imetas {
+            if let Some(mut a) = Attachment::from_imeta(imeta) {
+                a.id = self.next_att;
+                self.next_att += 1;
+                self.attachments.push(a);
+            }
+        }
+        self.drafts.insert(self.tab, handle);
+        self.baseline = self.form(cx);
+        self.resume = None;
+        cx.notify();
+        true
     }
 
     /// The uploaded imetas, verbatim — the publish's gallery, the synced
@@ -2054,22 +2054,6 @@ impl Composer {
             .iter()
             .filter_map(|a| a.imeta.clone())
             .collect()
-    }
-
-    /// D38: fill the buffer from a reopened Drafts page draft — overwrites
-    /// whatever the session stash restored (the synced slot was spent at
-    /// tap time; the close saves whatever the user does with it).
-    /// v1.4: the entry's attachment imetas restore with it.
-    pub fn prefill(&mut self, text: &str, attachments: Vec<Vec<String>>, cx: &mut Context<Self>) {
-        self.input.update(cx, |i, cx| i.set_text(text, cx));
-        for m in attachments.into_iter() {
-            if let Some(mut a) = Attachment::from_imeta(m) {
-                a.id = self.next_att;
-                self.next_att += 1;
-                self.attachments.push(a);
-            }
-        }
-        cx.notify();
     }
 }
 
@@ -2190,6 +2174,10 @@ impl Render for Composer {
         if !cover_url.is_empty() {
             media::fetch(&self.core, cover_url.clone(), cx.entity_id(), cx);
         }
+        // Only over an untouched form: resuming fills it.
+        let resume = self
+            .resume
+            .filter(|_| !posting && self.drafts.is_empty() && self.draft_hash(cx).is_none());
         let previewing = self.previewing;
         let gifs_open = self.gifs_open;
         // The article flip: fields AND body box give way to the preview.
@@ -2362,6 +2350,27 @@ impl Render for Composer {
                                     this.set_tab(Tab::Article, cx)
                                 })),
                         ),
+                )
+            })
+            .when_some(resume, |d, handle| {
+                d.child(
+                    div()
+                        .id("resume-draft")
+                        .a11y_button("Resume draft")
+                        .cursor_pointer()
+                        .self_start()
+                        .px_1()
+                        .text_size(px(theme::T_UI))
+                        .text_color(rgb(theme::muted()))
+                        .hover(|s| s.text_color(rgb(theme::vermilion())))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.open_draft(handle, cx) {
+                                this.resume = None;
+                                this.status = "that draft is gone".into();
+                                cx.notify();
+                            }
+                        }))
+                        .child("Resume draft"),
                 )
             })
             .when_some(reply_prev, |d, (name, snippet)| {
@@ -3777,4 +3786,41 @@ fn truncate_name(name: &str) -> String {
     }
     let cut: String = name.chars().take(15).collect();
     format!("{cut}…")
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_switch_carries_a_draft_only_when_it_stays_whole() {
+        let note = Form {
+            text: "words".into(),
+            ..Form::default()
+        };
+        let photo = Form {
+            shape: Shape::Photo,
+            ..note.clone()
+        };
+        assert!(carries(&note, &photo));
+        let titled = Form {
+            title: "A title".into(),
+            ..photo
+        };
+        assert!(!carries(&titled, &note));
+        // A poll has its own question: the note's words would go.
+        let poll = Form {
+            shape: Shape::Poll,
+            options: vec![String::new(); 2],
+            ..Form::default()
+        };
+        assert!(!carries(&note, &poll));
+        assert!(carries(&poll, &note));
+        // An article a draft continues keeps its identifier.
+        let article = Form {
+            identifier: "post".into(),
+            ..note.clone()
+        };
+        assert!(!carries(&article, &note));
+    }
 }

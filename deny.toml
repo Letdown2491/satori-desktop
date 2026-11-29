@@ -1,19 +1,14 @@
-# cargo-deny's baseline (issue #14): mirror audit.toml's philosophy.
-# ONLY new advisories may fail CI; the informational unmaintained set
-# is ignored BY ID (the annotated list lives in audit.toml — prune both
-# files as upstreams resolve). Licenses are the allow-list of normal
+# cargo-deny's baseline (issue #14): the same philosophy as
+# .cargo/audit.toml, where the accepted advisories are explained. By
+# default cargo-deny skips unmaintained and unsound warnings in indirect
+# dependencies (cargo audit covers those), so only chrono, which we use
+# directly, is listed here. Licenses are the allow-list of normal
 # permissive OSS; duplicate major versions warn without failing, so the
 # drift stays visible without gating the lock.
 
 [advisories]
 version = 2
 ignore = [
-    "RUSTSEC-2024-0436", # paste (transitive of wry/tao, x11)
-    "RUSTSEC-2026-0206", # rustybuzz (gpui's text shaping)
-    "RUSTSEC-2026-0192", # ttf-parser (rustybuzz's dependency)
-    "RUSTSEC-2026-0371", # zbus_names (zbus, the Linux portal client)
-    "RUSTSEC-2026-0370", # zvariant (zbus, the Linux portal client)
-    "RUSTSEC-2026-0372", # zvariant_derive (zbus, the Linux portal client)
     "RUSTSEC-2026-0543", # chrono (gpui-pre's clock, frozen; baselined Nov 19 2026)
 ]
 
@@ -38,6 +33,10 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
+deny = [
+    # .cargo/audit.toml accepts heapless's advisories for 0.8.0 only.
+    { crate = "heapless:>=0.9.0, <0.9.4", reason = "unsound (RUSTSEC-2026-0574 to 0582)" },
+]
 
 [sources]
 unknown-registry = "deny"

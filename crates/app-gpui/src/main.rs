@@ -254,6 +254,10 @@ impl Render for Root {
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    // Before anything that could panic (D129).
+    satori_core::diag::install_crash_log();
+    // Before anything is written there (D130).
+    satori_core::config::secure_data_dir();
     // The cold-start clock (D116): every boot mark measures from here.
     satori_core::diag::boot_start();
     // The vacuum door (WS3, issue #23): an offline store rebuild, run
@@ -393,6 +397,14 @@ fn main() {
         crate::prefs::apply_text_prefs();
         cx.set_global(desktop);
         let core = Arc::new(Core::new());
+        // The last draft save may still be on its way to disk. On the app,
+        // not a view: the window's views can be gone before the quit.
+        let drafts = core.clone();
+        cx.on_app_quit(move |_| {
+            drafts.flush_drafts();
+            async {}
+        })
+        .detach();
         // The boot gate's hand-through (D100): a migrated or adopted
         // store rides into the pool as the live env, never a reopen.
         if let Some(store) = preopen.take() {

@@ -1,19 +1,33 @@
-//! The Drafts page (D38's drafts slice, D81 split out of the retired
-//! Library pane): the synced encrypted drafts (NIP-78) as rows — a tap
-//! spends the entry into the composer, the x deletes it.
+//! The Drafts page (D38, D81, D127): every draft, newest first. A tap
+//! opens one in the composer, which keeps saving to the same draft. One
+//! that can't be edited without losing something opens here instead,
+//! read-only.
 
 use gpui::{
-    AnyElement, Context, EventEmitter, Render, SharedString, Window, div, prelude::*, px, rgb,
+    AnyElement, ClipboardItem, Context, EventEmitter, Render, SharedString, Window, div,
+    prelude::*, px, rgb,
 };
-use nostr::prelude::*;
-use satori_core::manager::{Core, DraftEntry, PublishEvent};
+use satori_core::draft_box::DraftRow;
+use satori_core::manager::{Core, Live};
+use satori_core::nip::comment::Ref;
+use satori_core::nip::nip37::Form;
 use std::sync::Arc;
 
 use super::{content, nav::Nav};
+use crate::a11y::A11y;
 use crate::theme;
 
 pub(crate) struct DraftsView {
     core: Arc<Core>,
+    /// Syncing, or waiting on the signer to decrypt.
+    loading: bool,
+    /// The read-only draft shown in full.
+    shown: Option<u64>,
+    /// The draft whose context is being found, or that couldn't open,
+    /// and why.
+    note: Option<(u64, &'static str)>,
+    /// Bumped per tap: only the last one tapped opens.
+    tap: u64,
 }
 
 impl EventEmitter<Nav> for DraftsView {}
@@ -21,195 +35,315 @@ impl EventEmitter<Nav> for DraftsView {}
 impl DraftsView {
     pub(crate) fn new(core: Arc<Core>, cx: &mut Context<Self>) -> Self {
         crate::theme::watch(cx); // repaint on theme change
-        Self { core }
-    }
-
-    /// Tap a synced draft (D38): spend the slot (an imported id-marked
-    /// entry instead drops its NIP-37 wrap — the conversion moment,
-    /// v1.1), resolve the reply/quote context events best-effort, then
-    /// open the composer prefilled. The spend is OPTIMISTIC (the core's
-    /// in-memory array updates synchronously) — only the context reads
-    /// stand between the tap and the composer; the publishes ride
-    /// behind, a failed one restores the entry (the drain re-renders).
-    fn open_draft(&self, d: DraftEntry, cx: &mut Context<Self>) {
-        let reply_id = d.reply_to.as_ref().and_then(|h| EventId::from_hex(h).ok());
-        let quote_id = d.quote.as_ref().and_then(|h| EventId::from_hex(h).ok());
-        let core = self.core.clone();
-        let text = d.text.clone();
-        let attachments = d.attachments.clone();
-        cx.notify();
-        // A failed publish restored the entry — the row comes back (the
-        // composer is up either way; this keeps the page honest).
-        let mut rx = match d.id {
-            Some(id) => self.core.drop_draft(id),
-            None => self
-                .core
-                .save_draft(reply_id, quote_id, String::new(), Vec::new(), false),
-        };
+        let mut live = core.subscribe_live();
         cx.spawn(async move |this, cx| {
-            while let Some(ev) = rx.recv().await {
-                if matches!(ev, PublishEvent::Failed { .. }) {
-                    let _ = this.update(cx, |_, cx| cx.notify());
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match live.recv().await {
+                    // Lagged: one of the missed ones may have been ours.
+                    Ok(Live::Drafts) | Err(RecvError::Lagged(_)) => {
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
                 }
             }
         })
         .detach();
-        // The context reads are local-store fast; the composer opens as
-        // soon as they land (the publishes never block it).
+        let mut this = Self {
+            core,
+            loading: false,
+            shown: None,
+            note: None,
+            tap: 0,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        let mut done = self.core.refresh_drafts();
         cx.spawn(async move |this, cx| {
-            let reply = match reply_id {
-                Some(id) => {
-                    let mut rx = core.note_by_id(id);
-                    rx.recv().await.unwrap_or(None)
+            while done.recv().await.is_some() {}
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open(&mut self, row: &DraftRow, cx: &mut Context<Self>) {
+        let handle = row.handle;
+        self.tap += 1;
+        self.note = None;
+        let Some(inner) = &row.inner else {
+            self.note = Some((handle, "Waiting for your signer to decrypt this draft."));
+            self.refresh(cx);
+            return;
+        };
+        match inner.form() {
+            Ok(form) => self.open_form(handle, &form, cx),
+            Err(_) => {
+                self.shown = (self.shown != Some(handle)).then_some(handle);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Find what the draft replies to and quotes, then open the composer.
+    /// Without them it doesn't open: a reply would post as a new note.
+    fn open_form(&mut self, handle: u64, form: &Form, cx: &mut Context<Self>) {
+        let tap = self.tap;
+        let core = self.core.clone();
+        let (reply, quote) = (form.reply(), form.quote().map(Ref::Event));
+        if reply.is_some() || quote.is_some() {
+            self.note = Some((handle, "Finding the post this belongs to…"));
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let mut found = Vec::new();
+            let mut missing = false;
+            for target in [reply, quote] {
+                found.push(match target {
+                    Some(target) => {
+                        let event = core.event_by_ref(target).recv().await.flatten();
+                        missing |= event.is_none();
+                        event.map(Box::new)
+                    }
+                    None => None,
+                });
+            }
+            let quote = found.pop().flatten();
+            let reply = found.pop().flatten();
+            let _ = this.update(cx, |this, cx| {
+                if this.tap != tap {
+                    return;
                 }
-                None => None,
-            };
-            let quote = match quote_id {
-                Some(id) => {
-                    let mut rx = core.note_by_id(id);
-                    rx.recv().await.unwrap_or(None)
+                this.note = missing.then_some((
+                    handle,
+                    "Can't find the post this replies to or quotes, so it can't be opened yet. Your draft is safe.",
+                ));
+                if !missing {
+                    cx.emit(Nav::OpenDraft(handle, reply, quote));
                 }
-                None => None,
-            };
-            let _ = this.update(cx, |_this, cx| {
-                cx.emit(Nav::OpenDraft(
-                    text,
-                    attachments.clone(),
-                    reply.map(Box::new),
-                    quote.map(Box::new),
-                ))
+                cx.notify();
             });
         })
         .detach();
     }
 
-    /// Delete a synced draft from the page (the x): the spend is
-    /// optimistic — the row drops on the notify — and a failed publish
-    /// (entry restored) re-renders it back via the drain.
-    fn delete_draft(&self, d: &DraftEntry, cx: &mut Context<Self>) {
-        let reply_id = d.reply_to.as_ref().and_then(|h| EventId::from_hex(h).ok());
-        let quote_id = d.quote.as_ref().and_then(|h| EventId::from_hex(h).ok());
-        let mut rx = match d.id.clone() {
-            Some(id) => self.core.drop_draft(id),
-            None => self
-                .core
-                .save_draft(reply_id, quote_id, String::new(), Vec::new(), false),
-        };
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            while let Some(ev) = rx.recv().await {
-                if matches!(ev, PublishEvent::Failed { .. }) {
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// One draft row: context chip, the first line's snippet, the delete x.
-    fn draft_row(&self, i: usize, d: &DraftEntry, cx: &mut Context<Self>) -> AnyElement {
-        let snippet = d
-            .text
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .to_string();
-        let label = match (&d.reply_to, &d.quote) {
-            (Some(_), _) => "reply",
-            (None, Some(_)) => "quote",
+    /// One draft: its type, first line and state, then delete. Under it,
+    /// why it didn't open, or its full text when it's read-only.
+    fn draft_row(&self, row: &DraftRow, cx: &mut Context<Self>) -> AnyElement {
+        let handle = row.handle;
+        let form = row.inner.as_ref().map(|inner| inner.form());
+        let label = match (&form, row.kind) {
+            (Some(Ok(form)), _) if form.reply().is_some() => "reply",
+            (Some(Ok(form)), _) if form.quote().is_some() => "quote",
+            (_, Some(1)) => "note",
+            (_, Some(20)) => "photo",
+            (_, Some(21 | 22)) => "video",
+            (_, Some(1068)) => "poll",
+            (_, Some(1111)) => "reply",
+            (_, Some(30023)) => "article",
             _ => "draft",
         };
-        let d_tap = d.clone();
-        let d_del = d.clone();
+        let snippet = match (&row.inner, &form) {
+            (None, _) => "Encrypted".to_string(),
+            (Some(inner), form) => {
+                let text = match form {
+                    Some(Ok(form)) => form.text.as_str(),
+                    _ => inner.content.as_str(),
+                };
+                let first = text.lines().find(|l| !l.trim().is_empty());
+                inner.title().or(first).unwrap_or("No text yet").to_string()
+            }
+        };
+        let locked = match &form {
+            Some(Err(why)) => Some(why.clone()),
+            _ => None,
+        };
+        let state = match (&locked, row.synced) {
+            (Some(_), _) => Some("read-only"),
+            (None, false) => Some("not synced"),
+            _ => None,
+        };
+        let full = row
+            .inner
+            .as_ref()
+            .zip(locked)
+            .filter(|_| self.shown == Some(handle));
+        let note = self.note.filter(|(of, _)| *of == handle).map(|(_, n)| n);
+        let tapped = row.clone();
         div()
-            .id(SharedString::from(format!("draft-{i}")))
             .w_full()
+            .flex_none()
             .flex()
-            .items_center()
-            .gap_2()
-            .py_1()
-            .px_4()
+            .flex_col()
             .border_b_1()
             .border_color(rgb(theme::hairline()))
-            .hover(|s| s.bg(rgb(theme::panel())))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_draft(d_tap.clone(), cx)))
             .child(
                 div()
-                    .flex_none()
-                    .text_size(px(theme::T_SMALL))
-                    .text_color(rgb(theme::vermilion()))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(theme::T_UI))
-                    .text_color(rgb(theme::ink()))
-                    .text_ellipsis()
-                    .child(if snippet.is_empty() {
-                        "…".to_string()
-                    } else {
-                        snippet
-                    }),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("draft-del-{i}")))
-                    .flex_none()
+                    .id(SharedString::from(format!("draft-{handle}")))
+                    .a11y_button(format!("Open {label}: {snippet}"))
                     .cursor_pointer()
-                    .px_2()
-                    .text_size(px(theme::T_SMALL))
-                    .text_color(rgb(theme::muted()))
-                    .hover(|s| s.text_color(rgb(theme::err())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        // The row is tappable too — don't open the draft.
-                        cx.stop_propagation();
-                        this.delete_draft(&d_del, cx)
-                    }))
-                    .child("delete"),
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .px_4()
+                    .hover(|s| s.bg(rgb(theme::panel())))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open(&tapped, cx)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(theme::T_SMALL))
+                            .text_color(rgb(theme::vermilion()))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(theme::T_UI))
+                            .text_color(rgb(if row.inner.is_some() {
+                                theme::ink()
+                            } else {
+                                theme::muted()
+                            }))
+                            .text_ellipsis()
+                            .child(snippet),
+                    )
+                    .when_some(state, |d, state| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(theme::T_SMALL))
+                                .text_color(rgb(theme::muted()))
+                                .child(state),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("draft-del-{handle}")))
+                            .a11y_button("Delete draft")
+                            .flex_none()
+                            .cursor_pointer()
+                            .px_2()
+                            .text_size(px(theme::T_SMALL))
+                            .text_color(rgb(theme::muted()))
+                            .hover(|s| s.text_color(rgb(theme::err())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // The row is tappable too — don't open it.
+                                cx.stop_propagation();
+                                this.tap += 1;
+                                this.core.remove_draft(handle);
+                                cx.notify();
+                            }))
+                            .child("delete"),
+                    ),
             )
+            .when_some(note, |d, note| d.child(whisper(note.to_string())))
+            .when_some(full, |d, (inner, why)| {
+                let text = match inner.title() {
+                    Some(title) => format!("{title}\n\n{}", inner.content),
+                    None => inner.content.clone(),
+                };
+                let copy = text.clone();
+                d.child(whisper(format!("Read-only: {why}.")))
+                    .child(
+                        div()
+                            .px_4()
+                            .pb_2()
+                            .text_size(px(theme::t_body()))
+                            .text_color(rgb(theme::ink()))
+                            .child(text),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("draft-copy-{handle}")))
+                            .a11y_button("Copy text")
+                            .cursor_pointer()
+                            .self_start()
+                            .px_4()
+                            .pb_2()
+                            .text_size(px(theme::T_SMALL))
+                            .text_color(rgb(theme::muted()))
+                            .hover(|s| s.text_color(rgb(theme::vermilion())))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                            })
+                            .child("Copy text"),
+                    )
+            })
             .into_any_element()
     }
 }
 
 impl Render for DraftsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let drafts = self.core.draft_rows();
+        let unreached = self.core.drafts_unreached();
         div()
             .id("drafts")
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(theme::washi()))
-            .child({
-                // Newest first: the wrap's created_at (imports, v1.1)
-                // or the last save, whichever the entry carries.
-                let mut drafts = self.core.own_draft_list();
-                drafts.sort_by_key(|d| std::cmp::Reverse(d.at));
-                if drafts.is_empty() {
-                    placeholder(
-                        "Drafts",
-                        "Drafts you close in the composer sync here, encrypted.",
-                    )
-                } else {
-                    div()
-                        .id("drafts-list")
-                        .w_full()
-                        .h_full()
-                        .max_w(px(content::COL_W))
-                        .flex()
-                        .flex_col()
-                        .overflow_y_scroll()
-                        .children(
-                            drafts
-                                .iter()
-                                .enumerate()
-                                .map(|(i, d)| self.draft_row(i, d, cx)),
-                        )
-                        .into_any_element()
-                }
+            .when(self.core.drafts_unsaved(), |d| {
+                d.child(whisper(
+                    "Satori can't save drafts on this computer right now.".into(),
+                ))
+            })
+            .when(!unreached.is_empty(), |d| {
+                d.child(whisper(format!(
+                    "Couldn't sync drafts with {}. They're safe on this computer. \
+                     Check your relays in Settings, Relays.",
+                    unreached.join(", ")
+                )))
+            })
+            .when(self.loading, |d| {
+                d.child(whisper("Checking your relays…".into()))
+            })
+            .child(if drafts.is_empty() {
+                placeholder(
+                    "Drafts",
+                    "What you don't post is kept here, and syncs encrypted.",
+                )
+            } else {
+                div()
+                    .id("drafts-list")
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .max_w(px(content::COL_W))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .children(drafts.iter().map(|d| self.draft_row(d, cx)))
+                    .into_any_element()
             })
     }
+}
+
+/// A quiet line under the title or a row.
+fn whisper(text: String) -> gpui::Div {
+    div()
+        .flex_none()
+        .px_4()
+        .py_1()
+        .text_size(px(theme::T_SMALL))
+        .text_color(rgb(theme::muted()))
+        .child(text)
 }
 
 /// A quiet empty state.

@@ -802,4 +802,82 @@ mod tests {
         );
         assert_eq!(img_only("https://a.test/p.mp4"), None);
     }
+
+    /// Articles come from anyone: no mix of markers and multi-byte text
+    /// may panic the parser (or hang it). Fixed seed, so a failure
+    /// repeats.
+    #[test]
+    fn hostile_markdown_never_panics() {
+        const PARTS: &[&str] = &[
+            "*",
+            "**",
+            "***",
+            "_",
+            "__",
+            "~~",
+            "~",
+            "`",
+            "```",
+            "[",
+            "]",
+            "(",
+            ")",
+            "![",
+            "](",
+            "<",
+            ">",
+            "#",
+            "## ",
+            "- ",
+            "- [ ] ",
+            "- [x]",
+            "1. ",
+            "12.",
+            "|",
+            "|-|",
+            ":-:",
+            "---",
+            "===",
+            "<br>",
+            "<br/>",
+            "\\",
+            "\n",
+            "\n\n",
+            " ",
+            "\t",
+            "\r\n",
+            "http://",
+            "https://a.b",
+            "nostr:",
+            "é",
+            "ß",
+            "İ",
+            "日本",
+            "👩‍👧",
+            "\u{301}",
+            "\u{200d}",
+            "\u{a0}",
+            "\u{2028}",
+            "x",
+            "",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let src: String = (0..next(24)).map(|_| PARTS[next(PARTS.len())]).collect();
+            let parsed = std::panic::catch_unwind(|| {
+                blocks(&src);
+                spans(&src);
+                src.lines().for_each(|line| {
+                    img_only(line.trim());
+                });
+            });
+            assert!(parsed.is_ok(), "panicked on {src:?}");
+        }
+    }
 }

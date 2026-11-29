@@ -102,11 +102,6 @@ pub struct SuggestTerm {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct SuggestAnswer {
-    terms: Vec<SuggestTerm>,
-}
-
 /// What went wrong, in the service's own codes (§6) — the picker maps
 /// each to its line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,17 +150,6 @@ fn http() -> &'static reqwest::Client {
             .build()
             .expect("gifs client")
     })
-}
-
-/// The error-body shape: `{ "error": { "code", "message" } }`.
-#[derive(Debug, Deserialize)]
-struct ErrorBody {
-    error: ApiError,
-}
-
-#[derive(Debug, Deserialize)]
-struct ApiError {
-    code: String,
 }
 
 fn classify(status: reqwest::StatusCode) -> GifError {

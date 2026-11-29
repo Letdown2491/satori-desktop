@@ -58,9 +58,10 @@ impl Store {
         Ok(task::spawn_blocking(move || f(db)).await?)
     }
 
-    /// Satori patch (D121): see [`Lmdb::last_txn_id`].
-    pub(crate) async fn last_txn_id(&self) -> Result<usize, StoreError> {
-        self.interact(|db| db.last_txn_id()).await
+    /// Satori patch (D130): see [`Lmdb::finish_copy_of`].
+    pub(crate) async fn finish_copy_of(&self, source: &Store) -> Result<bool, StoreError> {
+        let source = source.db.clone();
+        self.interact(move |db| db.finish_copy_of(&source)).await?
     }
 
     /// Satori patch (D121): see [`Lmdb::copy_compact_to`].

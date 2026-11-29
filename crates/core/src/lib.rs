@@ -9,8 +9,6 @@
 //! Service). The web app's entire NIP-07 sign-and-resubmit seam is deliberately
 //! absent (DESIGN.md §2).
 
-#![allow(dead_code)]
-
 /// The signed-event fixture kernel (D59): `keys()` + `sign()` — one home
 /// for the test helper that had three verbatim copies (comment.rs,
 /// goal.rs, manager.rs; audit duplication lens). Test-only.
@@ -44,6 +42,7 @@ pub mod config;
 pub mod dedup;
 pub mod deletions;
 pub mod diag;
+pub mod draft_box;
 pub mod error;
 pub mod filter;
 pub mod gifs;
@@ -62,7 +61,6 @@ pub mod signer;
 pub mod socks;
 pub mod undo;
 
-pub mod dms;
 pub mod engagement;
 pub mod kinds;
 pub mod media;

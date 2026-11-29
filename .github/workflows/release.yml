@@ -28,7 +28,15 @@ permissions:
   contents: write
 
 jobs:
+  # Nothing is built or published until the PR checks pass on the tagged
+  # commit (D130): 0.13.0 shipped while main's checks were failing.
+  checks:
+    uses: ./.github/workflows/pr.yml
+    permissions:
+      contents: read
+
   build-linux:
+    needs: checks
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -117,6 +125,7 @@ jobs:
           body_path: release-body.md
 
   flatpak:
+    needs: checks
     strategy:
       fail-fast: false
       matrix:
@@ -209,6 +218,7 @@ jobs:
     # packaging/build-apk.sh is the ONE code path (CI and local builds);
     # it documents the spike's findings (rustup over the system cargo,
     # no libxkbcommon-x11-dev split, one :Z volume at a time).
+    needs: checks
     strategy:
       matrix:
         include:

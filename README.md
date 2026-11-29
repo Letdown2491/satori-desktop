@@ -8,16 +8,19 @@ Satori is built on three commitments:
 - **Your keys stay yours.** The app never sees your master private key:
   you sign in through a remote signer (`bunker://` or `nostrconnect://`,
   NIP-46) and every incoming event is verified locally; relays are
-  treated as untrusted. No telemetry. Privacy modes gate media today;
-  the Tor transport itself is still pending (DESIGN.md M5), so traffic
-  runs direct until it lands.
-- **The event stream is the state.** Everything on screen is a projection
-  of your Nostr events. New event kinds are supported through a handler
-  registry (`KindHandler`), not hardcoded into the views.
-- **Quiet by default.** Every publish passes through a restart-safe undo
-  window, so a stray post can be recalled. No like or repost counters,
-  notifications only for what matters, and a restrained visual design:
-  whitespace over boxes, one accent color used sparingly.
+  treated as untrusted. No telemetry: crash reports are saved only on
+  your computer, without your notes or messages. Satori does not use
+  Tor, so it connects directly to relays and media servers.
+- **The event stream is the state.** What you read is built from signed
+  Nostr events, kept in a local store so your saved timeline opens
+  without waiting for relays. Your profile, follows, mutes, bookmarks and
+  relay list are Nostr events too, so they work in other apps.
+- **Quiet by default.** Notes, replies, comments, reposts, photos, videos,
+  polls and articles wait in a short undo window before they are sent,
+  and a restart doesn't lose them. You can change its length or turn it
+  off. Likes, votes, RSVPs, follows and list changes are sent right away.
+  There are no like or repost counters on posts, and the design is
+  restrained: whitespace over boxes, one accent color used sparingly.
 
 ## Screenshots
 
@@ -25,59 +28,129 @@ Satori is built on three commitments:
 
 ![Multi-column layout: Home, Articles and Notifications side by side](docs/screenshots/satori-multicolumn.png)
 
-## Status
+## Install
 
-Satori is a daily-driver desktop client, in active development.
+Download a package from the
+[latest release](https://github.com/Letdown2491/satori-desktop/releases/latest):
 
-- Timeline: endless scrolling through your history. Media, quotes,
-  reposts (NIP-18), polls (NIP-88, vote and compose), long-form articles
-  (NIP-23), hashtag timelines; a pill counts new notes that arrive
-  while you read and loads them on click; link preview cards (the
-  page's og: metadata) with tracking parameters stripped from every
-  link in every note
-- Threads: NIP-10 reply trees, NIP-22 comments (on articles too, with
-  reply affordance and counts), reply-to-root routing
-- Composer: tabs for note, picture (NIP-68), video (NIP-71 kind 22),
-  poll, and article; an undo window on every publish kind, draft restore,
-  scheduled posts, Blossom attachments, @-mentions, quote cards
-- Zaps: NIP-57 with verified receipts, paid through a connected NWC
-  wallet (NIP-47); wallet and bunker URIs are screened at paste time
-  (private-address relays ask first, consents revocable in settings)
-- Notifications: replies, comments, zaps, poll votes; reactions behind a pref;
-  an accurate tally strip scoped by a timeframe dropdown (24h/7d/30d)
-- Profiles: banner and avatar header, NIP-05 verification badge,
-  click-to-copy npub and Lightning address, notes rendered exactly as
-  the timeline renders them, endless photos/videos media strips
-- Inline video: poster tiles, click-to-play, one GStreamer player per process
-- Search (NIP-50), list backup (export/import), NIP-78 preference sync,
-  light and dark themes, reduced-motion honored
+| Package | x86_64 | ARM (aarch64) |
+|---|---|---|
+| Flatpak | yes | yes |
+| apk (Alpine, postmarketOS) | yes | yes |
+| deb (Debian, Ubuntu) | yes | no |
+| rpm (Fedora) | yes | no |
 
-Not done yet: NIP-37 draft sync, a debug metrics pane, the private-relay
-routing policy, and Tor-routed traffic (the M5 transport). Flatpak
-packaging exists: tag-driven deb/rpm/flatpak builds (`.github/workflows/
-release.yml`), with local installs via `packaging/install-local.sh`
-(binary, desktop file, and icons into `~/.local`). The full design and
-build spec is [DESIGN.md](DESIGN.md).
+To install the Flatpak, use the name of the file you downloaded:
+
+    flatpak install --user ./satori-<version>-linux-x86_64.flatpak
+
+Each release also includes the public keys for its apk packages. The
+Flatpak is published to [Orchard](https://github.com/Letdown2491/orchard)
+too. You need a NIP-46 remote signer to sign in. Satori can't create an
+account yet.
+
+## Features
+
+Satori is in active development. [CHANGELOG.md](CHANGELOG.md) lists what
+changed in each release, including the next one.
+
+- **Timeline:** endless scrolling through your history, with media,
+  quotes, reposts (NIP-18) and hashtag timelines. A pill counts new notes
+  while you read and loads them on click. Links get preview cards, and
+  common tracking parameters are removed from them.
+- **Browse:** Articles (NIP-23), Photos (NIP-68), Videos (NIP-71) or Polls
+  (NIP-88) from people you follow. Photos and Videos show photo and video
+  posts, not notes with media attached.
+- **Columns:** Home, any Browse page, Notifications, Search, a hashtag,
+  a person or a single relay, side by side.
+- **More kinds of posts:** cards for podcasts, voice messages, code
+  snippets, classifieds, git repositories, wiki pages, calendar events,
+  highlights and zap goals.
+- **Threads:** NIP-10 reply trees, and NIP-22 comments on articles and
+  other posts. Opening a reply shows the posts it answers above it.
+- **Composer:** notes, photos, videos, polls and articles, with Blossom
+  uploads, a gif picker, @-mentions, quotes and scheduled posts.
+- **Drafts:** every kind of post can be a draft. Drafts are saved on your
+  computer as you write, and synced encrypted with NIP-37, so they can
+  show up in other apps that support it. If you have private relays set
+  up, drafts are synced only to those, and you can change them in
+  Settings.
+- **Polls:** Satori shows the vote you already cast, including votes it
+  finds from other apps. It also uses the relays a poll asks for.
+- **Zaps:** NIP-57 zaps for posts and profiles, with verified receipts,
+  paid through a connected wallet (NIP-47). They can carry a message and
+  be sent anonymously. If someone lists other ways to pay them (NIP-A3),
+  Satori shows those too.
+- **Notifications:** replies, mentions, quotes, reposts, comments, zaps
+  and poll votes, with reactions optional. Totals cover 24 hours, 7 days
+  or 30 days. Anything held back is in a hidden list that says why.
+- **Filters and spam:** mute people, words, phrases, hashtags or regular
+  expressions. Muted words and hashtags are saved privately in your mute
+  list. Satori also uses who your follows follow to hold back likely spam,
+  and spots lookalike letters and copied messages.
+- **Profiles:** NIP-05 checks, photo and video strips, and npub and
+  Lightning addresses you can click to copy. The Network page lists who
+  you follow and mute, and the Lists page shows your named lists
+  (read-only).
+- **Video:** plays inside the app when you click, one at a time. Satori
+  may fetch the start of a video for its preview. Gif posts play when you
+  hover over them.
+- **Relays:** choose your read and write relays (NIP-65). Satori finds
+  other people's posts through their relays, and signs in (NIP-42) only
+  to the relays in your list and your private relays.
+- **Local storage:** choose how long posts are kept. Satori cleans up and
+  compacts its store.
+- **Everything else:** search (NIP-50), bookmarks, list export and import,
+  encrypted preference sync (NIP-78), light and dark themes, a choice of
+  fonts and text sizes, and support for reduced motion.
+
+### Keyboard shortcuts
+
+These work when you aren't typing in a text box, except Ctrl+Enter.
+
+| Key | Action |
+|---|---|
+| `n` | Write a new post |
+| `j` / `k` | Next or previous post |
+| `c` | Turn columns on or off |
+| `h` / `l` | Previous or next column |
+| `/` | Search |
+| `u` | Notifications |
+| `a` | Articles |
+| `s` | Settings |
+| `Ctrl+Enter` | Publish, in the composer |
+
+### Not included
+
+Satori does not have direct messages, Tor support, support for several
+accounts at once, or requests to erase an account (NIP-62). None of these
+are planned for 1.0. Account setup for new users and people search are
+planned for a later release, along with more accessibility work.
 
 ## Development
 
-On hosts without GTK/Vulkan development headers (immutable desktops like
-bootc or Silverblue), builds run in a container; the cargo cache lives in
-a named volume, so tooling stays warm:
+On hosts without the GTK and Vulkan development headers, such as bootc or
+Silverblue, checks and tests run in a container. The cargo cache lives in
+a named volume, so later runs are faster:
 
     podman build -t satori-dev -f Containerfile.dev
-    podman run --rm -v satori-cargo:/usr/local/cargo -v "$PWD:/srv:Z" -w /srv satori-dev cargo check --workspace
-    podman run --rm -v satori-cargo:/usr/local/cargo -v "$PWD:/srv:Z" -w /srv satori-dev cargo clippy --workspace
-    podman run --rm -v satori-cargo:/usr/local/cargo -v "$PWD:/srv:Z" -w /srv satori-dev cargo test -p satori-core
+    podman run --rm -v satori-cargo:/usr/local/cargo:Z -v "$PWD:/srv:Z" -w /srv satori-dev cargo check --workspace
+    podman run --rm -v satori-cargo:/usr/local/cargo:Z -v "$PWD:/srv:Z" -w /srv satori-dev cargo clippy --workspace --all-targets -- -D warnings
+    podman run --rm -v satori-cargo:/usr/local/cargo:Z -v "$PWD:/srv:Z" -w /srv satori-dev cargo test --workspace
 
-Run it on the host. GPUI needs `libxkbcommon-x11`:
+Keep `:Z` on both mounts, or SELinux can block later runs. Run
+`cargo fmt --check` before you push: the PR checks require it.
 
-    cargo build -p satori-gpui
-    LD_LIBRARY_PATH=~/.local/lib ./target/debug/satori-desktop
+To try your changes, build a local Flatpak. Build its release binary in an
+`ubuntu:24.04` container, because one built in `satori-dev` won't start in
+the Flatpak runtime. [AGENTS.md](AGENTS.md) has the steps. Pushing a
+release tag runs the same checks, then builds and publishes the packages
+(`.github/workflows/release.yml`).
 
 Layout: `crates/core` is the Nostr domain layer (no UI dependency);
-`crates/app-gpui` is the binary it feeds. `AGENTS.md` covers conventions and
-gates. The original TypeScript web app was retired when the Rust port
+`crates/app-gpui` is the app, and `vendor/` holds the patched libraries.
+[DESIGN.md](DESIGN.md) is the design spec and decision log, and
+[AGENTS.md](AGENTS.md) covers conventions and required checks. The original TypeScript web app was retired when the Rust port
 reached feature parity; its final state lives in git history at commit
 `a4b09e8` (`git show a4b09e8:src/<file>`).
 

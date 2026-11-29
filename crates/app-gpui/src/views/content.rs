@@ -561,7 +561,7 @@ pub fn note_refs(ev: &Event) -> Vec<String> {
 /// Short display for a bech32 mention when the profile isn't known yet.
 pub(crate) fn short_bech32(bech: &str) -> String {
     let bech = bech.strip_prefix("nostr:").unwrap_or(bech);
-    format!("{}…", &bech[..bech.len().min(14)])
+    format!("{}…", bech.chars().take(14).collect::<String>())
 }
 
 /// Link display text (content.rs display_url): schemeless host + 2 path

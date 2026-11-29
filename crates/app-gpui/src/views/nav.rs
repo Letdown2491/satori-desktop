@@ -24,14 +24,10 @@ pub enum Nav {
     /// The reply sheet (#21): a floating card over the current pane —
     /// the action row's bubble opens THIS, never the compose page.
     OpenReply(Event),
-    /// Reopen a synced draft (D38): text + the resolved context events
-    /// (boxed — Nav must not carry a three-event-sized variant).
-    OpenDraft(
-        String,
-        Vec<Vec<String>>,
-        Option<Box<Event>>,
-        Option<Box<Event>>,
-    ),
+    /// Open a draft by its handle (D127), with the posts it replies to
+    /// and quotes already found (boxed — Nav must not carry a
+    /// two-event-sized variant).
+    OpenDraft(u64, Option<Box<Event>>, Option<Box<Event>>),
     /// The composer quoting a note (NIP-18 quote repost).
     OpenQuote(Event),
     /// The article reader page (markdown).

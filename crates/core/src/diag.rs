@@ -101,3 +101,148 @@ macro_rules! boot_mark {
 macro_rules! dlog {
     ($($t:tt)*) => { $crate::diag::log(format_args!($($t)*)) };
 }
+
+/// Crash-log size cap. Past it the file becomes `crashes.log.1`
+/// (replacing the last one), so the newest reports are always kept.
+const CRASH_BYTES: u64 = 64 * 1024;
+
+/// Reports saved per run: a task that keeps panicking must not fill the
+/// file and push out the panic that started it.
+const CRASH_CAP: usize = 20;
+
+/// The standard library's own panics whose messages carry runtime
+/// values. Only the part listed here is ever saved.
+const KNOWN_PANICS: &[&str] = &[
+    "called `Result::unwrap()` on an `Err` value",
+    "index out of bounds",
+    "byte index",
+    "start byte index",
+    "end byte index",
+    "range start index",
+    "range end index",
+    "slice index starts at",
+    "already borrowed",
+    "already mutably borrowed",
+];
+
+/// Save every panic to `crashes.log` in the data dir (D129). Local only:
+/// nothing is sent. Call it first in main. It covers Rust panics,
+/// including ones a background task survives, not signals such as a
+/// crash inside a graphics driver.
+pub fn install_crash_log() {
+    static SAVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Nothing here may panic (that would abort before the report is
+        // written), so no eprintln and every error is ignored.
+        if SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < CRASH_CAP {
+            let at = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_default();
+            let thread = std::thread::current();
+            save_crash(&format!(
+                "satori {} panic in thread {} at {at}: {}",
+                env!("CARGO_PKG_VERSION"),
+                thread.name().unwrap_or("unnamed"),
+                panic_text(info.payload()),
+            ));
+        }
+        default(info);
+    }));
+}
+
+/// The part of a panic message that is safe to keep. A formatted one can
+/// hold anything (a slicing bug quotes the text it was slicing, an
+/// unwrap prints the error), so only text fixed in the code is saved.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &'static str {
+    if let Some(fixed) = payload.downcast_ref::<&'static str>() {
+        return fixed;
+    }
+    payload
+        .downcast_ref::<String>()
+        .and_then(|text| KNOWN_PANICS.iter().find(|known| text.starts_with(**known)))
+        .copied()
+        .unwrap_or("(message not saved: it may hold private text)")
+}
+
+fn save_crash(line: &str) {
+    let dir = config::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("crashes.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > CRASH_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("crashes.log.1"));
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+    {
+        // One write, so reports from two threads don't interleave.
+        let _ = f.write_all(format!("{secs} {line}\n").as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHILD: &str = "SATORI_CRASH_LOG_TEST_CHILD";
+
+    /// The hook is process-wide, so the panics happen in a child run of
+    /// this same test, with its own data dir.
+    #[test]
+    fn a_crash_is_saved_without_private_text() {
+        if std::env::var_os(CHILD).is_some() {
+            install_crash_log();
+            let secret = std::hint::black_box(String::from("sécret note"));
+            let quiet = |f: &dyn Fn()| {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+                assert!(caught.is_err());
+            };
+            quiet(&|| {
+                std::hint::black_box(&secret[..2]);
+            });
+            quiet(&|| {
+                std::hint::black_box(Err::<(), _>(&secret)).unwrap();
+            });
+            quiet(&|| panic!("failed on {secret}"));
+            quiet(&|| panic!("a fixed message"));
+            for _ in 0..CRASH_CAP {
+                quiet(&|| panic!("again"));
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("satori-crash-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "diag::tests::a_crash_is_saved_without_private_text",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", &dir)
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        let path = dir.join("satori/crashes.log");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!saved.contains("cret"), "{saved}");
+        let lines: Vec<&str> = saved.lines().collect();
+        assert_eq!(lines.len(), CRASH_CAP);
+        assert!(lines.iter().all(|l| l.contains("diag.rs:")), "{saved}");
+        assert!(lines[0].contains("byte index"), "{saved}");
+        assert!(lines[1].ends_with(KNOWN_PANICS[0]), "{saved}");
+        assert!(lines[2].contains("message not saved"), "{saved}");
+        assert!(lines[3].ends_with("a fixed message"), "{saved}");
+    }
+}

@@ -276,7 +276,9 @@ fn compile(sources: &[String]) -> (Vec<String>, Option<RegexSet>) {
     }
     let set = RegexSetBuilder::new(&valid)
         .case_insensitive(true)
-        .size_limit(REGEX_SIZE_LIMIT * 4)
+        // Room for every pattern `build_one` accepted: over the limit,
+        // the whole set fails and none of them apply.
+        .size_limit(REGEX_SIZE_LIMIT * (MAX_PATTERNS + 1))
         .build()
         .ok();
     (valid, set)
@@ -617,6 +619,7 @@ fn rule_match(ev: &Event, folded: &str, r: &Rules) -> Option<Reason> {
             .filter_map(|t| t.as_slice().get(1))
             .map(|t| normalize_hashtag(t))
             .collect();
+        tags.iter_mut().for_each(|t| *t = fold(t));
         tags.extend(
             folded
                 .split_whitespace()
@@ -626,7 +629,8 @@ fn rule_match(ev: &Event, folded: &str, r: &Rules) -> Option<Reason> {
                         .to_string()
                 }),
         );
-        if let Some(t) = r.hashtags.iter().find(|t| tags.contains(t)) {
+        // Both sides folded, or a Cyrillic tag never matches its own text.
+        if let Some(t) = r.hashtags.iter().find(|t| tags.contains(&fold(t))) {
             return Some(Reason::Hashtag(t.clone()));
         }
     }
@@ -781,6 +785,44 @@ mod tests {
         assert!(!template_flagged(key));
         record_template(key, 3);
         assert!(template_flagged(key));
+    }
+
+    /// Patterns that are fine one by one also work together: too large
+    /// a set used to fail whole, and none of them applied.
+    #[test]
+    fn many_large_patterns_all_apply() {
+        let sources: Vec<String> = (0..MAX_PATTERNS)
+            .map(|i| format!(r"\w{{20}}needle{i}x"))
+            .collect();
+        let (valid, set) = compile(&sources);
+        assert_eq!(valid.len(), MAX_PATTERNS);
+        let set = set.expect("the set compiles");
+        let text = format!("{}needle49x", "a".repeat(20));
+        assert!(set.matches(&text).matched(49));
+    }
+
+    /// Lookalikes are folded in the text, so in the rule too.
+    #[test]
+    fn non_latin_hashtags_match_text_and_tags() {
+        let rules = Rules {
+            hashtags: vec!["россия".into()],
+            ..Default::default()
+        };
+        let keys = Keys::generate();
+        let ev = |content: &str, tags: Vec<Tag>| {
+            keys.sign_event(UnsignedEvent::new(
+                keys.public_key(),
+                Timestamp::from(1),
+                Kind::TextNote,
+                tags,
+                content,
+            ))
+            .unwrap()
+        };
+        let hit = |ev: &Event| rule_match(ev, &fold(&ev.content), &rules).is_some();
+        assert!(hit(&ev("новости #Россия!", Vec::new())));
+        assert!(hit(&ev("", vec![Tag::custom("t", ["Россия"])])));
+        assert!(!hit(&ev("#другое", Vec::new())));
     }
 
     #[test]

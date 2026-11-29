@@ -15,7 +15,7 @@ use gpui::{
     SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
 use nostr::prelude::*;
-use satori_core::manager::{Core, FeedEvent, MuteRule, PublishEvent};
+use satori_core::manager::{Core, FeedEvent, MuteRule, PrivateRelayList, PublishEvent};
 use satori_core::wallet::{self, Status};
 
 use std::str::FromStr;
@@ -31,12 +31,24 @@ pub struct SettingsView {
     focus: FocusHandle,
     // Relays (the NIP-65 editor): local edits; Publish commits as kind 10002.
     relays: Vec<RelayEntry>,
+    /// The (read, write) lists those edits started from.
+    relays_seen: (Vec<String>, Vec<String>),
     /// Hosts the user allowed onto private space via a pasted URI's
     /// screen (issue #11) — the revocation surface (review Tier 2.1).
     direct_relays: Vec<String>,
     add_relay: Entity<Input>,
     relay_read: bool,
     relay_write: bool,
+    // Private relays (NIP-37, kind 10013, D132): the list as loaded, and
+    // local edits; Save commits them.
+    private_list: Option<PrivateRelayList>,
+    private_relays: Vec<String>,
+    add_private: Entity<Input>,
+    /// Loading or saving, or why the last one failed.
+    private_note: Option<String>,
+    private_busy: bool,
+    /// Saving an empty list asks first.
+    private_confirm: bool,
     // Media servers (Blossom): local edits; Publish commits as kind 10063.
     servers: Vec<String>,
     add_server: Entity<Input>,
@@ -178,10 +190,17 @@ impl SettingsView {
             core: core.clone(),
             focus: cx.focus_handle(),
             relays: relay_rows(core.current_relays()),
+            relays_seen: core.current_relays(),
             direct_relays: satori_core::net_guard::direct_relays(),
             add_relay: cx.new(|cx| Input::single_line("wss://…", cx)),
             relay_read: true,
             relay_write: true,
+            private_list: None,
+            private_relays: vec![],
+            add_private: cx.new(|cx| Input::single_line("wss://…", cx)),
+            private_note: None,
+            private_busy: false,
+            private_confirm: false,
             servers: vec![],
             add_server: cx.new(|cx| Input::single_line("https://…", cx)),
             dark: p.dark,
@@ -268,8 +287,7 @@ impl SettingsView {
                 let done = this
                     .update(cx, |this, cx| {
                         if this.relays.is_empty() {
-                            this.relays = relay_rows(this.core.current_relays());
-                            cx.notify();
+                            this.reload_relays(cx);
                         }
                         !this.relays.is_empty()
                     })
@@ -517,12 +535,14 @@ impl SettingsView {
         if url.is_empty() {
             return;
         }
-        if !satori_core::net_guard::is_relay_url(&url) {
+        let Some(url) = satori_core::outbox::normalize_relay_url(&url) else {
             self.set_status("Relay URLs start with wss://".into(), true);
             cx.notify();
             return;
-        }
+        };
         if self.relays.iter().any(|r| r.url == url) {
+            self.set_status("That relay is already in the list".into(), true);
+            cx.notify();
             return;
         }
         self.relays.push(RelayEntry {
@@ -592,7 +612,123 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Load the private relays: the first visit to the tab, and Reload
+    /// (which drops unsaved edits).
+    fn load_private(&mut self, cx: &mut Context<Self>) {
+        if self.private_busy {
+            return;
+        }
+        self.private_busy = true;
+        self.private_confirm = false;
+        self.private_list = None;
+        self.private_relays.clear();
+        self.private_note = Some("Checking your relays…".into());
+        let mut rx = self.core.private_relay_list();
+        cx.spawn(async move |this, cx| {
+            let got = rx.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                this.private_busy = false;
+                this.private_note = None;
+                match got {
+                    Some(Ok(list)) => {
+                        this.private_relays = list.urls.clone();
+                        this.private_list = Some(list);
+                    }
+                    Some(Err(e)) => this.private_note = Some(format!("Couldn't load: {e}")),
+                    None => this.private_note = Some("Couldn't load the list.".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn add_private(&mut self, cx: &mut Context<Self>) {
+        let url = self.add_private.read(cx).content.trim().to_string();
+        if url.is_empty() || self.private_busy || self.private_list.is_none() {
+            return;
+        }
+        self.private_confirm = false;
+        let key = satori_core::outbox::relay_key(&url);
+        if !satori_core::outbox::routable_relay(&key) {
+            self.private_note = Some("Use a public relay address that starts with wss://".into());
+        } else {
+            self.private_note = None;
+            let have = |u: &String| satori_core::outbox::relay_key(u) == key;
+            if !self.private_relays.iter().any(have) {
+                self.private_relays.push(url);
+            }
+            self.add_private.update(cx, Input::clear);
+        }
+        cx.notify();
+    }
+
+    fn remove_private(&mut self, url: &str, cx: &mut Context<Self>) {
+        if !self.private_busy {
+            self.private_confirm = false;
+            self.private_relays.retain(|u| u != url);
+            cx.notify();
+        }
+    }
+
+    fn save_private(&mut self, cx: &mut Context<Self>) {
+        let Some(list) = self.private_list.clone().filter(|_| !self.private_busy) else {
+            return;
+        };
+        if self.private_relays.is_empty() && !self.private_confirm {
+            self.private_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.private_confirm = false;
+        self.private_busy = true;
+        self.private_note = Some("Saving. Your signer may ask you to approve it.".into());
+        let urls = self.private_relays.clone();
+        let mut rx = self.core.set_private_relays(list, urls);
+        cx.spawn(async move |this, cx| {
+            let got = rx.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                this.private_busy = false;
+                match got {
+                    Some(PublishEvent::Committed { .. }) => {
+                        this.set_status("Private relays saved".into(), false);
+                        // The next save needs the new list, not this one.
+                        this.load_private(cx);
+                    }
+                    Some(PublishEvent::Failed { error, .. }) => {
+                        this.private_note = Some(format!("Not saved: {error}"));
+                    }
+                    _ => {
+                        this.private_note =
+                            Some("No answer. Reload to check whether it was saved.".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show the current relay list, dropping unpublished edits.
+    fn reload_relays(&mut self, cx: &mut Context<Self>) {
+        self.relays_seen = self.core.current_relays();
+        self.relays = relay_rows(self.relays_seen.clone());
+        cx.notify();
+    }
+
     fn publish_relays(&mut self, cx: &mut Context<Self>) {
+        // Neither means gone from the list: that's what × is for.
+        if let Some(off) = self.relays.iter().find(|r| !r.read && !r.write) {
+            let url = off.url.clone();
+            self.set_status(
+                format!("{url} has read and write off. Turn one on, or remove it with ×."),
+                true,
+            );
+            cx.notify();
+            return;
+        }
         let read: Vec<String> = self
             .relays
             .iter()
@@ -610,8 +746,28 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        let rx = self.core.set_relays(read, write);
-        self.pump_publish(rx, "Relay list published", cx);
+        let published = (read.clone(), write.clone());
+        let mut rx = self.core.set_relays(self.relays_seen.clone(), read, write);
+        self.set_status("Checking for a newer relay list…".into(), false);
+        cx.spawn(async move |this, cx| {
+            let got = rx.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                match got {
+                    Some(PublishEvent::Committed { .. }) => {
+                        // Edits made meanwhile stay on screen.
+                        this.relays_seen = published;
+                        this.set_status("Relay list published".into(), false);
+                    }
+                    Some(PublishEvent::Failed { error, .. }) => {
+                        this.set_status(format!("Publish failed: {error}"), true);
+                    }
+                    _ => this.set_status("No answer, so reload to check".into(), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn publish_servers(&mut self, cx: &mut Context<Self>) {
@@ -1811,7 +1967,10 @@ impl SettingsView {
                 .child(muted(
                     "the two toggles set read / write for the relay you add",
                 ))
-                .child(div().w_full().flex().justify_end().pt_1().child(
+                .child(div().w_full().flex().justify_end().gap_2().pt_1().child(
+                    seal("reload-relays", "Reload", theme::muted())
+                        .on_click(cx.listener(|this, _, _, cx| this.reload_relays(cx))),
+                ).child(
                     seal("publish-relays", "Publish relay list", theme::vermilion()).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.publish_relays(cx);
@@ -1819,6 +1978,7 @@ impl SettingsView {
                     ),
                 )),
             )
+            .child(self.private_relays_group(cx))
             // --- Direct-relay exemptions (issue #11, review Tier 2.1) ------
             // Consent granted from a pasted URI's screening dialog: these
             // hosts dial directly, bypassing screening, for every relay
@@ -1873,6 +2033,106 @@ impl SettingsView {
             )
             // --- Relay health (D33/D36 learned state, WS1's last item) ------
             .child(self.relay_health_group(cx))
+    }
+
+    /// The private relays (NIP-37, kind 10013, D132). An old list can
+    /// hold a relay that's gone, and drafts never go around it.
+    fn private_relays_group(&self, cx: &mut Context<Self>) -> Div {
+        let loaded = self.private_list.as_ref();
+        let changed = loaded.is_some_and(|list| list.urls != self.private_relays);
+        group(
+            "Private relays",
+            "Where your drafts sync, encrypted. With none, they use your write \
+             relays. Other apps can use this list too. The addresses are \
+             encrypted.",
+        )
+        .when(loaded.is_some() && self.private_relays.is_empty(), |d| {
+            d.child(muted("none"))
+        })
+        .children(self.private_relays.iter().map(|url| {
+            let gone = url.clone();
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .py_0p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::T_UI))
+                        .text_color(rgb(theme::ink()))
+                        .child(url.clone()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("private-remove-{url}")))
+                        .a11y_button(format!("Remove {url}"))
+                        .cursor_pointer()
+                        .px_1()
+                        .text_size(px(theme::T_UI))
+                        .text_color(rgb(theme::muted()))
+                        .child("×")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_private(&gone, cx);
+                        })),
+                )
+        }))
+        .when(loaded.is_some() && !self.private_busy, |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(field(self.add_private.clone(), "add-private-field"))
+                    .child(
+                        seal("add-private", "Add", theme::vermilion())
+                            .on_click(cx.listener(|this, _, _, cx| this.add_private(cx))),
+                    ),
+            )
+        })
+        .when(changed, |d| {
+            d.child(muted(
+                "Not saved yet. Drafts already synced stay on the old relays, \
+                 and move when you next edit them.",
+            ))
+        })
+        .when(self.private_confirm, |d| {
+            d.child(muted(
+                "With no private relays, drafts sync to your write relays. They \
+                 stay encrypted, but those relays can see that you have drafts \
+                 and when they change. This also changes the list for your \
+                 other apps.",
+            ))
+        })
+        .when_some(self.private_note.clone(), |d, note| d.child(muted(note)))
+        .when(!self.private_busy, |d| {
+            let save = match self.private_confirm {
+                true => "Use my write relays",
+                false => "Save private relays",
+            };
+            d.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        seal("reload-private", "Reload", theme::muted())
+                            .on_click(cx.listener(|this, _, _, cx| this.load_private(cx))),
+                    )
+                    .when(changed, |d| {
+                        d.child(
+                            seal("save-private", save, theme::vermilion())
+                                .on_click(cx.listener(|this, _, _, cx| this.save_private(cx))),
+                        )
+                    }),
+            )
+        })
     }
 
     fn trust_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -2235,6 +2495,9 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.tab != tab {
                             this.tab = tab;
+                            if tab == SettingsTab::Relays && this.private_list.is_none() {
+                                this.load_private(cx);
+                            }
                             cx.notify();
                         }
                     }))
@@ -2642,7 +2905,7 @@ fn bech32_short(hex: &str) -> Option<String> {
 /// A caught spammer's short display key: npub prefix when the hex
 /// parses, the hex prefix otherwise.
 fn short_author(hex: &str) -> String {
-    bech32_short(hex).unwrap_or_else(|| format!("{}…", &hex[..8.min(hex.len())]))
+    bech32_short(hex).unwrap_or_else(|| format!("{}…", hex.chars().take(8).collect::<String>()))
 }
 
 /// One WoT settings row: label + the quiet pill toggle, the undo row's

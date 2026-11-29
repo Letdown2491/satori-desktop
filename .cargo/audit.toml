@@ -1,6 +1,6 @@
 # cargo audit's baseline (issue #14): ONLY new advisories may fail CI.
 #
-# The seven below are the informational "unmaintained" warnings at the
+# The first seven below are the informational "unmaintained" warnings at the
 # 0.5.0 lock (no fixed upgrade exists for any of them):
 #   paste           RUSTSEC-2024-0436  (transitive of wry/tao, x11)
 #   rustybuzz       RUSTSEC-2026-0206  (gpui's text shaping)
@@ -12,6 +12,13 @@
 #   chrono          RUSTSEC-2026-0543  (gpui-pre's clock; the frozen
 #                       snapshot pins it, so no upgrade path until
 #                       upstream gpui moves)
+#
+# Then nine "unsound" ones for heapless 0.8.0 (RUSTSEC-2026-0574 to
+# 0582, accepted Nov 28 2026, D130). It comes from nostr through
+# faster-hex 0.10.1, which has no release on a fixed heapless. Our build
+# turns on faster-hex's `alloc` feature, so its heapless code isn't used.
+# gpui's copy is fixed (0.9.4). These IDs cover every version, so
+# deny.toml bans the affected 0.9 ones.
 #
 # When one of these gains a fix upstream, REMOVE it from the list and
 # bump the dependency; when a NEW advisory appears, CI fails and the
@@ -26,4 +33,19 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0372",
     "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
 ]
+
+# Warnings (unmaintained, unsound, yanked) fail too. Without this,
+# cargo audit prints them and passes.
+[output]
+deny = ["warnings"]
+quiet = false

@@ -27,7 +27,7 @@ impl Core {
     }
 
     pub(super) async fn bootstrap_inner(
-        &self,
+        self: &Arc<Self>,
         tx: &mpsc::UnboundedSender<FeedEvent>,
         kinds: Vec<Kind>,
     ) -> Result<()> {
@@ -52,16 +52,20 @@ impl Core {
         // (connect_reads replaces the read set; a late stale call would
         // retire the fresh relays).
         let early_pool = Arc::clone(&active.pool);
+        let early_active = active.clone();
         let early_connect = async move {
-            if early_pool.reads_empty() {
-                let read: Vec<String> = early_pool
-                    .store
-                    .latest_by_kind(me, Kind::RelayList)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|ev| outbox::parse_relay_list(&ev).read.into_iter().collect())
-                    .unwrap_or_default();
+            let list = early_pool.store.latest_by_kind(me, Kind::RelayList).await;
+            let list = match list {
+                Ok(Some(ev)) => outbox::parse_relay_list(&ev),
+                _ => Default::default(),
+            };
+            // Always, even if relays are already connected: an account
+            // switch clears the list (D130).
+            let set = self.with_session(&early_active, |_| {
+                early_pool.set_own_relays(list.read.iter().chain(&list.write));
+            });
+            if set.is_ok() && early_pool.reads_empty() {
+                let read: Vec<String> = list.read.into_iter().collect();
                 early_pool.connect_reads(read).await.ok();
                 crate::boot_mark!("relays dialing");
             }
@@ -72,7 +76,12 @@ impl Core {
                 tokio::join!(self.page_from_store(&active, None, &kinds), early_connect);
             let page = page?;
             crate::boot_mark!("store paint sent ({} notes)", page.notes.len());
-            let _ = tx.send(FeedEvent::Loaded(page));
+            // `Loaded` ends the page's loading state. An empty store says
+            // nothing about the relays, so the fetched page below decides
+            // (a Browse type hidden until now has nothing saved).
+            if !page.notes.is_empty() {
+                let _ = tx.send(FeedEvent::Loaded(page));
+            }
         } else {
             early_connect.await;
         }
@@ -106,12 +115,16 @@ impl Core {
                     write.len()
                 );
                 crate::boot_mark!("relay lists fetched ({} read)", read.len());
-                active.read_relays = read.clone();
-                active.write_relays = write.clone();
-                if let Some(a) = self.active.lock().as_mut() {
+                self.with_session(&active, |a| {
+                    // A failed fetch says nothing: keep the saved list's.
+                    if !read.is_empty() || !write.is_empty() {
+                        a.pool.set_own_relays(read.iter().chain(&write));
+                    }
                     a.read_relays = read.clone();
-                    a.write_relays = write;
-                }
+                    a.write_relays = write.clone();
+                })?;
+                active.read_relays = read.clone();
+                active.write_relays = write;
                 let n = crate::outbox_queue::len();
                 if n > 0 {
                     eprintln!("[core] outbox: {n} item(s) pending, drain armed");
@@ -144,16 +157,16 @@ impl Core {
                     .await
                 {
                     let local_follows: Vec<PublicKey> = own.tags.public_keys().collect();
-                    crate::wot::set_identity(me, &local_follows);
-                    self.push_wot_mutes();
-                    crate::dedup::set_exemptions(me, &local_follows);
+                    self.with_session(&active, |_| {
+                        crate::wot::set_identity(me, &local_follows);
+                        self.push_wot_mutes();
+                        crate::dedup::set_exemptions(me, &local_follows);
+                    })?;
                     self.rebuild_wot_graph(&active, &local_follows).await;
                 }
                 let follows = active.pool.follows(me).await.unwrap_or_default();
+                self.with_session(&active, |a| a.set_follows(follows.clone()))?;
                 active.set_follows(follows.clone());
-                if let Some(a) = self.active.lock().as_mut() {
-                    a.set_follows(follows.clone());
-                }
                 if !follows.is_empty() {
                     crate::read_state::advance(|st| {
                         st.warm_at.insert(phase_key.clone(), now_secs());
@@ -182,11 +195,14 @@ impl Core {
                         )
                     })
                     .unwrap_or_default();
-                if !read.is_empty() {
-                    active.read_relays = read.clone();
-                    if let Some(a) = self.active.lock().as_mut() {
+                self.with_session(&active, |a| {
+                    a.pool.set_own_relays(read.iter().chain(&write));
+                    if !read.is_empty() {
                         a.read_relays = read.clone();
                     }
+                })?;
+                if !read.is_empty() {
+                    active.read_relays = read.clone();
                     active.pool.connect_reads(read.clone()).await.ok();
                     self.spawn_relay_info(&read);
                 } else {
@@ -207,10 +223,8 @@ impl Core {
                         "[core] bootstrap: write set from store: {} relay(s)",
                         write.len()
                     );
-                    active.write_relays = write.clone();
-                    if let Some(a) = self.active.lock().as_mut() {
-                        a.write_relays = write;
-                    }
+                    self.with_session(&active, |a| a.write_relays = write.clone())?;
+                    active.write_relays = write;
                 }
                 // The phase already landed the fresh contact list; pick it
                 // up (a store read).
@@ -221,10 +235,8 @@ impl Core {
                     .await
                 {
                     let follows: Vec<PublicKey> = ev.tags.public_keys().collect();
-                    active.set_follows(follows.clone());
-                    if let Some(a) = self.active.lock().as_mut() {
-                        a.set_follows(follows);
-                    }
+                    self.with_session(&active, |a| a.set_follows(follows.clone()))?;
+                    active.set_follows(follows);
                 }
             }
         }
@@ -234,12 +246,16 @@ impl Core {
         // exemptions for this session, then rebuild the two-hop graph
         // from the store's cached kind-3s (an in-memory projection —
         // new kind-3s apply incrementally at the chokepoint/live bell).
-        crate::wot::set_identity(me, &follows);
-        self.push_wot_mutes();
-        crate::dedup::set_exemptions(me, &follows);
+        self.with_session(&active, |_| {
+            crate::wot::set_identity(me, &follows);
+            self.push_wot_mutes();
+            crate::dedup::set_exemptions(me, &follows);
+        })?;
         self.rebuild_wot_graph(&active, &follows).await;
         crate::boot_mark!("graph rebuilt ({} follows)", follows.len());
-        self.start_live(kinds.clone()).await;
+        // One live sub serves every surface, and the first to boot arms
+        // it: a restored Photos column must not narrow the timeline's.
+        self.start_live(crate::store::visible_kinds()).await;
 
         // Profiles + engagement + deep fetch: parallel, none block paint.
         let mut warm_set = follows.clone();
@@ -278,19 +294,25 @@ impl Core {
                         Kind::Custom(16),
                         Kind::Custom(10003),
                         // D38 v1.1: the own surfaces the store never had a
-                        // fetch for — the public bookmarks list (30001),
-                        // the NIP-51 named lists (30000, one per d) and the
-                        // web app's NIP-37 draft wraps (31234, retired
-                        // format, imported into the 30078 stash).
+                        // fetch for — the public bookmarks list (30001)
+                        // and the NIP-51 named lists (30000, one per d).
+                        // Drafts have their own sync (drafts.rs).
                         Kind::Custom(30000),
                         Kind::Custom(30001),
-                        Kind::Custom(31234),
                     ])
                     .limit(crate::outbox::QUERY_LIMIT);
                 active.pool.get(mine).await.unwrap_or_default()
             },
             async {
-                if !follows.is_empty() && !warm {
+                if !follows.is_empty() && !warm && !kinds.contains(&Kind::TextNote) {
+                    // A Browse surface (D127): its kinds are rare enough
+                    // that our own read relays may hold none. Ask the
+                    // relays the follows write to.
+                    active
+                        .pool
+                        .get_routed(kinds.clone(), &follows, None, None, BOOTSTRAP_DEPTH)
+                        .await
+                } else if !follows.is_empty() && !warm {
                     let filter = Filter::new()
                         .kinds(kinds.clone())
                         .authors(follows.clone())
@@ -393,34 +415,25 @@ impl Core {
     pub(super) async fn load_own_sets(&self, active: &Active) {
         let me = active.me();
         if let Ok(reactions) = active.pool.store.own_reactions(me).await {
-            let mut liked = self.own_liked.lock();
-            for ev in reactions {
-                if let Some(target) = ev.tags.clone().event_ids().next() {
-                    liked.insert(target);
-                }
-            }
+            let targets = reactions.iter().filter_map(|ev| ev.tags.event_ids().next());
+            let _ = self.with_session(active, |_| self.own_liked.lock().extend(targets));
         }
 
         // Own reposts (kind 6 and its generic cousin 16): the e-tag IS the
         // target.
         if let Ok(reposts) = active.pool.store.own_reposts(me).await {
-            let mut rp = self.own_reposted.lock();
-            for ev in reposts {
-                if let Some(target) = ev.tags.clone().event_ids().next() {
-                    rp.insert(target);
-                }
-            }
+            let targets = reposts.iter().filter_map(|ev| ev.tags.event_ids().next());
+            let _ = self.with_session(active, |_| self.own_reposted.lock().extend(targets));
         }
     }
 
     /// The signer-bound half of the own sets (D116): fetch the private
     /// lists fresh and decrypt them (bookmarks 10003, mutes 10000 with
-    /// its words and hashtags, the public bookmarks list, the retired
-    /// NIP-37 draft wraps, the synced drafts). Every decrypt is a signer
+    /// its words and hashtags, the public bookmarks list). Every decrypt is a signer
     /// round trip, and with a remote (NIP-46) signer each one waits on
     /// the user's phone, up to the signer timeout; bootstrap used to run
     /// all of this BEFORE sending the fresh page. It now runs after.
-    pub(super) async fn load_private_lists(&self, active: &Active) {
+    pub(super) async fn load_private_lists(self: &Arc<Self>, active: &Active) {
         let me = active.me();
         // Private lists (NIP-51, content = nip44-encrypted tag JSON — the web
         // app's private-by-default semantics): bookmarks 10003, mutes 10000.
@@ -447,25 +460,18 @@ impl Core {
             .latest_by_kind(me, Kind::Custom(10003))
             .await
         {
+            // Public tags count too (merge public+private, list semantics).
+            let mut ids: Vec<EventId> = ev.tags.event_ids().collect();
             if !ev.content.is_empty()
                 && let Ok(plain) = active
                     .signer
                     .nip44_decrypt_self(&me, ev.content.as_str())
                     .await
             {
-                let mut b = self.own_bookmarked.lock();
                 let entries = parse_list_entries(&plain);
-                for id in list_values(&entries, "e") {
-                    if let Ok(id) = EventId::from_hex(id) {
-                        b.insert(id);
-                    }
-                }
+                ids.extend(list_values(&entries, "e").filter_map(|id| EventId::from_hex(id).ok()));
             }
-            // Public tags still count (merge public+private — list semantics).
-            let mut b = self.own_bookmarked.lock();
-            for id in ev.tags.clone().event_ids() {
-                b.insert(id);
-            }
+            let _ = self.with_session(active, |_| self.own_bookmarked.lock().extend(ids));
         }
 
         // The public bookmarks list (D38: NIP-51 kind 30001 d="bookmarks")
@@ -477,120 +483,8 @@ impl Core {
             .latest_by_kind_d(me, Kind::Custom(30001), "bookmarks")
             .await
         {
-            let mut b = self.own_bookmarked.lock();
-            for id in ev.tags.clone().event_ids() {
-                b.insert(id);
-            }
-        }
-
-        // The web app's synced drafts (NIP-37 kind 31234 wraps — retired
-        // with the web app): content = nip44-to-self of the inner draft
-        // event, d = the draft id, empty content = deleted. They migrate
-        // into the same array as id-marked entries (deduped by id across
-        // logins); the Library shows them and opening/deleting one
-        // republishes the wrap empty (NIP-37's delete) — the moment the
-        // text becomes a Satori slot draft.
-        if let Ok(wraps) = active.pool.store.all_by_kind(me, Kind::Custom(31234)).await {
-            // Parameterized replaceable: the newest wrap per d wins.
-            let mut newest: HashMap<String, Event> = HashMap::new();
-            for wrap in wraps {
-                let Some(d) = wrap
-                    .tags
-                    .clone()
-                    .to_vec()
-                    .iter()
-                    .find(|t| t.kind() == "d")
-                    .and_then(|t| t.content().map(str::to_string))
-                else {
-                    continue;
-                };
-                match newest.get(&d) {
-                    Some(old) if old.created_at >= wrap.created_at => {}
-                    _ => {
-                        newest.insert(d, wrap);
-                    }
-                }
-            }
-            let mut drafts = self.own_drafts.lock().clone();
-            for (d, wrap) in newest {
-                if wrap.content.trim().is_empty() || nip40::is_expired(&wrap) {
-                    continue;
-                }
-                if drafts.iter().any(|e| e.id.as_deref() == Some(d.as_str())) {
-                    continue;
-                }
-                let Ok(plain) = active
-                    .signer
-                    .nip44_decrypt_self(&me, wrap.content.as_str())
-                    .await
-                else {
-                    continue;
-                };
-                // The inner event: {kind, created_at, tags, content} — our
-                // own data, but stay crash-proof (the TS parse's posture).
-                let Ok(inner) = serde_json::from_str::<serde_json::Value>(&plain) else {
-                    continue;
-                };
-                let kind = inner.get("kind").and_then(|k| k.as_u64()).unwrap_or(0);
-                let content = inner
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let title = inner
-                    .get("tags")
-                    .and_then(|t| t.as_array())
-                    .and_then(|tags| {
-                        tags.iter().find_map(|t| {
-                            let arr = t.as_array()?;
-                            if arr.first()?.as_str()? == "title" {
-                                arr.get(1)?.as_str().map(str::to_string)
-                            } else {
-                                None
-                            }
-                        })
-                    });
-                // A note draft keeps its text; an article's body rides its
-                // title; a poll's question is the text.
-                let text = match kind {
-                    30023 => match (&title, content.is_empty()) {
-                        (Some(t), false) => format!("{t}\n\n{content}"),
-                        (Some(t), true) => t.clone(),
-                        _ => content,
-                    },
-                    _ => content,
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                drafts.push(DraftEntry {
-                    text,
-                    reply_to: None,
-                    quote: None,
-                    id: Some(d),
-                    attachments: Vec::new(),
-                    photo_post: false,
-                    at: wrap.created_at.as_secs(),
-                });
-            }
-            *self.own_drafts.lock() = drafts;
-        }
-
-        // Synced drafts (D38): NIP-78 kind 30078 d="satori/drafts" — one
-        // replaceable event, the draft array nip44-encrypted (self).
-        if let Ok(Some(ev)) = active
-            .pool
-            .store
-            .latest_by_kind_d(me, Kind::Custom(30078), "satori/drafts")
-            .await
-            && !ev.content.is_empty()
-            && let Ok(plain) = active
-                .signer
-                .nip44_decrypt_self(&me, ev.content.as_str())
-                .await
-            && let Ok(entries) = serde_json::from_str::<Vec<DraftEntry>>(&plain)
-        {
-            *self.own_drafts.lock() = entries;
+            let ids = ev.tags.event_ids();
+            let _ = self.with_session(active, |_| self.own_bookmarked.lock().extend(ids));
         }
 
         if let Ok(Some(ev)) = active
@@ -617,26 +511,28 @@ impl Core {
                     }
                 }
             };
-            let mut m = self.muted.lock();
-            for pk in list_values(&decrypted, "p") {
-                if let Ok(pk) = PublicKey::from_hex(pk) {
-                    m.insert(pk);
-                }
-            }
-            for pk in ev.tags.clone().public_keys() {
-                m.insert(pk);
-            }
-            drop(m);
-            // The WoT graph consults mutes at qualification time
-            // (dark-wisp filters muted/blocked out) — push the set.
-            self.push_wot_mutes();
-            // The list's muted words and hashtags (NIP-51 `word` / `t`,
-            // private or public; any client's) drive the content filter
-            // (D110). They were parsed and carried through the RMW, but
-            // never acted on.
+            let mut muted: Vec<PublicKey> = ev.tags.public_keys().collect();
+            muted
+                .extend(list_values(&decrypted, "p").filter_map(|pk| PublicKey::from_hex(pk).ok()));
             let (words, hashtags) = mute_list_rules(&decrypted, &ev);
-            crate::filter::set_list_rules(words, hashtags);
+            let _ = self.with_session(active, |_| {
+                self.muted.lock().extend(muted);
+                // The WoT graph consults mutes at qualification time
+                // (dark-wisp filters muted/blocked out): push the set.
+                self.push_wot_mutes();
+                // The list's muted words and hashtags (NIP-51 `word` /
+                // `t`, private or public; any client's) drive the content
+                // filter (D110). They were parsed and carried through the
+                // RMW, but never acted on.
+                crate::filter::set_list_rules(words, hashtags);
+            });
         }
+
+        // Behind everything else: their relay checks must not hold up
+        // the mutes.
+        let (this, active) = (Arc::clone(self), active.clone());
+        self.rt
+            .spawn(async move { this.sync_drafts(&active).await });
     }
 
     /// Newest page (home button): relay fetch since the newest known note.
@@ -677,7 +573,7 @@ impl Core {
     }
 
     pub(super) async fn refresh_inner(
-        &self,
+        self: &Arc<Self>,
         tx: &mpsc::UnboundedSender<FeedEvent>,
         kinds: Vec<Kind>,
     ) -> Result<()> {
@@ -688,19 +584,31 @@ impl Core {
         }
         // The store paints NOW (see refresh's doc): the badge's promise is
         // the notes the live sub already saved, and they are on disk.
+        // An empty store waits for the relays, as in the bootstrap.
         let page = self.page_from_store(&active, None, &kinds).await?;
-        let _ = tx.send(FeedEvent::Loaded(page));
+        if !page.notes.is_empty() {
+            let _ = tx.send(FeedEvent::Loaded(page));
+        }
         // The 'since' probe: newest known kind-1 (newest_created_at docs:
         // the all-kinds page materialized one event per author-kind pair,
         // ~7,000 for 500 follows, on every refresh). A kind-1-only newest
         // underestimates, which just widens the refetch window.
-        let since = active
-            .pool
-            .store
-            .newest_created_at(&follows)
-            .await
-            .map_err(|e| LoginError::Resume(e.to_string()))?
-            .unwrap_or(0);
+        // A Browse surface has no kind 1s: a note newer than its last
+        // post would hide everything between the two, so it probes its
+        // own few kinds.
+        let since = if kinds.contains(&Kind::TextNote) {
+            active.pool.store.newest_created_at(&follows).await
+        } else {
+            let newest = active
+                .pool
+                .store
+                .feed_page_kinds(&follows, None, 1, kinds.clone());
+            newest
+                .await
+                .map(|page| page.first().map(|ev| ev.created_at.as_secs()))
+        }
+        .map_err(|e| LoginError::Resume(e.to_string()))?
+        .unwrap_or(0);
         // The full outbox model (nip65.ts routeAuthorsToRelays): each follow
         // is read from the relays THEY write to — set-cover-bounded, 2x
         // redundancy, orphans recovered to their own relays. The guard
@@ -1060,5 +968,62 @@ impl Core {
             .collect();
         active.profiles.warm(missing);
         profiles
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::drafts::tests::{finish, signed_in};
+    use super::*;
+    use crate::test_relay::pool_with_mock;
+
+    /// A page reads its first `Loaded` as "done loading": an empty store
+    /// must not send one before any relay has been asked.
+    #[tokio::test]
+    async fn an_empty_store_is_not_an_empty_feed() {
+        let (_guard, _mock, pool, url) = pool_with_mock("feed-first-paint").await;
+        let keys = Keys::generate();
+        let author = Keys::generate();
+        let (core, active) = signed_in(pool, &url, &keys);
+        let tags = [Tag::public_key(author.public_key())];
+        let follows = UnsignedEvent::new(active.me, Timestamp::now(), Kind::ContactList, tags, "");
+        let follows = active.signer.sign_event(follows).await.unwrap();
+        active.pool.store.save(&follows).await.unwrap();
+
+        // What the store alone paints. Holding the session phase's lock
+        // stops the bootstrap before the network.
+        async fn paints(core: &Arc<Core>) -> Vec<usize> {
+            let _held = core.session_boot.lock().await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let this = Arc::clone(core);
+            let boot = tokio::spawn(async move {
+                let _ = this.bootstrap_inner(&tx, vec![Kind::Custom(20)]).await;
+            });
+            let mut pages = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    FeedEvent::Loaded(page) => pages.push(page.notes.len()),
+                    FeedEvent::BootstrapDone => break,
+                    _ => {}
+                }
+            }
+            boot.abort();
+            let _ = boot.await;
+            pages
+        }
+        assert_eq!(paints(&core).await, Vec::<usize>::new());
+
+        // Saved posts still paint at once.
+        let photo = UnsignedEvent::new(
+            author.public_key(),
+            Timestamp::now(),
+            Kind::Custom(20),
+            Vec::<Tag>::new(),
+            "a photo",
+        );
+        let photo = Signer::Local(author).sign_event(photo).await.unwrap();
+        active.pool.store.save(&photo).await.unwrap();
+        assert_eq!(paints(&core).await, vec![1]);
+        finish(core, active).await;
     }
 }

@@ -47,7 +47,23 @@ const MAX_TOTAL_TARGETS: usize = 16;
 /// and the scheduled sweep (the three `outbox_queue::targets` call
 /// sites). Cheap on the hot path: one LMDB query, two map reads.
 pub(crate) async fn targets(pool: &Pool, write_relays: &[String], event: &Event) -> Vec<String> {
-    let base = crate::outbox_queue::targets(write_relays);
+    let mut base = crate::outbox_queue::targets(write_relays);
+    if u16::from(event.kind) == 1018 {
+        // A ballot also goes where its poll is counted (NIP-88).
+        // `poll_vote` saved the poll, so a retry finds it too.
+        for id in event.tags.event_ids() {
+            let Ok(Some(poll)) = pool.store.event_by_id(id).await else {
+                continue;
+            };
+            for url in poll_relays(pool, &poll) {
+                if !base.contains(&url) && !crate::relay_latency::is_write_dead(&url) {
+                    base.push(url);
+                }
+            }
+            break;
+        }
+        return base;
+    }
     if !audience_event(event) {
         return base;
     }
@@ -72,6 +88,32 @@ pub(crate) async fn targets(pool: &Pool, write_relays: &[String], event: &Event)
     seen.reverse();
     seen.extend(crate::hints::for_pubkey(&parent_author));
     merge(base, inboxes, seen)
+}
+
+/// How many of a poll's own relays we use. Its author picks them, so
+/// the list can be any length.
+const MAX_POLL_RELAYS: usize = 5;
+
+/// The relays a poll asks for its votes on (NIP-88 `relay` tags):
+/// screened, deduped and capped. An indexer counts when a poll names it.
+pub(crate) fn poll_relays(pool: &Pool, poll: &Event) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if u16::from(poll.kind) != 1068 {
+        return out;
+    }
+    for tag in poll.tags.iter() {
+        let [name, url, ..] = tag.as_slice() else {
+            continue;
+        };
+        let url = crate::outbox::relay_key(url);
+        if name == "relay" && !out.contains(&url) && pool.routable(&url) {
+            out.push(url);
+            if out.len() == MAX_POLL_RELAYS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// An event with an audience beyond our own followers: the reply-shaped
@@ -366,5 +408,47 @@ mod tests {
                 "wss://write.example"
             ]
         );
+    }
+
+    /// A vote goes to our relays and the ones its poll names, as long as
+    /// they're safe to dial. Retries come through here too.
+    #[tokio::test]
+    async fn a_vote_goes_to_its_polls_relays() {
+        let (_guard, _mock, pool, url) =
+            crate::test_relay::pool_with_mock("routing-poll-relays").await;
+        let sign = |kind: u16, tags: Vec<Tag>| {
+            let k = keys();
+            let kind = Kind::Custom(kind);
+            let unsigned = UnsignedEvent::new(k.public_key(), Timestamp::now(), kind, tags, "");
+            k.sign_event(unsigned).unwrap()
+        };
+        let relay = |u: &str| Tag::custom("relay", [u]);
+        let mut tags = vec![
+            relay("wss://votes.example/"),
+            relay("wss://votes.example"),
+            relay("wss://192.168.1.1"),
+            relay("ws://plain.example"),
+            relay("not a url"),
+        ];
+        tags.extend((0..9).map(|i| relay(&format!("wss://more{i}.example"))));
+        let poll = sign(1068, tags.clone());
+        let vote = sign(1018, vec![Tag::event(poll.id)]);
+        let own = [url];
+        let base = crate::outbox_queue::targets(&own);
+        // An unknown poll: our own relays only.
+        assert_eq!(targets(&pool, &own, &vote).await, base);
+
+        pool.store.save(&poll).await.unwrap();
+        let out = targets(&pool, &own, &vote).await;
+        assert_eq!(out[0], base[0]);
+        assert_eq!(out[1], "wss://votes.example");
+        assert_eq!(out[2], "wss://more0.example");
+        assert_eq!(out.len(), 1 + MAX_POLL_RELAYS);
+
+        // Only a poll gets to name relays.
+        let note = sign(1, tags);
+        pool.store.save(&note).await.unwrap();
+        let stray = sign(1018, vec![Tag::event(note.id)]);
+        assert_eq!(targets(&pool, &own, &stray).await, base);
     }
 }

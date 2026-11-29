@@ -471,6 +471,9 @@ impl Store {
     /// bookmarks (the protect set is the BOOKMARKS' fix, v1.2).
     pub async fn prune(&self, protect: &std::collections::HashSet<EventId>) -> NostrResult<u32> {
         const PRUNE_BATCH: usize = 500;
+        // Follow lists can carry thousands of tags each: loading every
+        // saved one at once took about 100 MB (D130).
+        const LIST_PAGE: usize = 100;
         let mut deleted = 0u32;
         // Feed content: older than the retention window. Protected ids
         // (the own bookmark set — the notes the Bookmarks tab renders)
@@ -515,29 +518,51 @@ impl Store {
         // contact cache and relay_lists() read the newest; the history is
         // dead weight.
         for kind in [Kind::Metadata, Kind::ContactList, Kind::RelayList] {
-            let all = self.query(Filter::new().kind(kind)).await?;
-            let mut newest: HashMap<PublicKey, Option<(u64, EventId)>> = HashMap::new();
-            let mut stale: Vec<EventId> = Vec::new();
-            for ev in &all {
-                let t = ev.created_at.as_secs();
-                let slot = newest.entry(ev.pubkey).or_default();
-                match *slot {
-                    None => *slot = Some((t, ev.id)),
-                    Some((pt, _)) if pt >= t => stale.push(ev.id),
-                    Some((_, pid)) => {
-                        stale.push(pid);
-                        *slot = Some((t, ev.id));
-                    }
-                }
-            }
-            for chunk in stale.chunks(PRUNE_BATCH) {
-                self.db
-                    .delete(Filter::new().ids(chunk.iter().copied()))
-                    .await?;
-                deleted += chunk.len() as u32;
-            }
+            deleted += self.prune_older_lists(kind, LIST_PAGE).await?;
         }
         Ok(deleted)
+    }
+
+    /// Keep each author's newest event of `kind`, reading `page` at a
+    /// time, newest first.
+    async fn prune_older_lists(&self, kind: Kind, page: usize) -> NostrResult<u32> {
+        let mut kept: HashMap<PublicKey, EventId> = HashMap::new();
+        let mut deleted = 0u32;
+        let mut limit = page;
+        let mut until: Option<Timestamp> = None;
+        loop {
+            let mut filter = Filter::new().kind(kind).limit(limit);
+            if let Some(until) = until {
+                filter = filter.until(until);
+            }
+            let batch = self.query(filter).await?;
+            let Some(oldest) = batch.iter().map(|ev| ev.created_at).min() else {
+                return Ok(deleted);
+            };
+            let full = batch.len() >= limit;
+            let mut stale: Vec<EventId> = Vec::new();
+            for ev in batch {
+                // Pages overlap by one second, so a kept one can return.
+                if *kept.entry(ev.pubkey).or_insert(ev.id) != ev.id {
+                    stale.push(ev.id);
+                }
+            }
+            if !stale.is_empty() {
+                deleted += stale.len() as u32;
+                self.db.delete(Filter::new().ids(stale)).await?;
+            }
+            if !full {
+                return Ok(deleted);
+            }
+            // More events in one second than fit on a page: widen it, or
+            // the next page would be this one again.
+            limit = if until == Some(oldest) {
+                limit * 2
+            } else {
+                page
+            };
+            until = Some(oldest);
+        }
     }
 
     /// The user's own reactions (engagement set source).
@@ -547,6 +572,29 @@ impl Store {
             .author(author)
             .limit(5000);
         Ok(self.query(filter).await?.into_iter().collect())
+    }
+
+    /// Saved ballots (NIP-88 kind 1018) on these polls, from everyone or
+    /// one voter.
+    pub async fn poll_ballots(
+        &self,
+        polls: Vec<EventId>,
+        voter: Option<PublicKey>,
+    ) -> NostrResult<Vec<Event>> {
+        if polls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(1018))
+            .events(polls)
+            .limit(5000);
+        if let Some(voter) = voter {
+            filter = filter.author(voter);
+        }
+        let votes = self.query(filter).await?.into_iter();
+        Ok(votes
+            .filter(|ev| !crate::deletions::is_deleted(ev))
+            .collect())
     }
 
     /// The user's own reposts (NIP-18 kinds 6 + 16).
@@ -1390,9 +1438,9 @@ async fn background_compact_at(store: &Store, dir: &std::path::Path) -> Result<u
 
 /// The handoff at the next launch (D121), store closed: replay the write
 /// log into the snapshot in order (saves copied by id from the live
-/// store, deletes re-applied), require equal counts, then swap. A
+/// store, deletes re-applied), require the same events, then swap. A
 /// session's worth of writes; seconds at most. Any doubt (a wipe in the
-/// log, a torn line, a count mismatch) is an error and the caller
+/// log, a torn line, a missing or extra event) is an error and the caller
 /// discards the copy: the live store always opens.
 async fn adopt_journaled(dir: &std::path::Path) -> Result<(VacuumReport, Store), String> {
     let staging = dir.with_extension("vacuum");
@@ -1489,13 +1537,15 @@ async fn adopt_journaled(dir: &std::path::Path) -> Result<(VacuumReport, Store),
         .count(Filter::new())
         .await
         .map_err(|e| e.to_string())?;
-    let source_count = source
-        .count(Filter::new())
+    // The events themselves, not their count (D130): the log isn't synced
+    // per write, so a power cut can lose its end.
+    let same = fresh
+        .finish_copy_of(&source)
         .await
         .map_err(|e| e.to_string())?;
-    if fresh_count != source_count {
+    if !same {
         return Err(format!(
-            "the copy holds {fresh_count} events after replaying {replayed}, the live store {source_count}"
+            "after replaying {replayed}, the copy's events don't match the live store's"
         ));
     }
     for d in [
@@ -1605,20 +1655,6 @@ fn record_watermark(dir: &std::path::Path, bytes: u64) {
     if let Ok(json) = serde_json::to_string(&serde_json::json!({ "bytes": bytes, "at": at })) {
         let _ = crate::sidecar::try_write_atomic(&watermark_path(dir), json.as_bytes());
     }
-}
-
-/// The rebuild is silent and slow — a GUI launch shows nothing but a
-/// frozen icon, and a user who kills and relaunches pays the full copy
-/// again (the watermark has not moved). Best-effort desktop notification
-/// so a triggered rebuild explains itself (D84 audit). Absent
-/// notify-send: a spawn error, ignored.
-fn notify_rebuild(message: &str) {
-    if cfg!(test) {
-        return; // the gate tests run the real thresholds; no desktop spam
-    }
-    let _ = std::process::Command::new("notify-send")
-        .args(["Satori", message])
-        .spawn();
 }
 
 /// The boot-time gate: decide what this boot owes the store. `Idle` is
@@ -2022,6 +2058,120 @@ mod tests {
         assert!(held(events[1].id));
         assert!(!held(events[0].id), "the session's delete was replayed");
         drop(store);
+        drop(env);
+    }
+
+    /// D130: a log that lost its end can leave equal counts but different
+    /// events. That copy is refused; the live store keeps both.
+    #[test]
+    fn a_copy_with_the_same_count_but_other_events_is_refused() {
+        let env = EnvGuard::new("bg-copy-torn");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (store_dir, events) = planted_store("bg-copy-torn");
+        let store = rt.block_on(Store::open()).unwrap();
+        rt.block_on(background_compact_at(&store, &store_dir))
+            .unwrap();
+        let new = note(&Keys::generate(), "its log line is lost", 3000);
+        rt.block_on(store.db.delete(Filter::new().id(events[0].id)))
+            .unwrap();
+        rt.block_on(store.db.save_event(&new)).unwrap();
+        drop(store);
+        std::fs::write(store_dir.with_extension("journal"), "").unwrap();
+
+        let action = rt.block_on(boot_gate_at(&store_dir, 1.5, 1024)).unwrap();
+        assert!(!matches!(action, GateAction::Swapped(..)), "{action:?}");
+        let store = rt.block_on(Store::open()).unwrap();
+        let kept = rt.block_on(store.db.event_by_id(&new.id)).unwrap();
+        assert!(kept.is_some());
+        drop(store);
+        drop(env);
+    }
+
+    /// D130: a note saved and deleted while the copy ran stays deleted.
+    /// The replay never sees the note, so it can't record that itself.
+    #[test]
+    fn a_note_deleted_during_the_copy_stays_deleted() {
+        let env = EnvGuard::new("bg-copy-deleted");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (store_dir, _) = planted_store("bg-copy-deleted");
+        let store = rt.block_on(Store::open()).unwrap();
+        rt.block_on(background_compact_at(&store, &store_dir))
+            .unwrap();
+        let keys = Keys::generate();
+        let gone = note(&keys, "deleted again", 3000);
+        rt.block_on(store.db.save_event(&gone)).unwrap();
+        let deletion = keys
+            .sign_event(UnsignedEvent::new(
+                keys.public_key(),
+                Timestamp::from(3001),
+                Kind::EventDeletion,
+                [Tag::event(gone.id)],
+                "",
+            ))
+            .unwrap();
+        rt.block_on(store.db.save_event(&deletion)).unwrap();
+        drop(store);
+
+        let action = rt.block_on(boot_gate_at(&store_dir, 1.5, 1024)).unwrap();
+        let GateAction::Swapped(_, store) = action else {
+            panic!("expected the copy to be adopted, got {action:?}")
+        };
+        rt.block_on(store.db.save_event(&gone)).unwrap();
+        let back = rt.block_on(store.db.event_by_id(&gone.id)).unwrap();
+        assert!(back.is_none(), "a deleted note came back");
+        drop(store);
+        drop(env);
+    }
+
+    /// D130: follow lists are found by author, not by who they follow,
+    /// and still replace each other. Cleanup reads them in pages and
+    /// finishes even when a page's worth share one second.
+    #[test]
+    fn follow_lists_skip_the_tag_index_and_survive_paged_cleanup() {
+        let env = EnvGuard::new("follow-lists");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store = Store::open().await.unwrap();
+            let followed = Keys::generate().public_key();
+            let authors: Vec<Keys> = (0..7).map(|_| Keys::generate()).collect();
+            let list = |keys: &Keys, at: u64| {
+                keys.sign_event(UnsignedEvent::new(
+                    keys.public_key(),
+                    Timestamp::from(at),
+                    Kind::ContactList,
+                    [Tag::public_key(followed)],
+                    "",
+                ))
+                .unwrap()
+            };
+            for keys in &authors {
+                store.save(&list(keys, 100)).await.unwrap();
+            }
+            let newer = list(&authors[0], 200);
+            store.save(&newer).await.unwrap();
+
+            let by_tag = Filter::new().kind(Kind::ContactList).pubkey(followed);
+            assert!(store.query(by_tag).await.unwrap().is_empty());
+            let me = authors[0].public_key();
+            let got = store.latest_by_kind(me, Kind::ContactList).await.unwrap();
+            assert_eq!(got.unwrap().id, newer.id);
+
+            for page in [1, 2, 3, 100] {
+                let removed = store.prune_older_lists(Kind::ContactList, page).await;
+                assert_eq!(removed.unwrap(), 0);
+            }
+            let all = Filter::new().kind(Kind::ContactList);
+            assert_eq!(store.query(all).await.unwrap().len(), 7);
+        });
         drop(env);
     }
 

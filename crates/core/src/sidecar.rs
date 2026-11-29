@@ -65,6 +65,94 @@ pub fn try_write_atomic(path: &std::path::Path, body: &[u8]) -> std::io::Result<
     result
 }
 
+/// Read a file whose contents can't be fetched again (drafts, queued
+/// posts). Missing is empty. A damaged one is moved aside and kept; if it
+/// can't be read or moved, that is an error and nothing may be written
+/// over it. The log gets the line number, never the contents.
+pub(crate) fn load_kept<T: Default + serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> std::io::Result<T> {
+    let body = match std::fs::read(path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&body) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            let aside = path.with_extension(format!("damaged-{}-{nanos}", std::process::id()));
+            std::fs::rename(path, &aside)?;
+            eprintln!(
+                "[core] saved file damaged (line {}), kept as {}",
+                e.line(),
+                aside.display()
+            );
+            Ok(T::default())
+        }
+    }
+}
+
+/// The disk side of a list of posts waiting to go out (the outbox queue
+/// and scheduled posts): `load_kept` and `try_write_atomic`, plus what
+/// two writers need (D130).
+pub(crate) struct PostFile {
+    file: &'static str,
+    pub(crate) dirty: AtomicBool,
+    /// The file was there but couldn't be read: don't replace it.
+    blocked: AtomicBool,
+    /// One write at a time, so an older snapshot never lands last.
+    writing: parking_lot::Mutex<()>,
+}
+
+impl PostFile {
+    pub(crate) const fn new(file: &'static str) -> Self {
+        Self {
+            file,
+            dirty: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
+            writing: parking_lot::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn load<T: Default + serde::de::DeserializeOwned>(&self) -> T {
+        let res = load_kept(&config::state_file(self.file));
+        self.blocked.store(res.is_err(), Ordering::SeqCst);
+        res.unwrap_or_else(|e| {
+            eprintln!(
+                "[core] {}: can't be read ({}), left alone",
+                self.file,
+                e.kind()
+            );
+            T::default()
+        })
+    }
+
+    /// `snapshot` runs after `dirty` is cleared, so a change made during
+    /// the write is saved by the next one. A failed write stays dirty.
+    pub(crate) fn save<T: serde::Serialize>(
+        &self,
+        snapshot: impl FnOnce() -> T,
+    ) -> std::io::Result<()> {
+        if self.blocked.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("the saved file can't be read"));
+        }
+        let _writing = self.writing.lock();
+        self.dirty.store(false, Ordering::SeqCst);
+        let res = serde_json::to_vec(&snapshot())
+            .map_err(std::io::Error::other)
+            .and_then(|body| try_write_atomic(&config::state_file(self.file), &body));
+        if let Err(e) = &res {
+            self.dirty.store(true, Ordering::SeqCst);
+            eprintln!("[core] {}: not saved ({})", self.file, e.kind());
+        }
+        res
+    }
+}
+
 /// The flusher thread: park_timeout wakeups scanning the module's dirty
 /// flag — no runtime dependency, no timer churn (a missed window just
 /// rides the next wake; the data is a learned cache, at most FLUSH_SECS
@@ -243,6 +331,43 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// Damaged posts are set aside, an unreadable file is never replaced,
+    /// and a failed save stays due.
+    #[test]
+    fn a_post_file_never_loses_what_it_cannot_read() {
+        let env = crate::test_env::EnvGuard::new("post-file");
+        let posts = PostFile::new("posts.json");
+        let path = config::state_file("posts.json");
+        assert!(posts.load::<Vec<String>>().is_empty());
+        posts.save(|| ["kept"]).unwrap();
+        assert_eq!(posts.load::<Vec<String>>(), ["kept"]);
+
+        // A parse error that quotes a multi-byte character used to panic.
+        let damaged = format!("\"{}", "\u{e9}".repeat(200));
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(posts.load::<Vec<String>>().is_empty());
+        let aside = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().contains("damaged-"))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(aside.path()).unwrap(), damaged);
+
+        // Unreadable (a directory here).
+        std::fs::create_dir(&path).unwrap();
+        assert!(posts.load::<Vec<String>>().is_empty());
+        assert!(posts.save(|| ["new"]).is_err());
+        assert!(path.is_dir());
+
+        // Readable at load, but the write can't land.
+        let other = PostFile::new("other.json");
+        assert!(other.load::<Vec<String>>().is_empty());
+        std::fs::create_dir(config::state_file("other.json")).unwrap();
+        assert!(other.save(|| ["new"]).is_err());
+        assert!(other.dirty.load(Ordering::SeqCst));
+        drop(env);
     }
 
     /// Kernel semantics the sidecars lean on: hydrate keeps tails and

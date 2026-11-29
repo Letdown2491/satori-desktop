@@ -11,6 +11,8 @@ pub enum LoginError {
     /// Tier 2.5). Nothing was dialed.
     RelayScreened(Vec<crate::net_guard::RelayVerdict>),
     InvalidNsec,
+    /// The remote signer failed or refused. Anything else (relays, the
+    /// disk, limits) is `Other`: this one's text blames the bunker.
     Connect(String),
     Store(String),
     Resume(String),

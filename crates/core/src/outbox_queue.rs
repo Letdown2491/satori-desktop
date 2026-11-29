@@ -34,16 +34,15 @@
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use nostr::prelude::*;
 
 use crate::config;
+use crate::sidecar::PostFile;
 
 /// ~1000 notes at ~300 bytes ≈ 300KB ceiling; pathological backlog only.
 const MAX_PENDING: usize = 500;
-/// Flush cadence for removes/attempts (deletions.rs shares the cadence).
-const FLUSH_SECS: u64 = 10;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Pending {
@@ -65,33 +64,14 @@ struct Outbox {
 }
 
 static OUTBOX: OnceLock<Mutex<Outbox>> = OnceLock::new();
-static DIRTY: AtomicBool = AtomicBool::new(false);
+static FILE: PostFile = PostFile::new(config::files::OUTBOX_PENDING);
 
 fn outbox() -> &'static Mutex<Outbox> {
     OUTBOX.get_or_init(|| {
-        // Load-or-start-empty, LOUD on anomalies: a pending file that
-        // doesn't parse would otherwise silently strand queued notes.
-        let path = config::state_file(config::files::OUTBOX_PENDING);
-        let items = match std::fs::read_to_string(&path) {
-            // No file yet = nothing ever queued (the normal first run).
-            Err(_) => Vec::new(),
-            Ok(body) => match serde_json::from_str::<Stored>(&body) {
-                Ok(s) => {
-                    if !s.items.is_empty() {
-                        eprintln!("[core] outbox: loaded {} pending item(s)", s.items.len());
-                    }
-                    s.items
-                }
-                Err(e) => {
-                    let msg = e.to_string().replace('\n', " ");
-                    eprintln!(
-                        "[core] outbox: pending file UNPARSEABLE, starting empty ({})",
-                        &msg[..msg.len().min(160)]
-                    );
-                    Vec::new()
-                }
-            },
-        };
+        let items = FILE.load::<Stored>().items;
+        if !items.is_empty() {
+            eprintln!("[core] outbox: loaded {} pending item(s)", items.len());
+        }
         let mut map = HashMap::new();
         let mut order = VecDeque::new();
         for p in items {
@@ -103,7 +83,7 @@ fn outbox() -> &'static Mutex<Outbox> {
             }
             map.insert(key, p);
         }
-        spawn_flusher();
+        crate::sidecar::spawn_flusher("outbox-flush", &FILE.dirty, write_disk);
         Mutex::new(Outbox { map, order })
     })
 }
@@ -220,7 +200,7 @@ pub(crate) fn remove(event: &Event) {
     let mut held = outbox().lock();
     if held.map.remove(&key).is_some() {
         held.order.retain(|o| o != &key);
-        DIRTY.store(true, Ordering::Relaxed);
+        FILE.dirty.store(true, Ordering::SeqCst);
     }
 }
 
@@ -234,7 +214,7 @@ pub(crate) fn mark_attempt(event: &Event) {
     if let Some(p) = held.map.get_mut(&key) {
         p.attempts += 1;
         p.next_try_at = now + backoff(p.attempts);
-        DIRTY.store(true, Ordering::Relaxed);
+        FILE.dirty.store(true, Ordering::SeqCst);
     }
 }
 
@@ -249,7 +229,7 @@ pub(crate) fn reschedule(event: &Event, at: u64) {
         && p.next_try_at < at
     {
         p.next_try_at = at;
-        DIRTY.store(true, Ordering::Relaxed);
+        FILE.dirty.store(true, Ordering::SeqCst);
     }
 }
 
@@ -284,68 +264,24 @@ fn stored_event(event: &Event) -> Option<Event> {
     outbox().lock().map.get(&key).map(|p| p.event.clone())
 }
 
+/// Durable before visible: the enqueue's write-ahead guarantee is only
+/// honest if the bytes survive a power cut, so the write syncs before its
+/// rename. The rename isn't synced: a crash there at worst brings back
+/// the previous queue, which re-publishes (relays dedupe by id).
 fn write_disk() {
-    // Snapshot under the lock, serialize OUTSIDE it (audit perf: the
-    // same mutex must never gate a JSON-format behind a render lookup).
-    let snap: Vec<Pending> = {
+    // Snapshot under the queue lock; serialize and write outside it. A
+    // failed write is logged and stays due.
+    let _ = FILE.save(|| {
         let held = outbox().lock();
-        held.order
-            .iter()
-            .filter_map(|k| held.map.get(k))
-            .cloned()
-            .collect()
-    };
-    let body = serde_json::to_string(&Stored { items: snap }).unwrap_or_default();
-    let path = config::state_file(config::files::OUTBOX_PENDING);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let tmp = path.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
-    use std::os::unix::fs::OpenOptionsExt;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-    else {
-        return;
-    };
-    use std::io::Write as _;
-    if f.write_all(body.as_bytes()).is_ok() {
-        // Durable-before-visible: the enqueue's write-ahead guarantee is
-        // only honest if the bytes survive a power cut. sync_all before
-        // the rename; the rename itself stays non-fsynced — a crash
-        // reverting it at worst resurrects the PREVIOUS queue state,
-        // which re-publishes an event (relays dedupe by id).
-        let synced = f.sync_all().is_ok();
-        drop(f);
-        if synced {
-            let _ = std::fs::rename(&tmp, &path);
-            DIRTY.store(false, Ordering::Relaxed);
-        } else {
-            let _ = std::fs::remove_file(&tmp);
+        Stored {
+            items: held
+                .order
+                .iter()
+                .filter_map(|k| held.map.get(k))
+                .cloned()
+                .collect(),
         }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-fn spawn_flusher() {
-    std::thread::Builder::new()
-        .name("outbox-flush".into())
-        .spawn(|| {
-            loop {
-                std::thread::park_timeout(std::time::Duration::from_secs(FLUSH_SECS));
-                if DIRTY.swap(false, Ordering::Relaxed) {
-                    write_disk();
-                }
-            }
-        })
-        .ok();
+    });
 }
 
 /// The publish target set (publish.ts relay resolution, extended):

@@ -6,6 +6,117 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## 0.15.0 - 2026-11-28
+
+Drafts, rebuilt. Every kind of post can be a draft now: notes, replies,
+quotes, photos, videos, polls and articles. Each draft syncs on its own,
+encrypted, using NIP-37, so it can also show up in other apps that support
+it, such as Dark Wisp. Opening a draft no longer removes it. It stays
+until its post is published or scheduled, or you delete it, so undoing a
+post keeps it too. Compose starts blank, with a Resume draft line when
+there is one to pick up. Your writing is saved on this computer every
+couple of seconds, so a crash or a lost connection doesn't cost you your
+words, and it syncs when you close the composer. If you edit a draft on
+two devices, both versions are kept. A draft from another app that Satori
+can't edit without losing part of it opens read-only, with a Copy text
+button. If you have private relays set up (kind 10013), drafts sync only
+to those. Settings, Relays now shows that list and lets you change it. It
+may have been set by another app. If a relay stops drafts from syncing,
+the Drafts page names it. Signing out warns you if any drafts haven't synced. Drafts
+from earlier versions are imported once. Earlier versions of Satori won't
+see drafts made in this one.
+
+This also fixes a way to lose every draft: closing an empty composer
+before your synced drafts had loaded, or after your signer failed to
+decrypt them, could erase them all.
+
+Browse replaces Articles in the sidebar. Pick Articles, Photos, Videos or
+Polls to see just those posts from people you follow, or add any of them
+as a column. Photos and Videos show photo and video posts, not notes with
+media attached. With columns on, the Browse button is hidden, because the
++ button adds the same pages. Your existing Articles columns still work,
+and so does the A shortcut. Home stays as it was. Live updates on Home also no longer
+depend on which of your columns loads first. A page with nothing saved yet
+now shows that it is loading until your relays answer, instead of saying
+"Quiet here" too soon.
+
+Polls remember your vote. A poll you already voted in shows your choice
+and the results instead of asking you to vote again, wherever it appears,
+and voting on one page updates the others. Votes cast in other apps show
+too when they are on your relays or the poll's. Votes now also go to the
+relays a poll asks for, and results include the votes there (up to five
+relays for each poll). Results now count each person's newest
+vote from before the poll closed, and one choice per vote in
+single-choice polls.
+
+Security: this release updates the nostr libraries (nostr 0.45.8,
+nostr-sdk 0.45.7, nostr-connect 0.45.4). Satori did not check that replies
+on your signer's relay really came from your signer (GHSA-p75g-5jp7-w3wj,
+rated high). Someone else on that relay could make signing requests fail
+and, with a lucky guess, fake a reply. Your private key was never at risk
+from this, because Satori never has it. Satori now ignores replies from
+anyone else, and checks that each signed event is the one it asked for. A
+signer that changes a post before signing it will now get an error.
+
+If Satori hits an internal error, it saves the code location to
+`crashes.log` in its data folder on your computer. Nothing is sent
+anywhere. Error details that could include private text, such as part of
+a note, are left out. This doesn't catch every kind of crash.
+
+Privacy: Satori now signs in only to your own relays: the ones in your
+relay list and your private relays. Before, any relay that asked could
+learn which account you use, including one chosen by a poll's author, and
+your signer could be asked to approve it. Other relays that require
+sign-in may no longer load. Satori's data folder can now be read only by
+your user account on the computer.
+
+Switching accounts: if your signer was slow, your last account's follows,
+mutes, bookmarks, filters or relays could load into the next account, and
+some could have been published in its lists. Satori now checks which
+account is signed in before it changes any of these.
+
+Much less writing to disk: saving someone's follow list no longer adds
+search entries for everyone on it, which Satori never used. In a test on a
+copy of a large store, saving 40 lists of 850 people wrote about 39 MB
+instead of 851 MB. Cleanup of old data also uses less memory, and long
+sessions no longer keep poll and goal data for posts that have scrolled
+far out of view.
+
+Safer files: if the file holding your queued or scheduled posts is
+damaged, Satori keeps a copy. If it can't be read, Satori won't replace
+it. If a scheduled post can't be saved, Satori says so instead of showing
+it as scheduled. The compact copy of the store is used only if it holds
+exactly the same posts, and posts deleted while it was being made stay
+deleted.
+
+Filters: several large patterns could stop all your patterns from
+working, and muted hashtags in some alphabets could be missed. Both are
+fixed.
+
+Backups: exporting your lists could save an old version of your follows,
+mutes, bookmarks or relay list if your relays sent more than one. Satori
+now saves the newest version it can find. Backups made in earlier
+versions may contain old lists, and restoring one replaces your current
+lists, so export a new backup.
+
+Relay list: Satori now looks for a newer relay list before publishing
+yours, so it doesn't undo a change you made in another app. If it finds
+one, use Reload to see it. A relay with read and write both turned off is
+no longer removed without warning, and you can't add the same relay
+twice. Relay addresses keep capital letters after the domain, such as in
+an access code. Satori no longer disconnects your own relays as idle.
+
+Sign out works again: the first click closed the menu instead of asking
+you to confirm.
+
+Smaller fixes: private relays get more time to answer when drafts sync,
+and if syncing fails, the log says why without naming the relay. The
+composer no longer gets stuck if a post or schedule ends without an
+answer. Errors caused by relays or limits no longer say "bunker
+connect failed". The app descriptions no longer mention direct messages
+or Tor, which Satori doesn't have, or say that videos never download
+before you tap: Satori may fetch the start of one for its preview.
+
 ## 0.14.0 - 2026-11-27
 
 Spam replies no longer ring the bell. Someone none of your follows follow

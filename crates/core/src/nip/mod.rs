@@ -13,6 +13,7 @@
 //! | `podcast` | F4 — podcast episodes |
 //! | `wiki` | 54 — wiki topics (AsciiDoc subset) |
 //! | `repo` | 34 — git repositories |
+//! | `nip37` | 37 — draft wraps (kind 31234) |
 //! | `nip78` | 78 — app data (encrypted prefs sync) |
 //! | `nip19` | 19 — bech32 entities (the shareable nevent/naddr) |
 //! | `payto` | A3 — payment targets (kind 10133) |
@@ -29,6 +30,7 @@ pub mod highlight;
 pub mod imeta;
 pub mod nip10;
 pub mod nip19;
+pub mod nip37;
 pub mod nip78;
 pub mod payto;
 pub mod podcast;

@@ -22,13 +22,67 @@ use satori_core::nip::nip10;
 use super::{actions, cards, content, engagement, nav, nav::Nav, quotes, states};
 use crate::{icons, media, theme};
 
+/// The sidebar's Browse pages (D126): one type of post, from follows.
+/// Photos and Videos are the dedicated kinds only, not notes that carry
+/// media.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Browse {
+    Articles,
+    Photos,
+    Videos,
+    Polls,
+}
+
+impl Browse {
+    /// Menu order.
+    pub(crate) const ALL: [Browse; 4] = [
+        Browse::Articles,
+        Browse::Photos,
+        Browse::Videos,
+        Browse::Polls,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Browse::Articles => "Articles",
+            Browse::Photos => "Photos",
+            Browse::Videos => "Videos",
+            Browse::Polls => "Polls",
+        }
+    }
+
+    /// Its saved-column key. "articles" is older than Browse: keep it.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Browse::Articles => "articles",
+            Browse::Photos => "photos",
+            Browse::Videos => "videos",
+            Browse::Polls => "polls",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|b| b.key() == key)
+    }
+
+    fn kinds(self) -> Vec<Kind> {
+        let kinds: &[u16] = match self {
+            Browse::Articles => &[30023],
+            Browse::Photos => &[20],
+            Browse::Videos => &[21, 22],
+            Browse::Polls => &[1068],
+        };
+        kinds.iter().map(|k| Kind::Custom(*k)).collect()
+    }
+}
+
 /// Which surface a feed pane carries: the timeline (the visible catalog),
 /// the articles shelf (kind 30023 from the same follows), or a hashtag
 /// timeline (Phase 2 §4.2 — the `#t` filter, any author).
 #[derive(Clone, PartialEq)]
 pub(crate) enum FeedMode {
     Timeline,
-    Articles,
+    Browse(Browse),
     Hashtag(String),
     /// One author's notes — the profile page's Notes tab (an embedded Feed
     /// entity; the profile view only renders the header + media strips).
@@ -68,7 +122,8 @@ impl FeedMode {
             | FeedMode::Hashtag(_)
             | FeedMode::Profile(_)
             | FeedMode::Bookmarks => satori_core::store::visible_kinds(),
-            FeedMode::Articles => vec![Kind::Custom(30023)],
+            // Asked for by name, so the content prefs don't apply.
+            FeedMode::Browse(which) => which.kinds(),
         }
     }
 }
@@ -225,9 +280,17 @@ impl Feed {
         Self::with_mode(core, FeedMode::Timeline, cx)
     }
 
-    /// The articles shelf: same follows, same paging, kind 30023 only.
-    pub fn articles(core: Arc<Core>, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(core, FeedMode::Articles, cx)
+    /// A Browse page: same follows, same paging, one type of post.
+    pub(crate) fn browse(core: Arc<Core>, which: Browse, cx: &mut Context<Self>) -> Self {
+        Self::with_mode(core, FeedMode::Browse(which), cx)
+    }
+
+    /// Which Browse page this is. None on other modes.
+    pub(crate) fn browsing(&self) -> Option<Browse> {
+        match self.mode {
+            FeedMode::Browse(which) => Some(which),
+            _ => None,
+        }
     }
 
     /// The hashtag timeline (Phase 2 §4.2): the `#t` filter, any author —
@@ -362,7 +425,7 @@ impl Feed {
                                     FeedMode::Hashtag(_)
                                         | FeedMode::Profile(_)
                                         | FeedMode::Bookmarks
-                                        | FeedMode::Articles
+                                        | FeedMode::Browse(_)
                                 ) {
                                     return;
                                 }
@@ -381,6 +444,11 @@ impl Feed {
                     // snapshot invalidation every data change rides.
                     Ok(Live::Engagement) => {
                         if this.update(cx, |feed, cx| feed.on_engagement(cx)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Live::Voted(id)) => {
+                        if this.update(cx, |feed, cx| feed.on_voted(id, cx)).is_err() {
                             break;
                         }
                     }
@@ -422,7 +490,7 @@ impl Feed {
         match &self.mode {
             FeedMode::Hashtag(tag) => format!("#{tag}"),
             FeedMode::Timeline => "Feed".into(),
-            FeedMode::Articles => "Articles".into(),
+            FeedMode::Browse(which) => which.label().into(),
             FeedMode::Bookmarks => "Bookmarks".into(),
             // Author feeds nest inside the profile pane, which carries its
             // own header — this title never renders.
@@ -549,6 +617,18 @@ impl Feed {
         for note in self.notes.drain(to..) {
             self.note_ids.remove(&note.id);
         }
+        // Their poll and goal data too. A poll that comes back is loaded
+        // again, our own vote included.
+        let polls: HashSet<EventId> = self
+            .notes
+            .iter()
+            .filter_map(poll_in)
+            .map(|poll| poll.id)
+            .collect();
+        self.poll_tallies.retain(|id, _| polls.contains(id));
+        self.poll_sel.retain(|id, _| polls.contains(id));
+        let note_ids = &self.note_ids;
+        self.goal_msat.retain(|id, _| note_ids.contains(id));
         // The end cap replaces the dropped tail: range to..old_len becomes
         // one row. Rows above `to` (the reader's anchor) keep their heights.
         self.list.splice(to..old_len, 1);
@@ -585,6 +665,8 @@ impl Feed {
     /// Retry action only re-runs a relay round trip — it never pages.
     fn retry_load(&mut self, cx: &mut Context<Self>) {
         self.error = None;
+        // Nothing to show yet: loading again, not "Quiet here".
+        self.first_load = self.notes.is_empty();
         let rx = match &self.mode {
             FeedMode::Hashtag(tag) => self.core.hashtag(tag.clone()),
             FeedMode::Profile(who) => self.core.profile(*who),
@@ -662,6 +744,16 @@ impl Feed {
                 }
             }
             FeedEvent::Profiles(profiles) => self.absorb_profiles(profiles, cx),
+            FeedEvent::OwnBallots(mine) => {
+                for (id, picks) in mine {
+                    self.voted.insert(id);
+                    // Not if the poll was trimmed while this loaded.
+                    if self.poll_tallies.contains_key(&id) {
+                        self.poll_sel.insert(id, picks);
+                    }
+                }
+                cx.notify();
+            }
             FeedEvent::CommentCounts(counts) => {
                 // The bubble count: same-height patch (a digit appears in
                 // an existing row slot) — no reflow, the anchor survives.
@@ -749,6 +841,8 @@ impl Feed {
         // dedups): re-scanning the whole window re-classified every token
         // of every note on every landing (audit perf M6).
         let mut mention_candidates: Vec<PublicKey> = Vec::new();
+        // Polls that just landed: one ask for our own votes in them.
+        let mut polls: Vec<Event> = Vec::new();
         for note in notes {
             // The paging anchor advances on EVERY incoming note — even a
             // deduped repeat or a filtered kind marks where the stream has
@@ -784,8 +878,9 @@ impl Feed {
             }
             self.want_images(&note, cx);
             quotes::want_quotes(self, &note, cx);
-            if u16::from(note.kind) == 1068 {
-                self.want_poll(&note, cx);
+            if let Some(poll) = poll_in(&note) {
+                self.want_poll(&poll, cx);
+                polls.push(poll);
             }
             if u16::from(note.kind) == 9041 {
                 self.want_goal(&note, cx);
@@ -796,6 +891,10 @@ impl Feed {
             self.notes.push(note);
         }
         self.notes.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+        if !polls.is_empty() {
+            let rx = self.core.own_ballots(polls);
+            self.pump(rx, cx);
+        }
         // Ask core for any authors we still can't name — the note's author
         // plus mentioned pubkeys, so a mention renders @name instead of
         // @npub1… (TODO(port): content.ts mentionPubkeys — hydrate before
@@ -950,26 +1049,44 @@ impl Feed {
 
     /// Tallies for a poll card (cards.rs poll_card): core drains the kind
     /// 1018 votes; the id rides the pump closure (PollVotes carries none).
-    fn want_poll(&mut self, note: &Event, cx: &mut Context<Self>) {
-        if self.poll_tallies.contains_key(&note.id) {
-            return;
-        }
+    fn want_poll(&mut self, poll: &Event, cx: &mut Context<Self>) {
         // Reserve so re-renders don't re-request while loading.
-        self.poll_tallies.insert(note.id, vec![]);
-        let id = note.id;
-        let mut rx = self.core.poll_votes(id);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.poll_tallies.entry(poll.id) {
+            slot.insert(vec![]);
+            self.load_tally(poll, cx);
+        }
+    }
+
+    fn load_tally(&mut self, poll: &Event, cx: &mut Context<Self>) {
+        let id = poll.id;
+        let mut rx = self.core.poll_votes(poll);
         cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.recv().await {
-                if let FeedEvent::PollVotes(t) = ev {
-                    let _ = this.update(cx, |this, cx| {
-                        this.poll_tallies.insert(id, t);
+                let _ = this.update(cx, |this, cx| match ev {
+                    FeedEvent::PollVotes(t) => {
+                        // Gone if the poll was trimmed while this loaded.
+                        if let Some(slot) = this.poll_tallies.get_mut(&id) {
+                            *slot = t;
+                        }
+                        this.touch();
                         cx.notify();
-                    });
-                }
+                    }
+                    // Our own vote turned up among them.
+                    ev @ FeedEvent::OwnBallots(_) => this.on_event(ev, cx),
+                    _ => {}
+                });
             }
         })
         .detach();
-        cx.notify();
+    }
+
+    /// A vote went out from some page: show it here if the poll is here.
+    fn on_voted(&mut self, id: EventId, cx: &mut Context<Self>) {
+        if let Some(poll) = self.notes.iter().filter_map(poll_in).find(|p| p.id == id) {
+            self.load_tally(&poll, cx);
+            let rx = self.core.own_ballots(vec![poll]);
+            self.pump(rx, cx);
+        }
     }
 
     /// Progress for a goal card (cards.rs goal_card): core sums the zap
@@ -986,7 +1103,10 @@ impl Feed {
             while let Some(ev) = rx.recv().await {
                 if let FeedEvent::GoalMsat(gid, msat) = ev {
                     let _ = this.update(cx, |this, cx| {
-                        this.goal_msat.insert(gid, msat);
+                        if let Some(slot) = this.goal_msat.get_mut(&gid) {
+                            *slot = msat;
+                        }
+                        this.touch();
                         cx.notify();
                     });
                 }
@@ -1034,20 +1154,7 @@ impl Feed {
                     let _ = this.update(cx, |this, cx| {
                         this.voted.insert(id);
                         this.touch();
-                        // Fresh tally including our own vote.
-                        let mut rx = this.core.poll_votes(id);
-                        cx.spawn(async move |this, cx| {
-                            while let Some(ev) = rx.recv().await {
-                                if let FeedEvent::PollVotes(t) = ev {
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.poll_tallies.insert(id, t);
-                                        this.touch();
-                                        cx.notify();
-                                    });
-                                }
-                            }
-                        })
-                        .detach();
+                        // The tally follows on Live::Voted.
                         cx.notify();
                     });
                     break;
@@ -1224,6 +1331,17 @@ fn new_notes_label(n: usize) -> String {
         "99+ new notes".to_string()
     } else {
         format!("{n} new notes")
+    }
+}
+
+/// The poll a row shows: its own, or the one it reposts.
+fn poll_in(note: &Event) -> Option<Event> {
+    match u16::from(note.kind) {
+        1068 => Some(note.clone()),
+        6 | 16 => content::repost_inner_cached(note)
+            .filter(|inner| u16::from(inner.kind) == 1068)
+            .map(|inner| (*inner).clone()),
+        _ => None,
     }
 }
 
@@ -2002,5 +2120,24 @@ mod tests {
         // Deep reader — no trim, or the anchor would cross the range.
         assert_eq!(trim_target(1200, 721), None);
         assert_eq!(trim_target(1200, 1199), None);
+    }
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::*;
+
+    #[test]
+    fn saved_columns_reopen_on_their_page() {
+        for which in Browse::ALL {
+            assert_eq!(Browse::from_key(which.key()), Some(which));
+            // Each page's posts are kinds the timeline knows how to draw.
+            for kind in which.kinds() {
+                assert!(satori_core::store::FEED_KINDS.contains(&kind));
+            }
+        }
+        // Saved by every release before Browse.
+        assert_eq!(Browse::from_key("articles"), Some(Browse::Articles));
+        assert_eq!(Browse::from_key("from-a-later-release"), None);
     }
 }

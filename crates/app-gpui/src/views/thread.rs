@@ -736,11 +736,7 @@ impl ThreadView {
 /// LAST e tag), when that isn't the note itself — the same rule
 /// nest_replies uses to place rows.
 fn direct_parent_id(ev: &Event) -> Option<EventId> {
-    ev.tags
-        .clone()
-        .event_ids()
-        .last()
-        .filter(|pid| *pid != ev.id)
+    ev.tags.event_ids().last().filter(|pid| *pid != ev.id)
 }
 
 /// The NIP-10 tree, flattened pre-order with depths (thread.rs nest_replies).
@@ -757,7 +753,6 @@ fn nest_replies(replies: &[Event], held: &dyn Fn(&Event) -> bool) -> Vec<(Event,
         // Last e tag = direct parent (NIP-10 marked-e reads right-to-left).
         let parent = r
             .tags
-            .clone()
             .event_ids()
             .last()
             .filter(|pid| ids.contains(pid) && *pid != r.id);

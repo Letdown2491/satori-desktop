@@ -227,20 +227,10 @@ impl Core {
                         (Kind::TextNote, content, tags)
                     }
                 };
-                let unsigned = UnsignedEvent::new(
-                    me,
-                    Timestamp::from_secs(scheduled_at),
-                    kind,
-                    tags,
-                    content,
-                );
+                let unsigned =
+                    UnsignedEvent::new(me, Timestamp::from_secs(scheduled_at), kind, tags, content);
                 let signed = active.sign_report(unsigned).await?;
-                crate::scheduled::hold(&me, signed, scheduled_at).ok_or_else(|| {
-                    LoginError::Connect(format!(
-                        "you have reached the maximum of {} scheduled posts; cancel some to schedule more",
-                        crate::scheduled::MAX_PER_USER
-                    ))
-                })
+                crate::scheduled::hold(&me, signed, scheduled_at)
             })
         })
     }
@@ -264,7 +254,9 @@ impl Core {
         self.schedule_task(scheduled_at, move |active| {
             Box::pin(async move {
                 if draft.title.trim().is_empty() || draft.body.trim().is_empty() {
-                    return Err(LoginError::Other("an article needs a title and a body".into()));
+                    return Err(LoginError::Other(
+                        "an article needs a title and a body".into(),
+                    ));
                 }
                 let me = active.me();
                 let unsigned = UnsignedEvent::new(
@@ -275,12 +267,7 @@ impl Core {
                     draft.body.clone(),
                 );
                 let signed = active.sign_report(unsigned).await?;
-                crate::scheduled::hold(&me, signed, scheduled_at).ok_or_else(|| {
-                    LoginError::Connect(format!(
-                        "you have reached the maximum of {} scheduled posts; cancel some to schedule more",
-                        crate::scheduled::MAX_PER_USER
-                    ))
-                })
+                crate::scheduled::hold(&me, signed, scheduled_at)
             })
         })
     }
@@ -389,7 +376,6 @@ impl Core {
         let core = Arc::clone(self);
         self.publish_task(move |active, tx| {
             Box::pin(async move {
-                const ID_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
                 let mut tag_list: Vec<Tag> = Vec::new();
                 for (n, label) in options.iter().enumerate() {
                     tag_list.push(Tag::custom(
@@ -887,7 +873,7 @@ impl Core {
     /// (the opt-out sweep), refusing loudly rather than leaking.
     pub(super) async fn commit_broadcast(active: &Active, event: &Event) -> Result<()> {
         if !crate::routing::broadcastable(u16::from(event.kind)) {
-            return Err(LoginError::Connect(format!(
+            return Err(LoginError::Other(format!(
                 "kind {} is not broadcastable (personal kinds skip the everywhere publish)",
                 u16::from(event.kind)
             )));
@@ -919,7 +905,7 @@ impl Core {
             Ok(())
         } else {
             let n = report.failed.len();
-            Err(LoginError::Connect(format!(
+            Err(LoginError::Other(format!(
                 "no relay accepted the event ({n} tried); queued for retry"
             )))
         }
@@ -1000,7 +986,7 @@ impl Core {
                 );
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await?;
-                core.own_liked.lock().insert(target.id);
+                let _ = core.with_session(active, |_| core.own_liked.lock().insert(target.id));
                 Ok(())
             })
         })
@@ -1082,7 +1068,7 @@ impl Core {
                     let signed = active.sign_report(unsigned).await?;
                     Self::commit(active, &signed, tx).await?;
                 }
-                core.own_bookmarked.lock().insert(target.id);
+                let _ = core.with_session(active, |_| core.own_bookmarked.lock().insert(target.id));
                 Ok(())
             })
         })
@@ -1119,8 +1105,6 @@ impl Core {
                     let in_content = list_values(&entries, "e").any(|s| s == hex);
                     let in_tags = ev
                         .tags
-                        .clone()
-                        .to_vec()
                         .iter()
                         .any(|t| t.kind() == "e" && t.content() == Some(hex.as_str()));
                     if in_content || in_tags {
@@ -1159,7 +1143,7 @@ impl Core {
                         Self::commit(active, &signed, tx).await?;
                     }
                 }
-                core.own_bookmarked.lock().remove(&id);
+                let _ = core.with_session(active, |_| core.own_bookmarked.lock().remove(&id));
                 Ok(())
             })
         })
@@ -1197,7 +1181,7 @@ impl Core {
                     // the follows — seen-on can't narrow this one). Split
                     // at the REQ ceiling (WS1: OutboxRouter.kt
                     // MAX_ETAGS_PER_FILTER).
-                    let fallback: Vec<String> = INDEXERS.iter().map(|s| s.to_string()).collect();
+                    let fallback: Vec<String> = crate::pool::indexers();
                     for id_shard in outbox::chunk(&missing, outbox::MAX_ETAGS_PER_FILTER) {
                         let n = id_shard.len();
                         let filter = Filter::new().ids(id_shard).limit(n);
@@ -1226,186 +1210,6 @@ impl Core {
         })
     }
 
-    /// Save a composer draft (D38): replace-or-insert by slot — the
-    /// (reply, quote) pair; an empty text DELETES the slot (closing a
-    /// compose empty clears a stale draft, the session stash's semantics).
-    /// `attachments` (v1.4) ride the entry: the uploaded imeta arrays,
-    /// verbatim — the blobs are already on Blossom (upload-at-attach).
-    /// `photo_post` (issue #3 WS1) rides too: the composer tab the draft
-    /// was written in decides the publish kind on restore.
-    /// The whole array re-encrypts into the one NIP-78 event and rides
-    /// commit() (30078 is coordinate-keyed, the outbox retries it).
-    /// Optimistic (v1.1): the in-memory array spends immediately so the
-    /// composer/Library never wait on the relay round; a failed publish
-    /// restores what was spent.
-    pub fn save_draft(
-        self: &Arc<Self>,
-        reply_to: Option<EventId>,
-        quote: Option<EventId>,
-        text: String,
-        attachments: Vec<Vec<String>>,
-        photo_post: bool,
-    ) -> PublishRx {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let this = Arc::clone(self);
-        // Optimistic (v1.1): the in-memory array updates NOW — the
-        // composer open and the Library rows react instantly — and the
-        // publish rides behind; a failed publish RESTORES the spent
-        // entries (D38's "failed save leaves the slot intact", just
-        // without the wait).
-        let key = (
-            reply_to.map(|e| e.to_string()),
-            quote.map(|e| e.to_string()),
-        );
-        let (plain, spent) = {
-            let mut drafts = this.own_drafts.lock().clone();
-            // Satori's own slot entries replace by (reply, quote);
-            // imported (id-marked) entries only ever leave through
-            // drop_draft (their wrap is a separate event).
-            let mut spent: Vec<DraftEntry> = drafts
-                .iter()
-                .filter(|d| d.id.is_none() && d.matches(key.0.as_deref(), key.1.as_deref()))
-                .cloned()
-                .collect();
-            drafts.retain(|d| d.id.is_some() || !d.matches(key.0.as_deref(), key.1.as_deref()));
-            if !text.trim().is_empty() {
-                let entry = DraftEntry {
-                    text,
-                    reply_to: key.0,
-                    quote: key.1,
-                    id: None,
-                    attachments,
-                    photo_post,
-                    at: Timestamp::now().as_secs(),
-                };
-                spent.push(entry.clone());
-                drafts.push(entry);
-            }
-            let plain = serde_json::to_string(&drafts).unwrap_or_default();
-            *this.own_drafts.lock() = drafts;
-            (plain, spent)
-        };
-        self.rt.spawn(async move {
-            let res: Result<()> = async {
-                let active = this.active().await?;
-                let me = active.me();
-                let content = active.signer.nip44_encrypt_self(&me, &plain).await?;
-                let unsigned = UnsignedEvent::new(
-                    me,
-                    Timestamp::now(),
-                    Kind::Custom(30078),
-                    [Tag::custom("d", ["satori/drafts"])],
-                    content,
-                );
-                let signed = active.sign_report(unsigned).await?;
-                Self::commit(&active, &signed, &tx).await?;
-                Ok(())
-            }
-            .await;
-            if let Err(e) = res {
-                // Restore: the spent entries come back unless a newer
-                // save already re-filled the slot.
-                let mut drafts = this.own_drafts.lock().clone();
-                for d in spent {
-                    if !drafts.contains(&d) {
-                        drafts.push(d);
-                    }
-                }
-                *this.own_drafts.lock() = drafts;
-                let _ = tx.send(PublishEvent::Failed {
-                    token: 0,
-                    error: e.to_string(),
-                });
-            } else {
-                let _ = tx.send(PublishEvent::Committed { token: 0 });
-            }
-        });
-        rx
-    }
-
-    /// Drop a draft entry (D38 v1.1): remove it from the array and
-    /// republish the stash; an imported entry's kind 31234 wrap is ALSO
-    /// republished with empty content — NIP-37's delete (the empty shell
-    /// sits on the relays until its NIP-40 expiry purges it).
-    pub fn drop_draft(self: &Arc<Self>, id: String) -> PublishRx {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let this = Arc::clone(self);
-        // Optimistic (v1.1): the entry leaves the in-memory array NOW —
-        // the row vanishes the moment the tap lands — and the publishes
-        // (the 30078 stash, then the wrap's NIP-37 empty-content delete)
-        // ride behind; a failed publish restores the entry.
-        let (plain, spent) = {
-            let mut drafts = this.own_drafts.lock().clone();
-            let spent: Vec<DraftEntry> = drafts
-                .iter()
-                .filter(|d| d.id.as_deref() == Some(id.as_str()))
-                .cloned()
-                .collect();
-            drafts.retain(|d| d.id.as_deref() != Some(id.as_str()));
-            let plain = serde_json::to_string(&drafts).unwrap_or_default();
-            *this.own_drafts.lock() = drafts;
-            (plain, spent)
-        };
-        self.rt.spawn(async move {
-            let res: Result<()> = async {
-                let active = this.active().await?;
-                let me = active.me();
-                let content = active.signer.nip44_encrypt_self(&me, &plain).await?;
-                let unsigned = UnsignedEvent::new(
-                    me,
-                    Timestamp::now(),
-                    Kind::Custom(30078),
-                    [Tag::custom("d", ["satori/drafts"])],
-                    content,
-                );
-                let signed = active.sign_report(unsigned).await?;
-                Self::commit(&active, &signed, &tx).await?;
-                // The wrap itself: NIP-37's delete — republish with empty
-                // content (relays keep the empty shell until NIP-40 expiry).
-                if let Ok(Some(wrap)) = active
-                    .pool
-                    .store
-                    .latest_by_kind_d(me, Kind::Custom(31234), &id)
-                    .await
-                {
-                    let unsigned = UnsignedEvent::new(
-                        me,
-                        Timestamp::now(),
-                        Kind::Custom(31234),
-                        wrap.tags.clone().to_vec(),
-                        "",
-                    );
-                    let signed = active.sign_report(unsigned).await?;
-                    Self::commit(&active, &signed, &tx).await?;
-                }
-                Ok(())
-            }
-            .await;
-            if let Err(e) = res {
-                let mut drafts = this.own_drafts.lock().clone();
-                for d in spent {
-                    if !drafts.contains(&d) {
-                        drafts.push(d);
-                    }
-                }
-                *this.own_drafts.lock() = drafts;
-                let _ = tx.send(PublishEvent::Failed {
-                    token: 0,
-                    error: e.to_string(),
-                });
-            } else {
-                let _ = tx.send(PublishEvent::Committed { token: 0 });
-            }
-        });
-        rx
-    }
-
-    /// The synced drafts, snapshot (the Library's Drafts tab reads it at
-    /// render — pane switches notify on every path that changes it).
-    pub fn own_draft_list(&self) -> Vec<DraftEntry> {
-        self.own_drafts.lock().clone()
-    }
-
     /// One note by id (D38: the Drafts tab restores a draft's reply/quote
     /// context): the store first, then a targeted ids query on the
     /// indexers — the ParentNote resolution's pattern, with the same
@@ -1424,8 +1228,7 @@ impl Core {
                     Some(ev) if !nip40::is_expired(&ev) && !deletions::is_deleted(&ev) => Some(ev),
                     _ => {
                         let filter = Filter::new().ids(vec![id]).limit(1);
-                        let fallback: Vec<String> =
-                            INDEXERS.iter().map(|s| s.to_string()).collect();
+                        let fallback: Vec<String> = crate::pool::indexers();
                         active
                             .pool
                             .get_from(&fallback, &filter)
@@ -1469,10 +1272,7 @@ impl Core {
     /// TTL-gated (7d), background, fire-and-forget — capabilities are
     /// whispers, not routing. Spawned wherever the read set joins the pool.
     pub(super) fn spawn_relay_info(&self, reads: &[String]) {
-        let mut urls: Vec<String> = crate::pool::INDEXERS
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut urls: Vec<String> = crate::pool::indexers();
         urls.extend(reads.iter().cloned());
         urls.sort();
         urls.dedup();
@@ -1552,11 +1352,26 @@ impl Core {
     /// relays the user just removed). Membership lists (follows, mutes,
     /// bookmarks) are toggles, and they derive from the newest known
     /// event below.
-    pub fn set_relays(self: &Arc<Self>, read: Vec<String>, write: Vec<String>) -> PublishRx {
+    ///
+    /// `seen` is the (read, write) lists the edit started from: a newer
+    /// list, say from another app, is never replaced unseen (D134).
+    pub fn set_relays(
+        self: &Arc<Self>,
+        seen: (Vec<String>, Vec<String>),
+        read: Vec<String>,
+        write: Vec<String>,
+    ) -> PublishRx {
         let core = Arc::clone(self);
         self.publish_task(move |active, _tx| {
             Box::pin(async move {
                 let me = active.me();
+                let also = crate::routing::broadcast_targets(
+                    &active.write_relays,
+                    &active.pool.read_relays(),
+                );
+                let after = core
+                    .check_relay_list(active, seen, &crate::pool::indexers(), &also)
+                    .await?;
                 let mut tags: Vec<Tag> = Vec::new();
                 for url in &read {
                     let marker = if write.contains(url) {
@@ -1572,16 +1387,16 @@ impl Core {
                     }
                     tags.push(relay_tag(url, Some("write")));
                 }
-                let unsigned = UnsignedEvent::new(me, Timestamp::now(), Kind::RelayList, tags, "");
+                // Newer than the old one even if this clock is behind.
+                let at = Timestamp::from(Timestamp::now().as_secs().max(after));
+                let unsigned = UnsignedEvent::new(me, at, Kind::RelayList, tags, "");
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit_broadcast(active, &signed).await?;
-                {
-                    let mut a = core.active.lock();
-                    if let Some(a) = a.as_mut() {
-                        a.read_relays = read.clone();
-                        a.write_relays = write.clone();
-                    }
-                }
+                core.with_session(active, |a| {
+                    a.read_relays = read.clone();
+                    a.write_relays = write.clone();
+                    a.pool.set_own_relays(read.iter().chain(&write));
+                })?;
                 // New reads join the pool; reads the user dropped are
                 // retired live (they used to drain only on restart).
                 active.pool.set_reads(&read).await;
@@ -1589,6 +1404,67 @@ impl Core {
                 Ok(())
             })
         })
+    }
+
+    /// Look for a newer relay list, and refuse the edit if what's newest
+    /// isn't `seen`. Most of `must` has to answer, but `also` doesn't:
+    /// those are the user's own relays, and dead ones have to be
+    /// removable. Returns the earliest date a replacement can have.
+    pub(super) async fn check_relay_list(
+        &self,
+        active: &Active,
+        seen: (Vec<String>, Vec<String>),
+        must: &[String],
+        also: &[String],
+    ) -> Result<u64> {
+        let pool = &active.pool;
+        let mut ask = must.to_vec();
+        for url in also {
+            if !ask.contains(url) {
+                ask.push(url.clone());
+            }
+        }
+        let filter = Filter::new().kind(Kind::RelayList).author(active.me);
+        let budget = std::time::Duration::from_secs(5);
+        let got = pool.fetch_answered(&ask, filter, budget).await;
+        let store_err = |e: String| LoginError::Other(format!("relay list store: {e}"));
+        for ev in got.events.iter().filter(|ev| ev.kind == Kind::RelayList) {
+            let saved = pool.store.save(ev).await;
+            saved.map_err(|e| store_err(e.to_string()))?;
+        }
+        let missed = must.iter().filter(|u| got.unanswered.contains(u)).count();
+        if missed * 2 >= must.len() {
+            return Err(LoginError::Other(
+                "too few relays answered to check for a newer relay list, so try again".into(),
+            ));
+        }
+        let newest = pool
+            .store
+            .latest_by_kind(active.me, Kind::RelayList)
+            .await
+            .map_err(|e| store_err(e.to_string()))?;
+        let after = newest.as_ref().map_or(0, |ev| ev.created_at.as_secs() + 1);
+        let now = newest.map(|ev| outbox::parse_relay_list(&ev));
+        let now = now.unwrap_or_default();
+        let same = |a: &[String], b: &[String]| {
+            let keys = |urls: &[String]| -> HashSet<String> {
+                urls.iter().map(|u| outbox::relay_key(u)).collect()
+            };
+            keys(a) == keys(b)
+        };
+        if same(&now.read, &seen.0) && same(&now.write, &seen.1) {
+            return Ok(after);
+        }
+        // Use the newer list, so Reload in Settings shows it.
+        self.with_session(active, |a| {
+            a.read_relays = now.read.clone();
+            a.write_relays = now.write.clone();
+            a.pool.set_own_relays(now.read.iter().chain(&now.write));
+        })?;
+        pool.set_reads(&now.read).await;
+        Err(LoginError::Other(
+            "your relay list has changed. Reload it, then make your changes again".into(),
+        ))
     }
 
     /// Follow / unfollow (NIP-02 kind:3 read-modify-write).
@@ -1623,18 +1499,15 @@ impl Core {
                     UnsignedEvent::new(me, Timestamp::now(), Kind::ContactList, tags, content);
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await?;
-                {
-                    let mut a = core.active.lock();
-                    if let Some(a) = a.as_mut() {
-                        if follow {
-                            if !a.follows.contains(&who) {
-                                a.follows.push(who);
-                            }
-                        } else {
-                            a.follows.retain(|f| f != &who);
+                let _ = core.with_session(active, |a| {
+                    if follow {
+                        if !a.follows.contains(&who) {
+                            a.follows.push(who);
                         }
+                    } else {
+                        a.follows.retain(|f| f != &who);
                     }
-                }
+                });
                 Ok(())
             })
         })
@@ -1655,14 +1528,16 @@ impl Core {
                 let me = active.me();
                 let hex = who.to_string();
                 let stored = Self::latest_list_event(active, me, Kind::Custom(10000), None).await;
-                let mut mirror: Vec<String> = core.muted.lock().iter().map(PublicKey::to_hex).collect();
+                let mut mirror: Vec<String> = core.with_session(active, |_| {
+                    core.muted.lock().iter().map(PublicKey::to_hex).collect()
+                })?;
                 let mut tags: Vec<Tag> = stored
                     .as_ref()
                     .map(|ev| ev.tags.clone().to_vec())
                     .unwrap_or_default();
                 let mut entries: Vec<Vec<String>> = Vec::new();
                 if let Some(ev) = &stored {
-                    for pk in ev.tags.clone().public_keys() {
+                    for pk in ev.tags.public_keys() {
                         mirror.push(pk.to_hex());
                     }
                     if !ev.content.is_empty() {
@@ -1699,11 +1574,13 @@ impl Core {
                 // The mirror becomes the published key set (D89 audit): it
                 // never shrank before, so an unmuted key survived it and
                 // the next unrelated toggle's union re-published it.
-                *core.muted.lock() = list_values(&entries, "p")
-                    .filter_map(|h| PublicKey::from_hex(h).ok())
-                    .collect();
-                // Keep the WoT qualification's mute screen in step.
-                core.push_wot_mutes();
+                let _ = core.with_session(active, |_| {
+                    *core.muted.lock() = list_values(&entries, "p")
+                        .filter_map(|h| PublicKey::from_hex(h).ok())
+                        .collect();
+                    // Keep the WoT qualification's mute screen in step.
+                    core.push_wot_mutes();
+                });
                 Ok(())
             })
         })
@@ -1738,6 +1615,7 @@ impl Core {
             list.retain(|v| v != &value);
         }
         crate::filter::set_list_rules(words, tags);
+        let core = Arc::clone(self);
         self.publish_task(move |active, tx| {
             Box::pin(async move {
                 if value.is_empty() {
@@ -1769,11 +1647,10 @@ impl Core {
                         }
                     }
                 }
-                let mirror: Vec<String> = if letter == "word" {
-                    crate::filter::words()
-                } else {
-                    crate::filter::hashtags()
-                };
+                let mirror: Vec<String> = core.with_session(active, |_| match letter {
+                    "word" => crate::filter::words(),
+                    _ => crate::filter::hashtags(),
+                })?;
                 let entries = list_rmw(entries, letter, mirror, &value, add);
                 if !add {
                     tags.retain(|t| !(t.kind() == letter && t.content() == Some(value.as_str())));
@@ -1785,12 +1662,16 @@ impl Core {
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await?;
                 let (words, hashtags) = mute_list_rules(&entries, &signed);
-                crate::filter::set_list_rules(words, hashtags);
+                let _ = core.with_session(active, |_| {
+                    crate::filter::set_list_rules(words, hashtags);
+                });
                 Ok(())
                 }
                 .await;
                 if res.is_err() {
-                    crate::filter::set_list_rules(prev.0, prev.1);
+                    let _ = core.with_session(active, |_| {
+                        crate::filter::set_list_rules(prev.0, prev.1);
+                    });
                 }
                 res
             })

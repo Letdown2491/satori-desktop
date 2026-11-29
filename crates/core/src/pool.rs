@@ -16,7 +16,7 @@
 //!   kind:5s record their pinned tombstones at the door; reads filter
 //!   kind:5 + expired + author-deleted at consume_and_filter (D34).
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -53,8 +53,15 @@ pub const INDEXERS: [&str; 5] = [
     "wss://purplepag.es",
 ];
 
+/// `INDEXERS`, owned.
+pub(crate) fn indexers() -> Vec<String> {
+    INDEXERS.iter().map(|s| s.to_string()).collect()
+}
+
 /// Per-query deadline (pool.ts 'page' budget): the DEFAULT (base) cap.
 const READ_BUDGET: Duration = Duration::from_secs(4);
+/// Longest `fetch_answered` waits for a connection before it gives up.
+const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// Adaptive-budget ends (pool.ts PAGE_MAX_WAIT / LIST_CEILING): a
 /// profiled-empty relay bails fast to the floor; a rich-but-truncating
 /// one gets rope toward the ceiling.
@@ -174,20 +181,59 @@ const ROUTED_CAP: usize = 60;
 /// key. A throwaway identity would authenticate and still gain nothing.
 /// The identity is attached at session activation and cleared at logout;
 /// a challenge arriving with no session fails, as it always has.
-#[derive(Clone, Default)]
-struct PoolIdentity(Arc<RwLock<Option<Signer>>>);
+///
+/// Only the user's own relays get an answer (D130): signing in tells a
+/// relay who is asking, and anyone can name a relay in a poll or a
+/// relay list. The match is by whole URL, not host.
+#[derive(Clone)]
+struct PoolIdentity(Arc<tokio::sync::watch::Sender<Identity>>);
+
+#[derive(Default)]
+struct Identity {
+    signer: Option<Signer>,
+    /// The account's NIP-65 relays.
+    listed: HashSet<String>,
+    /// Its private relays (NIP-37, kind 10013).
+    private: HashSet<String>,
+}
+
+impl Default for PoolIdentity {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::watch::Sender::new(
+            Identity::default(),
+        )))
+    }
+}
 
 impl PoolIdentity {
+    /// The relay lists are the last account's: they go with it.
     fn set(&self, signer: Signer) {
-        *self.0.write() = Some(signer);
+        self.0.send_replace(Identity {
+            signer: Some(signer),
+            ..Identity::default()
+        });
     }
 
     fn clear(&self) {
-        *self.0.write() = None;
+        self.0.send_replace(Identity::default());
     }
 
     fn get(&self) -> Option<Signer> {
-        self.0.read().clone()
+        self.0.borrow().signer.clone()
+    }
+
+    /// The signer, once `url` is one of the user's own relays. `None`
+    /// when signed out. For any other relay this stays pending until the
+    /// connection ends: an error would make the SDK drop every read
+    /// running on that relay, even reads that need no sign-in.
+    async fn signer_for(&self, url: &str) -> Option<Signer> {
+        let url = outbox::relay_key(url);
+        let mut identity = self.0.subscribe();
+        let now = identity
+            .wait_for(|i| i.signer.is_none() || i.listed.contains(&url) || i.private.contains(&url))
+            .await
+            .ok()?;
+        now.signer.clone()
     }
 }
 
@@ -213,7 +259,7 @@ impl Authenticator for PoolAuthenticator {
         challenge: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Event, SdkError>> + Send + 'a>> {
         Box::pin(async move {
-            let Some(signer) = self.0.get() else {
+            let Some(signer) = self.0.signer_for(relay_url.as_str()).await else {
                 return Err(SdkError::other("no session; not answering AUTH challenge"));
             };
             // NIP-42: kind 22242, ["relay", url], ["challenge", challenge],
@@ -239,7 +285,7 @@ pub struct Pool {
     /// The screening transport every non-user relay dials through
     /// (socks.rs). Held for the pool's lifetime; dropping it stops the
     /// listener. None only in tests that never connect.
-    screening: Option<crate::socks::ScreeningSocks>,
+    _screening: crate::socks::ScreeningSocks,
     #[cfg(test)]
     /// Test-only loopback exemption for the route screen (routable):
     /// lets the live-sub tests drive the real REQ plumbing against a
@@ -330,7 +376,7 @@ impl Pool {
             reads: Mutex::new(BTreeSet::new()),
             writes: Mutex::new(BTreeSet::new()),
             foreign_inflight: Mutex::new(HashMap::new()),
-            screening: Some(screening),
+            _screening: screening,
         })
     }
 
@@ -347,7 +393,7 @@ impl Pool {
 
     /// The route screen, through the pool: the real net_guard ruleset,
     /// plus the test instance's loopback exemption.
-    fn routable(&self, url: &str) -> bool {
+    pub(crate) fn routable(&self, url: &str) -> bool {
         #[cfg(test)]
         if self.allow_loopback
             // Host must BE 127.0.0.1, not merely start with it (the
@@ -374,6 +420,19 @@ impl Pool {
         self.identity.clear();
     }
 
+    /// The account's NIP-65 relays: ones we may sign in to. Set this
+    /// before connecting to them. A challenge that came first waits.
+    pub fn set_own_relays<'a>(&self, urls: impl IntoIterator<Item = &'a String>) {
+        let urls = urls.into_iter().map(|u| outbox::relay_key(u)).collect();
+        self.identity.0.send_modify(|i| i.listed = urls);
+    }
+
+    /// The account's private relays, also ones we may sign in to.
+    pub fn set_private_relays(&self, urls: &[String]) {
+        let urls = urls.iter().map(|u| outbox::relay_key(u)).collect();
+        self.identity.0.send_modify(|i| i.private = urls);
+    }
+
     /// Connect the read set. Write relays join at publish time.
     /// No read relays joined yet: the process's first bootstrap (D117's
     /// early dial runs only then; later surfaces find the pool live).
@@ -398,7 +457,7 @@ impl Pool {
         // from). Retired reads lose the exemption with the relay.
         let retired_reads: Vec<String>;
         {
-            let urls: Vec<String> = INDEXERS.iter().map(|s| s.to_string()).collect();
+            let urls: Vec<String> = indexers();
             let mut all = urls.clone();
             all.extend(own_reads.iter().cloned());
             let keep: HashSet<String> = all.into_iter().collect();
@@ -433,7 +492,7 @@ impl Pool {
             }
             let _ = self.client.remove_relay(url).force().await;
         }
-        let mut urls: Vec<String> = INDEXERS.iter().map(|s| s.to_string()).collect();
+        let mut urls: Vec<String> = indexers();
         urls.extend(own_reads.iter().cloned());
         for url in own_reads {
             crate::net_guard::allow_direct_url(url);
@@ -477,7 +536,7 @@ impl Pool {
     /// its outbox relays at arm time): it is re-stamped and spared —
     /// removing it would silently kill the live sub (no CLOSED, no
     /// reconnect, no re-arm).
-    async fn trim_routed(&self) {
+    pub(crate) async fn trim_routed(&self) {
         let mut victims: Vec<String> = {
             let mut map = self.routed.lock();
             let now = Instant::now();
@@ -506,6 +565,12 @@ impl Pool {
             stale.extend(over);
             stale
         };
+        // The user's own relays aren't temporary, even if a routed read
+        // used one too (D134).
+        {
+            let (writes, reads) = (self.writes.lock(), self.reads.lock());
+            victims.retain(|u| !writes.contains(u) && !reads.contains(u));
+        }
         // One snapshot (perf-lens audit): the in-use check below used
         // to await `client.relay()` per victim, serially, ahead of
         // every routed call — the over-cap branch could span tens of
@@ -842,6 +907,65 @@ impl Pool {
         merged
     }
 
+    /// Ask each relay directly, and count the ones that gave a complete
+    /// answer. The SDK returns `Ok` with partial results on a timeout, so
+    /// an empty `get` proves nothing. A relay counts only if it finished
+    /// inside the budget and is still connected. For reads where "none
+    /// found" decides a write (D125). Unfiltered: own events only.
+    ///
+    /// Also says why each of the others didn't count. No URLs: one of
+    /// these can be a private relay, and the reasons get logged.
+    pub async fn fetch_answered(
+        &self,
+        urls: &[String],
+        filter: Filter,
+        budget: Duration,
+    ) -> Answers {
+        let answers = futures_util::future::join_all(urls.iter().map(|url| {
+            let filter = filter.clone();
+            async move {
+                if self.routable(url) {
+                    self.add_routed(url).await;
+                }
+                let Ok(Some(relay)) = self.client.relay(url.as_str()).await else {
+                    return (BTreeSet::new(), Some("can't be used".to_string()));
+                };
+                relay.wait_for_connection(budget.min(CONNECT_WAIT)).await;
+                if !relay.status().is_connected() {
+                    let status = relay.status();
+                    return (BTreeSet::new(), Some(format!("not connected, {status}")));
+                }
+                let started = Instant::now();
+                let missed = match relay.fetch_events(filter).timeout(budget).await {
+                    Ok(events) if started.elapsed() >= budget => {
+                        return (events, Some("connected, no full answer in time".into()));
+                    }
+                    Ok(events) if relay.status().is_connected() => return (events, None),
+                    Ok(events) => return (events, Some("connection lost".into())),
+                    // Often the relay's own words, which can name it.
+                    Err(e) => match e.to_string() {
+                        e if e.contains("authentication failed") => "sign-in failed",
+                        _ => "refused or failed",
+                    },
+                };
+                (BTreeSet::new(), Some(missed.to_string()))
+            }
+        }))
+        .await;
+        let mut out = Answers::default();
+        for (url, (events, missed)) in urls.iter().zip(answers) {
+            out.events.extend(events);
+            match missed {
+                Some(why) => {
+                    out.missed.push(why);
+                    out.unanswered.push(url.clone());
+                }
+                None => out.answered += 1,
+            }
+        }
+        out
+    }
+
     /// One paged read over the OUTBOX: route authors to the relays THEY
     /// write to (set-cover at 70 relays, 2x redundancy per author, orphan
     /// recovery), then query each relay with its author shard.
@@ -863,7 +987,7 @@ impl Pool {
             hint_seeded_lists(self.relay_lists(authors).await, authors),
             authors,
         );
-        let fallback: Vec<String> = INDEXERS.iter().map(|s| s.to_string()).collect();
+        let fallback: Vec<String> = indexers();
         // relay_score = the learned quality profile (relay-latency.ts
         // relayQuality): known-empty relays deprioritized (0.15), never
         // picked over live ones, still there for orphans.
@@ -890,7 +1014,7 @@ impl Pool {
             hint_seeded_lists(self.relay_lists(authors).await, authors),
             authors,
         );
-        let fallback: Vec<String> = INDEXERS.iter().map(|s| s.to_string()).collect();
+        let fallback: Vec<String> = indexers();
         // Same learned quality as get_routed.
         let route = outbox::route(&lists, &keys, &fallback, relay_latency::quality);
         let mut targets: Vec<(&str, Vec<Filter>)> = Vec::new();
@@ -957,7 +1081,7 @@ impl Pool {
     /// silently in the local store. Decision = ≥1 relay ACKed (OK true).
     pub async fn publish(&self, event: &Event, write_relays: &[String]) -> PublishReport {
         let targets: Vec<String> = if write_relays.is_empty() {
-            INDEXERS.iter().map(|s| s.to_string()).collect()
+            indexers()
         } else {
             write_relays.to_vec()
         };
@@ -1125,6 +1249,18 @@ impl Pool {
     }
 }
 
+/// What [`Pool::fetch_answered`] got.
+#[derive(Debug, Default)]
+pub struct Answers {
+    pub events: Vec<Event>,
+    /// Relays that gave a complete answer.
+    pub answered: usize,
+    /// Why each of the others didn't.
+    pub missed: Vec<String>,
+    /// Which relays those were. For the screen, never the log.
+    pub unanswered: Vec<String>,
+}
+
 /// Per-relay publish report (D36): the SDK's `Output<EventId,
 /// EventSendStatus, String>` preserved instead of discarded. `Ack` (the
 /// relay's OK true) is the only acceptance signal; OK false, auth walls,
@@ -1246,6 +1382,8 @@ mod tests {
 
         let keys = crate::signer::parse_local_secret(TEST_HEX).unwrap();
         a.0.set(Signer::Local(keys.clone()));
+        let own = HashSet::from(["wss://relay.example".to_string()]);
+        a.0.0.send_modify(|i| i.listed = own);
         let ev = a.make_auth_event(&url, "c1").await.unwrap();
         assert_eq!(ev.kind, Kind::Authentication);
         assert_eq!(ev.pubkey, keys.public_key());
@@ -1282,8 +1420,6 @@ mod tests {
         let ev = events.iter().next().unwrap();
         let r_tags = ev
             .tags
-            .clone()
-            .to_vec()
             .iter()
             .filter(|t| t.as_slice().first().map(String::as_str) == Some("r"))
             .count();
@@ -1324,6 +1460,9 @@ mod tests {
     #[tokio::test]
     async fn routed_list_skips_other_peoples_personal_endpoints() {
         use nostr::nips::nip19::ToBech32;
+        // Its own data dir: without the guard it opened its store in
+        // whichever test's dir was set, sometimes as it was deleted.
+        let _env = crate::test_env::EnvGuard::new("routed-list");
         let pool = Pool::open_for_tests().await.expect("pool opens");
         let mine = Keys::generate();
         let theirs = Keys::generate();
@@ -1399,6 +1538,35 @@ mod tests {
             crate::test_relay::delivered(&mut notifications, n1.id).await,
             "auth-gated relay never delivered — the NIP-42 dance failed"
         );
+    }
+
+    /// A relay that isn't ours never learns who we are, and the waiting
+    /// challenge is answered if it turns out to be ours. Another path on
+    /// one of our hosts is a different relay, and signing out ends the
+    /// wait without an answer.
+    #[tokio::test]
+    async fn only_our_own_relays_get_a_sign_in() {
+        let (_guard, mock, pool, url) =
+            crate::test_relay::pool_with_auth_mock("pool-auth-strangers").await;
+        pool.set_own_relays(&[format!("{url}/someone-else")]);
+        let _sub = pool
+            .client()
+            .subscribe(vec![Filter::new().kind(Kind::TextNote)])
+            .await
+            .expect("sub");
+        let waited = tokio::time::timeout(Duration::from_millis(500), mock.wait_open_subs(1)).await;
+        assert!(waited.is_err(), "signed in to a relay that isn't ours");
+
+        pool.set_private_relays(std::slice::from_ref(&url));
+        mock.wait_open_subs(1).await;
+
+        let stranger = "wss://stranger.example";
+        let identity = pool.identity.clone();
+        let waiting = tokio::spawn(async move { identity.signer_for(stranger).await.is_some() });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        pool.clear_identity();
+        assert!(!waiting.await.unwrap());
     }
 
     #[tokio::test]

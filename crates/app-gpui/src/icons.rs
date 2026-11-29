@@ -146,6 +146,49 @@ fn bolt(b: &mut PathBuilder, g: &Grid) {
     b.close();
 }
 
+// Browse: four tiles, one per kind of post.
+fn browse(b: &mut PathBuilder, g: &Grid) {
+    for (x, y) in [(3.5, 3.5), (13.5, 3.5), (3.5, 13.5), (13.5, 13.5)] {
+        rect(b, g, x, y, 7.0, 7.0);
+    }
+}
+
+// Photos: a frame, the sun, the hill.
+fn photo(b: &mut PathBuilder, g: &Grid) {
+    rect(b, g, 3.0, 4.0, 18.0, 16.0);
+    circle(b, g, 8.5, 9.0, 1.6);
+    b.move_to(g.p(3.5, 18.0));
+    b.line_to(g.p(9.5, 13.0));
+    b.line_to(g.p(12.5, 15.5));
+    b.line_to(g.p(16.5, 11.0));
+    b.line_to(g.p(20.5, 15.0));
+}
+
+// Videos: a frame and the play mark.
+fn film(b: &mut PathBuilder, g: &Grid) {
+    rect(b, g, 3.0, 4.0, 18.0, 16.0);
+    b.move_to(g.p(10.0, 8.5));
+    b.line_to(g.p(15.5, 12.0));
+    b.line_to(g.p(10.0, 15.5));
+    b.close();
+}
+
+// Polls: three tallies.
+fn poll(b: &mut PathBuilder, g: &Grid) {
+    for (x, top) in [(5.0, 13.0), (12.0, 4.0), (19.0, 9.0)] {
+        b.move_to(g.p(x, 20.0));
+        b.line_to(g.p(x, top));
+    }
+}
+
+fn rect(b: &mut PathBuilder, g: &Grid, x: f32, y: f32, w: f32, h: f32) {
+    b.move_to(g.p(x, y));
+    b.line_to(g.p(x + w, y));
+    b.line_to(g.p(x + w, y + h));
+    b.line_to(g.p(x, y + h));
+    b.close();
+}
+
 /// A stroke-drawn glyph on the 24-unit grid — the GPUI twin of a symbolic SVG.
 /// All outline, no fill, per the icon rule.
 pub fn icon(glyph: Glyph, color: u32, size_px: f32) -> impl IntoElement {
@@ -234,6 +277,22 @@ pub fn gear_icon(color: u32) -> impl IntoElement {
 
 pub fn article_icon(color: u32) -> impl IntoElement {
     icon(article, color, 20.0)
+}
+
+pub fn browse_icon(color: u32) -> impl IntoElement {
+    icon(browse, color, 20.0)
+}
+
+pub fn photo_icon(color: u32) -> impl IntoElement {
+    icon(photo, color, 20.0)
+}
+
+pub fn film_icon(color: u32) -> impl IntoElement {
+    icon(film, color, 20.0)
+}
+
+pub fn poll_icon(color: u32) -> impl IntoElement {
+    icon(poll, color, 20.0)
 }
 
 pub fn arrow_up_icon(color: u32) -> impl IntoElement {

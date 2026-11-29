@@ -432,15 +432,15 @@ mod tests {
     /// need the data dir isolated (the default is ON).
     struct Fixture {
         me: Keys,
-        env: EnvGuard,
+        _env: EnvGuard,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let env = EnvGuard::new("dedup");
+            let _env = EnvGuard::new("dedup");
             let me = Keys::generate();
             set_exemptions(me.public_key(), &[]);
-            Self { me, env }
+            Self { me, _env }
         }
     }
 

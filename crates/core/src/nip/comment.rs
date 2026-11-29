@@ -148,16 +148,12 @@ impl CommentTarget {
         let parameterized = matches!(kind, 20..=22)
             && ev
                 .tags
-                .clone()
-                .to_vec()
                 .iter()
                 .any(|t| t.as_slice().first().map(String::as_str) == Some("d"));
         if (kind >= 30000 && kind != 9802) || parameterized {
             // Addressable: prefer the address (survives edits).
             let d = ev
                 .tags
-                .clone()
-                .to_vec()
                 .iter()
                 .find(|t| t.as_slice().first().map(String::as_str) == Some("d"))
                 .and_then(|t| t.as_slice().get(1).cloned())

@@ -7,8 +7,8 @@
 //! Rules ported verbatim:
 //! - **Cap**: `MAX_PER_USER` (100) entries per author — the webapp bounded
 //!   a shared multi-user store; here it bounds the file and the sweep's
-//!   in-memory copy against a runaway. At cap, `hold` returns None and the
-//!   composer surfaces the error.
+//!   in-memory copy against a runaway. At cap, `hold` returns an error
+//!   and the composer shows it.
 //! - **Sweep**: every 30s (the manager owns the loop), broadcast entries
 //!   with `scheduled_at <= now`, remove on success, keep on failure and
 //!   retry next tick, GIVE UP after `GIVE_UP_SECS` (1h) past the scheduled
@@ -48,14 +48,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nostr::prelude::*;
 
 use crate::config;
+use crate::error::{LoginError, Result};
+use crate::sidecar::PostFile;
 
 /// Per-author cap (scheduled.ts MAX_PER_USER = 100).
 pub const MAX_PER_USER: usize = 100;
 /// Stop retrying a post that keeps failing after 1h past its time
 /// (scheduled.ts GIVE_UP_SECS).
 pub const GIVE_UP_SECS: u64 = 3600;
-/// Flush cadence for removals (hints.rs / outbox_queue.rs share it).
-const FLUSH_SECS: u64 = 10;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScheduledPost {
@@ -79,7 +79,7 @@ struct Book {
 }
 
 static BOOK: OnceLock<Mutex<Book>> = OnceLock::new();
-static DIRTY: AtomicBool = AtomicBool::new(false);
+static FILE: PostFile = PostFile::new(config::files::SCHEDULED);
 /// The webapp's `sweeping` guard: never overlap a slow sweep.
 static SWEEPING: AtomicBool = AtomicBool::new(false);
 /// Token serial (drafts.ts newDraftId shape: cheap and unique is enough).
@@ -91,31 +91,20 @@ fn book() -> &'static Mutex<Book> {
         if !items.is_empty() {
             eprintln!("[core] scheduled: loaded {} pending post(s)", items.len());
         }
-        spawn_flusher();
+        crate::sidecar::spawn_flusher("scheduled-flush", &FILE.dirty, || {
+            let _ = write_disk();
+        });
         Mutex::new(Book {
             map: items.into_iter().map(|p| (p.token.clone(), p)).collect(),
         })
     })
 }
 
-/// The persisted store, parsed fresh — the restart seam: a file written by
+/// The persisted store, parsed fresh: the restart seam. A file written by
 /// a previous run loads here, and its due entries publish on the next
-/// sweep. Unparseable = start empty, LOUD (the outbox queue's discipline).
+/// sweep.
 pub(crate) fn load_disk() -> Vec<ScheduledPost> {
-    match std::fs::read_to_string(config::state_file(config::files::SCHEDULED)) {
-        Err(_) => Vec::new(), // no file yet = nothing ever scheduled
-        Ok(body) => match serde_json::from_str::<Stored>(&body) {
-            Ok(s) => s.items,
-            Err(e) => {
-                let msg = e.to_string().replace('\n', " ");
-                eprintln!(
-                    "[core] scheduled: file UNPARSEABLE, starting empty ({})",
-                    &msg[..msg.len().min(160)]
-                );
-                Vec::new()
-            }
-        },
-    }
+    FILE.load::<Stored>().items
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -126,10 +115,10 @@ pub(crate) fn now_secs() -> u64 {
 }
 
 /// Hold a freshly-signed post for the sweep with a generated token — the
-/// one seam every compose path shares (holdScheduled). Returns None at
-/// cap (the caller surfaces SCHEDULE_FULL). Flushes SYNCHRONOUSLY: the
-/// write-ahead durability point.
-pub fn hold(me: &PublicKey, event: Event, scheduled_at: u64) -> Option<String> {
+/// one seam every compose path shares (holdScheduled). Flushes
+/// SYNCHRONOUSLY: the write-ahead durability point. An error (at the cap,
+/// or it couldn't be saved) means the post isn't scheduled.
+pub fn hold(me: &PublicKey, event: Event, scheduled_at: u64) -> Result<String> {
     let mut held = book().lock();
     let mine = held
         .map
@@ -137,7 +126,9 @@ pub fn hold(me: &PublicKey, event: Event, scheduled_at: u64) -> Option<String> {
         .filter(|p| p.pubkey == me.to_string())
         .count();
     if mine >= MAX_PER_USER {
-        return None;
+        return Err(LoginError::Other(format!(
+            "you have reached the maximum of {MAX_PER_USER} scheduled posts; cancel some to schedule more"
+        )));
     }
     let n = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -155,8 +146,14 @@ pub fn hold(me: &PublicKey, event: Event, scheduled_at: u64) -> Option<String> {
         },
     );
     drop(held);
-    write_disk();
-    Some(token)
+    if let Err(e) = write_disk() {
+        // Only in memory, it would be lost when the app closes.
+        book().lock().map.remove(&token);
+        return Err(LoginError::Other(format!(
+            "the post couldn't be saved, so it isn't scheduled: {e}"
+        )));
+    }
+    Ok(token)
 }
 
 /// The author's pending posts, soonest first (listScheduled).
@@ -188,7 +185,8 @@ pub fn cancel(me: &PublicKey, token: &str) -> bool {
     };
     drop(held);
     if gone {
-        write_disk();
+        // A failed save is logged and retried.
+        let _ = write_disk();
     }
     gone
 }
@@ -218,7 +216,7 @@ fn remove(tokens: &[String]) {
     }
     drop(held);
     if changed {
-        DIRTY.store(true, Ordering::Relaxed);
+        FILE.dirty.store(true, Ordering::SeqCst);
     }
 }
 
@@ -269,59 +267,12 @@ pub fn sweep(now: u64, publish: impl Fn(&Event) -> bool) -> usize {
     published
 }
 
-fn write_disk() {
-    let mut snap: Vec<ScheduledPost> = {
-        let held = book().lock();
-        held.map.values().cloned().collect()
-    };
-    snap.sort_by_key(|p| p.scheduled_at);
-    let body = serde_json::to_string(&Stored { items: snap }).unwrap_or_default();
-    let path = config::state_file(config::files::SCHEDULED);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let tmp = path.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
-    use std::os::unix::fs::OpenOptionsExt;
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-    else {
-        return;
-    };
-    use std::io::Write as _;
-    if f.write_all(body.as_bytes()).is_ok() {
-        let synced = f.sync_all().is_ok();
-        drop(f);
-        if synced {
-            let _ = std::fs::rename(&tmp, &path);
-            DIRTY.store(false, Ordering::Relaxed);
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-/// The flusher thread (hints.rs / outbox_queue.rs discipline).
-fn spawn_flusher() {
-    std::thread::Builder::new()
-        .name("scheduled-flush".into())
-        .spawn(|| {
-            loop {
-                std::thread::park_timeout(std::time::Duration::from_secs(FLUSH_SECS));
-                if DIRTY.swap(false, Ordering::Relaxed) {
-                    write_disk();
-                }
-            }
-        })
-        .ok();
+fn write_disk() -> std::io::Result<()> {
+    FILE.save(|| {
+        let mut items: Vec<ScheduledPost> = book().lock().map.values().cloned().collect();
+        items.sort_by_key(|p| p.scheduled_at);
+        Stored { items }
+    })
 }
 
 #[cfg(test)]
@@ -376,9 +327,9 @@ mod tests {
         for _ in 1..MAX_PER_USER {
             hold(&a.public_key(), note(&a, "fill", 300), 300).unwrap();
         }
-        assert!(hold(&a.public_key(), note(&a, "over", 300), 300).is_none());
+        assert!(hold(&a.public_key(), note(&a, "over", 300), 300).is_err());
         // b unaffected.
-        assert!(hold(&b, note(&Keys::generate(), "fine", 300), 300).is_some());
+        assert!(hold(&b, note(&Keys::generate(), "fine", 300), 300).is_ok());
     }
 
     /// The sweep publishes due entries through the injected publish path

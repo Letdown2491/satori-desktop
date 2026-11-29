@@ -220,10 +220,6 @@ pub(crate) fn test_serial() -> parking_lot::MutexGuard<'static, ()> {
     TEST_SERIAL.lock()
 }
 
-fn fresh(created_at: u64) -> bool {
-    now_secs().saturating_sub(created_at) <= STALE_SECS
-}
-
 /// The lifetime graph lock. Identities and state live for the process;
 /// the manager re-arms at every bootstrap.
 fn graph() -> parking_lot::MutexGuard<'static, Graph> {
@@ -776,10 +772,6 @@ mod tests {
     use super::*;
     use crate::test_env::EnvGuard;
 
-    fn keys() -> Keys {
-        Keys::generate()
-    }
-
     /// Sign a kind-3 for `keys` following `targets`, at `created_at`.
     fn kind3(k: &Keys, targets: &[&Keys], at: u64) -> Event {
         let mut t = Tags::new();
@@ -802,7 +794,7 @@ mod tests {
 
     struct Session {
         me: Keys,
-        env: EnvGuard,
+        _env: EnvGuard,
         /// Serializes the wot tests: every Session RESETS the process-
         /// global graph on drop, so two tests interleaving (cargo runs a
         /// module's tests in parallel threads) flake — one test's cleanup
@@ -822,13 +814,13 @@ mod tests {
         /// the follows cap — take the lock themselves so no graph write
         /// runs beside another test's assertions).
         fn locked(follows: &[Keys], _serial: parking_lot::MutexGuard<'static, ()>) -> Self {
-            let env = EnvGuard::new("wot");
+            let _env = EnvGuard::new("wot");
             let me = Keys::generate();
             set_identity(
                 me.public_key(),
                 &follows.iter().map(|k| k.public_key()).collect::<Vec<_>>(),
             );
-            Self { me, env, _serial }
+            Self { me, _env, _serial }
         }
     }
 
@@ -1103,7 +1095,7 @@ mod tests {
             kind3(&follows[0], &[&Keys::generate()], now()), // fresh — skip
             kind3(&follows[1], &[&Keys::generate()], now() - STALE_SECS - 60), // stale — fetch
             // follows[2] has NO cached list — fetch.
-            kind3(&follows[3], &[&Keys::generate()], now() - STALE_SECS), // exactly 24h is still fresh (fresh(): <= STALE_SECS)
+            kind3(&follows[3], &[&Keys::generate()], now() - STALE_SECS), // exactly 24h is still fresh
         ];
         let pks = |v: &[Keys]| -> Vec<PublicKey> { v.iter().map(|k| k.public_key()).collect() };
         let want = fetch_targets(

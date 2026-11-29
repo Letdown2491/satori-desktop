@@ -343,12 +343,7 @@ impl Core {
                 replies.sort_by_key(|e| e.created_at.as_secs());
                 for r in replies {
                     // Parent = last e tag within the requested set.
-                    if let Some(pid) = r
-                        .tags
-                        .clone()
-                        .event_ids()
-                        .last()
-                        .filter(|pid| id_set.contains(pid))
+                    if let Some(pid) = r.tags.event_ids().last().filter(|pid| id_set.contains(pid))
                     {
                         let names = per_note.entry(pid).or_default();
                         if names.len() < 3 && !names.contains(&r.pubkey) {
@@ -476,25 +471,27 @@ impl Core {
     }
 
     /// Export the user's list events (kinds 3/10000/10002/10003) as raw
-    /// signed JSON — the list-backup.ts export.
+    /// signed JSON (the list-backup.ts export): the newest of each that
+    /// the relays or the store have. The relays' answer alone can hold
+    /// several versions, and the oldest used to win (D134).
     pub fn export_lists(self: &Arc<Self>) -> FeedRx {
         self.feed_task(move |active| {
             Box::pin(async move {
                 let me = active.me();
-                let filter = Filter::new().author(me).kinds([
+                let kinds = [
                     Kind::ContactList,
                     Kind::Custom(10000),
                     Kind::Custom(10002),
                     Kind::Custom(10003),
-                ]);
-                let raw = active.pool.get(filter).await.unwrap_or_default();
-                // Keep the newest per kind.
-                let mut by_kind: std::collections::HashMap<u16, Event> =
-                    std::collections::HashMap::new();
-                for ev in raw {
-                    by_kind.insert(u16::from(ev.kind), ev);
+                ];
+                let filter = Filter::new().author(me).kinds(kinds);
+                // The SDK saves what it receives; the store keeps the newest.
+                let _ = active.pool.get(filter).await;
+                let mut events: Vec<Event> = Vec::new();
+                for kind in kinds {
+                    let newest = active.pool.store.latest_by_kind(me, kind).await;
+                    events.extend(newest.map_err(|e| LoginError::Other(e.to_string()))?);
                 }
-                let events: Vec<&Event> = by_kind.values().collect();
                 let json = serde_json::to_string_pretty(&events)
                     .map_err(|e| LoginError::Resume(e.to_string()))?;
                 Ok(FeedEvent::BackupJson(json))
@@ -647,22 +644,148 @@ impl Core {
         })
     }
 
-    /// Tallies for a poll: kind:1018 ballots #e=poll id.
-    pub fn poll_votes(self: &Arc<Self>, poll_id: EventId) -> FeedRx {
-        self.feed_task(move |active| {
-            Box::pin(async move {
-                let filter = Filter::new()
-                    .kind(Kind::Custom(1018))
-                    .event(poll_id)
-                    .limit(crate::outbox::QUERY_LIMIT);
-                let mut votes: Vec<Event> = Vec::new();
-                for ev in active.pool.get(filter).await.unwrap_or_default() {
-                    votes.push(ev);
-                }
-                // (no explicit save: the SDK persists what it receives)
-                Ok(FeedEvent::PollVotes(crate::nip::poll::tally(&votes)))
-            })
-        })
+    /// Tallies for a poll: kind:1018 ballots #e=poll id. The read relays
+    /// answer first, then the poll's own (NIP-88), so a slow one never
+    /// holds up the rest.
+    pub fn poll_votes(self: &Arc<Self>, poll: &Event) -> FeedRx {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let this = Arc::clone(self);
+        let poll = poll.clone();
+        self.rt.spawn(async move {
+            let Ok(active) = this.active().await else {
+                return;
+            };
+            let fetched = active.pool.get(Self::ballot_filter(&poll)).await;
+            let mut votes: Vec<Event> = fetched.unwrap_or_default().into_iter().collect();
+            Self::send_poll_votes(&active, &poll, &votes, &tx).await;
+            let more = Self::ask_poll_relays(&active, &poll).await;
+            if !more.is_empty() {
+                votes.extend(more);
+                Self::send_poll_votes(&active, &poll, &votes, &tx).await;
+            }
+        });
+        rx
+    }
+
+    /// Everyone's ballots in a poll.
+    fn ballot_filter(poll: &Event) -> Filter {
+        Filter::new()
+            .kind(Kind::Custom(1018))
+            .event(poll.id)
+            .limit(crate::outbox::QUERY_LIMIT)
+    }
+
+    /// Ballots on the relays the poll names. Its author picks them, so
+    /// they are only ever asked for everyone's: a filter for our own
+    /// would tell them who scrolled past. A few polls at a time.
+    async fn ask_poll_relays(active: &Active, poll: &Event) -> Vec<Event> {
+        static ASKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let pool = &active.pool;
+        let mut relays = crate::routing::poll_relays(pool, poll);
+        let read: Vec<String> = pool
+            .read_relays()
+            .iter()
+            .map(|url| crate::outbox::relay_key(url))
+            .collect();
+        relays.retain(|url| !read.contains(url));
+        if relays.is_empty() {
+            return Vec::new();
+        }
+        let Ok(_permit) = ASKS.acquire().await else {
+            return Vec::new();
+        };
+        pool.trim_routed().await;
+        let votes = pool.get_from(&relays, &Self::ballot_filter(poll)).await;
+        votes.into_iter().collect()
+    }
+
+    /// The tally, and our own ballot if one is among them. Saved ballots
+    /// count too: ours may not have reached a relay we asked, or may be
+    /// newer than the fetch.
+    async fn send_poll_votes(
+        active: &Active,
+        poll: &Event,
+        fetched: &[Event],
+        tx: &mpsc::UnboundedSender<FeedEvent>,
+    ) {
+        let store = &active.pool.store;
+        let saved = store.poll_ballots(vec![poll.id], None).await;
+        let mut votes = saved.unwrap_or_default();
+        votes.extend_from_slice(fetched);
+        let tally = crate::nip::poll::tally(poll, &votes);
+        let _ = tx.send(FeedEvent::PollVotes(tally));
+        if let Some(mine) = crate::nip::poll::picked(poll, &votes, &active.me()) {
+            let _ = tx.send(FeedEvent::OwnBallots(vec![(poll.id, mine)]));
+        }
+    }
+
+    /// The user's own ballots in these polls: what the store has at once,
+    /// then again after one ask (for the whole page) of the relays we
+    /// read and write, for votes cast in other apps.
+    pub fn own_ballots(self: &Arc<Self>, polls: Vec<Event>) -> FeedRx {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let this = Arc::clone(self);
+        self.rt.spawn(async move {
+            // A lookup that fails leaves the polls as they are.
+            if let Ok(active) = this.active().await {
+                Self::load_own_ballots(&active, &polls, &tx).await;
+            }
+        });
+        rx
+    }
+
+    async fn load_own_ballots(
+        active: &Active,
+        polls: &[Event],
+        tx: &mpsc::UnboundedSender<FeedEvent>,
+    ) {
+        let me = active.me();
+        let store = &active.pool.store;
+        let ids: Vec<EventId> = polls.iter().map(|p| p.id).collect();
+        let send = |votes: &[Event]| {
+            let mine: Vec<(EventId, Vec<String>)> = polls
+                .iter()
+                .filter_map(|p| Some((p.id, crate::nip::poll::picked(p, votes, &me)?)))
+                .collect();
+            if !mine.is_empty() {
+                let _ = tx.send(FeedEvent::OwnBallots(mine));
+            }
+        };
+        let saved = store.poll_ballots(ids.clone(), Some(me)).await;
+        send(&saved.unwrap_or_default());
+
+        let mut relays: std::collections::BTreeSet<String> = active
+            .write_relays
+            .iter()
+            .chain(&active.read_relays)
+            .cloned()
+            .collect();
+        if relays.is_empty() {
+            // The first page of a launch beats the session's relay lists.
+            let list = store.latest_by_kind(me, Kind::RelayList).await;
+            if let Ok(Some(ev)) = list {
+                let list = crate::outbox::parse_relay_list(&ev);
+                relays.extend(list.write.into_iter().chain(list.read));
+            }
+        }
+        if relays.is_empty() {
+            // No relay list: votes went to the indexers.
+            relays.extend(active.pool.read_relays());
+        }
+        let relays: Vec<String> = relays.into_iter().collect();
+        let filter = Filter::new()
+            .kind(Kind::Custom(1018))
+            .author(me)
+            .events(ids.clone())
+            .limit(crate::outbox::QUERY_LIMIT);
+        let budget = std::time::Duration::from_secs(5);
+        let fetched = active.pool.fetch_answered(&relays, filter, budget).await;
+        let mut votes = fetched.events;
+        votes.retain(|ev| !crate::deletions::is_deleted(ev));
+        // Read the store again: a vote cast during the fetch is newer.
+        let saved = store.poll_ballots(ids, Some(me)).await;
+        votes.extend(saved.unwrap_or_default());
+        send(&votes);
     }
 
     /// A zap goal's raised total (NIP-75): the receipts that name the
@@ -710,6 +833,7 @@ impl Core {
     /// Vote in a poll (NIP-88 kind:1018; re-voting replaces your ballot).
     pub fn poll_vote(self: &Arc<Self>, poll: &Event, option_ids: Vec<String>) -> PublishRx {
         let poll = poll.clone();
+        let live = self.live.clone();
         self.publish_task(move |active, tx| {
             Box::pin(async move {
                 // The vote's e tag hints the poll author's most-recent
@@ -725,8 +849,17 @@ impl Core {
                 let unsigned =
                     UnsignedEvent::new(active.me(), Timestamp::now(), Kind::Custom(1018), tags, "");
                 let signed = active.sign_report(unsigned).await?;
-                Self::commit(active, &signed, tx).await?;
-                Ok(())
+                // Routing (and a retry after a restart) reads the poll's
+                // relays from the store. A reposted poll is only JSON
+                // inside the repost, so check it before saving it.
+                if poll.verify().is_ok() {
+                    let _ = active.pool.store.save(&poll).await;
+                }
+                // Saved first, and queued if no relay takes it: either
+                // way the ballot is in, so every open page shows it.
+                let sent = Self::commit(active, &signed, tx).await;
+                let _ = live.send(super::Live::Voted(poll.id));
+                sent
             })
         })
     }
@@ -902,7 +1035,7 @@ impl Core {
                     // the REQ ceiling (WS1: OutboxRouter.kt
                     // MAX_ETAGS_PER_FILTER — big relays reject oversized
                     // filters).
-                    let fallback: Vec<String> = INDEXERS.iter().map(|s| s.to_string()).collect();
+                    let fallback: Vec<String> = crate::pool::indexers();
                     for id_shard in outbox::chunk(&missing, outbox::MAX_ETAGS_PER_FILTER) {
                         let n = id_shard.len();
                         let filter = Filter::new().ids(id_shard).limit(n);
@@ -936,12 +1069,7 @@ impl Core {
                         let filter = Filter::new().kind(k).author(*author).identifier(d).limit(1);
                         let pool = &active.pool;
                         Some(async move {
-                            let fetched = pool
-                                .get_from(
-                                    &INDEXERS.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                                    &filter,
-                                )
-                                .await;
+                            let fetched = pool.get_from(&crate::pool::indexers(), &filter).await;
                             // (no explicit save: the SDK persists what it
                             // receives)
                             fetched
@@ -1040,7 +1168,7 @@ impl Core {
                 };
                 if ev.is_none() {
                     let mut fallback = hints;
-                    fallback.extend(INDEXERS.iter().map(|s| s.to_string()));
+                    fallback.extend(crate::pool::indexers());
                     fallback.sort();
                     fallback.dedup();
                     ev = active
@@ -1201,5 +1329,92 @@ impl Core {
                 Ok(FeedEvent::One(ev, profile))
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::super::drafts::tests::{finish, signed_in};
+    use super::*;
+    use crate::test_relay::pool_with_mock;
+
+    #[tokio::test]
+    async fn votes_cast_before_are_found_again() {
+        let (_guard, mock, pool, url) = pool_with_mock("own-ballots").await;
+        let (core, active) = signed_in(pool, &url, &Keys::generate());
+        let author = Signer::Local(Keys::generate());
+        let mut polls = Vec::new();
+        for question in ["saved here", "from another app", "no vote"] {
+            let pk = match &author {
+                Signer::Local(keys) => keys.public_key(),
+                _ => unreachable!(),
+            };
+            let tags = [
+                Tag::custom("option", ["y", "yes"]),
+                Tag::custom("option", ["n", "no"]),
+            ];
+            let poll = UnsignedEvent::new(pk, Timestamp::now(), Kind::Custom(1068), tags, question);
+            polls.push(author.sign_event(poll).await.unwrap());
+        }
+        let mut votes = Vec::new();
+        for (poll, pick) in [(&polls[0], "y"), (&polls[1], "n")] {
+            let tags = [Tag::event(poll.id), Tag::custom("response", [pick])];
+            let vote =
+                UnsignedEvent::new(active.me, Timestamp::now(), Kind::Custom(1018), tags, "");
+            votes.push(active.signer.sign_event(vote).await.unwrap());
+        }
+        active.pool.store.save(&votes[0]).await.unwrap();
+        mock.publish(&votes[1]);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        Core::load_own_ballots(&active, &polls, &tx).await;
+        drop(tx);
+        let mut sent = Vec::new();
+        while let Some(FeedEvent::OwnBallots(mine)) = rx.recv().await {
+            sent.push(mine);
+        }
+        let here = (polls[0].id, vec!["y".to_string()]);
+        let elsewhere = (polls[1].id, vec!["n".to_string()]);
+        assert_eq!(sent, [vec![here.clone()], vec![here, elsewhere]]);
+        finish(core, active).await;
+    }
+
+    #[tokio::test]
+    async fn votes_on_a_polls_own_relays_are_found() {
+        let (_guard, _mock, pool, url) = pool_with_mock("poll-relays").await;
+        let theirs = crate::test_relay::MockRelay::spawn().await;
+        crate::net_guard::allow_direct_url(&theirs.url());
+        let (core, active) = signed_in(pool, &url, &Keys::generate());
+        let author = Keys::generate();
+        let tags = [
+            Tag::custom("option", ["y", "yes"]),
+            Tag::custom("option", ["n", "no"]),
+            Tag::custom("relay", [theirs.url()]),
+        ];
+        let kind = Kind::Custom(1068);
+        let poll = UnsignedEvent::new(author.public_key(), Timestamp::now(), kind, tags, "?");
+        let poll = author.sign_event(poll).unwrap();
+        for (signer, pick) in [
+            (&active.signer, "n"),
+            (&Signer::Local(Keys::generate()), "y"),
+        ] {
+            let me = signer.public_key().await.unwrap();
+            let tags = [Tag::event(poll.id), Tag::custom("response", [pick])];
+            let vote = UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(1018), tags, "");
+            theirs.publish(&signer.sign_event(vote).await.unwrap());
+        }
+
+        let votes = Core::ask_poll_relays(&active, &poll).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        Core::send_poll_votes(&active, &poll, &votes, &tx).await;
+        let Some(FeedEvent::PollVotes(tally)) = rx.recv().await else {
+            panic!("the tally comes first");
+        };
+        assert_eq!(tally, [("n".to_string(), 1), ("y".to_string(), 1)]);
+        let Some(FeedEvent::OwnBallots(mine)) = rx.recv().await else {
+            panic!("our own ballot is among them");
+        };
+        assert_eq!(mine, [(poll.id, vec!["n".to_string()])]);
+        finish(core, active).await;
     }
 }

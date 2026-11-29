@@ -10,15 +10,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// The light relay-url MAP KEY normalizer (nip65.ts relayKey): lowercase, no
-/// trailing slashes, no validation — for keying caches/sets of already
-/// relay-shaped urls.
+/// The light relay-url normalizer (nip65.ts relayKey): scheme and host
+/// lowercase, no trailing slashes, no validation. It keys caches and sets,
+/// and its result is also dialed, so the rest keeps its case: a path or a
+/// login can hold an access code (D134; the port lowercased everything).
 pub fn relay_key(u: &str) -> String {
-    u.trim().trim_end_matches('/').to_lowercase()
+    let u = u.trim().trim_end_matches('/');
+    let start = u.find("://").map_or(0, |i| i + 3);
+    let end = u[start..]
+        .find(['/', '?', '#'])
+        .map_or(u.len(), |i| start + i);
+    let host = u[start..end].rfind('@').map_or(start, |i| start + i + 1);
+    let mut key = u[..start].to_lowercase();
+    key.push_str(&u[start..host]);
+    key.push_str(&u[host..end].to_lowercase());
+    key.push_str(&u[end..]);
+    key
 }
 
-/// The validating normalizer (nip65.ts normalizeRelayUrl): lowercase, no
-/// trailing slash, ws/wss schemes ONLY — a wrong scheme must be rejected, not
+/// The validating normalizer (nip65.ts normalizeRelayUrl): [`relay_key`], ws/wss schemes ONLY — a wrong scheme must be rejected, not
 /// rewritten (prepending wss:// to `http://relay.onion` once produced a
 /// `wss://http//relay.onion` that still got dialed).
 pub fn normalize_relay_url(url: &str) -> Option<String> {
@@ -28,7 +38,7 @@ pub fn normalize_relay_url(url: &str) -> Option<String> {
     if !ok || raw.len() <= 6 {
         return None;
     }
-    Some(lower.trim_end_matches('/').to_string())
+    Some(relay_key(raw))
 }
 
 /// A parsed kind:10002 (NIP-65): the read/write split.
@@ -542,6 +552,19 @@ mod tests {
         assert_eq!(normalize_relay_url("wss://"), None);
         // The map key folds the same way.
         assert_eq!(relay_key("wss://Relay.Example/"), "wss://relay.example");
+        // Only the scheme and host fold (D134).
+        for (raw, key) in [
+            ("WSS://R.Example/AbC/?t=XyZ", "wss://r.example/AbC/?t=XyZ"),
+            ("wss://R.Example?t=XyZ", "wss://r.example?t=XyZ"),
+            ("wss://Me:PaSs@R.Example/In/", "wss://Me:PaSs@r.example/In"),
+            ("wss://", "wss:"),
+        ] {
+            assert_eq!(relay_key(raw), key);
+        }
+        assert_eq!(
+            normalize_relay_url("WSS://R.Example/AbC/").as_deref(),
+            Some("wss://r.example/AbC")
+        );
     }
 
     /// Parsing: absent marker = both; explicit markers split; junk skipped.

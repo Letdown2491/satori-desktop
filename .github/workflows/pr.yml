@@ -9,14 +9,17 @@
 # release.yml's contract; Renovate (issue #14's automation half) keeps
 # the pins moving via reviewed PRs.
 #
-# audit.toml carries the advisory baseline: the six informational
-# unmaintained warnings are ignored BY ID, everything else fails.
+# .cargo/audit.toml carries the advisory baseline: accepted warnings are
+# ignored BY ID, everything else fails. (cargo audit only reads its
+# config from there.)
 # deny.toml mirrors that philosophy (advisories by ID, a permissive
 # license allow-list, duplicate-major-versions as warnings).
 
 name: pr
 
 on:
+  # release.yml runs these same checks before it builds anything.
+  workflow_call:
   pull_request:
   push:
     branches: [main]
@@ -59,7 +62,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy (warnings denied)
-        run: cargo clippy --workspace --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
         run: cargo test --locked --workspace
@@ -81,7 +84,7 @@ jobs:
       - name: Lint the workflows
         run: ./actionlint
 
-      - name: Advisories (audit.toml is the baseline)
+      - name: Advisories (.cargo/audit.toml is the baseline)
         run: cargo audit
 
       - name: Supply chain (deny.toml is the baseline)

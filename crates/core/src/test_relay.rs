@@ -26,6 +26,16 @@ pub struct MockRelay {
 }
 
 impl MockRelay {
+    /// Every event of a kind held here, oldest arrival first.
+    pub fn stored(&self, kind: Kind) -> Vec<Event> {
+        let events = self.events.lock();
+        events
+            .iter()
+            .filter(|ev| ev.kind == kind)
+            .cloned()
+            .collect()
+    }
+
     pub async fn spawn() -> Self {
         Self::spawn_with_auth(false).await
     }
@@ -136,6 +146,19 @@ impl MockRelay {
                                     .into(),
                                 );
                                 let _ = tx_in.send(bad);
+                            }
+                            continue;
+                        }
+                        if kind == "EVENT" {
+                            // ["EVENT", <event>]: a client publish. Kept
+                            // for later REQs and acknowledged.
+                            if let Some(ev) = arr
+                                .get(1)
+                                .and_then(|v| serde_json::from_value::<Event>(v.clone()).ok())
+                            {
+                                let ok = serde_json::json!(["OK", ev.id.to_string(), true, ""]);
+                                events_in.lock().push(ev);
+                                let _ = tx_in.send(Message::Text(ok.to_string().into()));
                             }
                             continue;
                         }
@@ -348,20 +371,6 @@ impl MockRelay {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
-
-    /// Total open subscriptions across every connection right now.
-    pub fn open_subs(&self) -> usize {
-        self.conns.lock().iter().map(|(_, s)| s.lock().len()).sum()
-    }
-
-    /// Map of open sub ids across connections (test introspection).
-    pub fn sub_ids(&self) -> Vec<String> {
-        self.conns
-            .lock()
-            .iter()
-            .flat_map(|(_, s)| s.lock().clone())
-            .collect()
-    }
 }
 
 /// Did `want` land on the notification stream within 3s? (Silence or
@@ -430,6 +439,7 @@ pub async fn pool_with_auth_mock(tag: &str) -> (LiveGuard, MockRelay, Pool, Stri
     crate::net_guard::allow_direct_url(&url);
     let pool = Pool::open_for_tests().await.expect("pool opens");
     pool.set_identity(crate::signer::Signer::Local(Keys::generate()));
+    pool.set_own_relays([&url]);
     pool.connect_reads(vec![url.clone()]).await.expect("reads");
     (
         LiveGuard {
