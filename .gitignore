@@ -21,6 +21,7 @@ bundles/
 prepared/
 app-tree.tar.gz
 sdkbuild/
+packaging/appimage/
 gifs_key.txt
 
 # Local flatpak bundle (a build output; was tracked by accident)

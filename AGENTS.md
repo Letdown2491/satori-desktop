@@ -33,7 +33,10 @@ is commit `a4b09e8`: `git show a4b09e8:src/<file>`). The build spec is
 - `packaging/`: `install-local.sh` ships the release (bin + wrapper + desktop
   file + hicolor icons into `~/.local`). `self/` +
   `.github/workflows/release.yml`: tag-driven deb/rpm/flatpak builds and
-  the Orchard publish (D31). Release notes are written in `CHANGELOG.md`
+  the Orchard publish (D31). `build-appimage.sh` packs the release binary
+  as an x86_64 AppImage inside `ubuntu:24.04`, and
+  `build-appimage-sources.sh` collects the bundled libraries' sources by
+  hand; the release doesn't attach them (D137). Release notes are written in `CHANGELOG.md`
   first; at tagging, the new version's paragraph is copied into the
   metainfo `<releases>` block.
 

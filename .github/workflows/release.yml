@@ -1,6 +1,7 @@
 # Release: a tag builds the Linux binary and attaches it, plus the deb,
-# the rpm, the flatpak bundles (one leg per architecture), and the
-# Orchard publish (the flatpak store, github.com/Letdown2491/orchard).
+# the rpm, the x86_64 AppImage, the flatpak bundles (one leg per
+# architecture), and the Orchard publish (the flatpak store,
+# github.com/Letdown2491/orchard).
 # Linux-only by decision (the ports are scoped in DESIGN.md); the
 # library list is what satori-desktop links against, spelled out here
 # as apt lines because CI has no containerfile.
@@ -123,6 +124,20 @@ jobs:
           # attaching job (v0.10.0's page stacked eight "What's
           # Changed" blocks: two tag pushes x four attach jobs).
           body_path: release-body.md
+
+      # After the attach above, so an AppImage failure cannot hold back
+      # the deb and rpm. Same binary as theirs (D137); the image is
+      # ubuntu:24.04, digest-pinned, matching this job's runner.
+      - name: Build the AppImage
+        run: |
+          podman run --rm -v "$PWD:/srv:Z" -w /srv \
+            docker.io/library/ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b \
+            bash packaging/build-appimage.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Attach the AppImage to the release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: packaging/appimage/out/*.AppImage
 
   flatpak:
     needs: checks

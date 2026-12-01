@@ -39,10 +39,19 @@ Download a package from the
 | apk (Alpine, postmarketOS) | yes | yes |
 | deb (Debian, Ubuntu) | yes | no |
 | rpm (Fedora) | yes | no |
+| AppImage | yes | no |
 
 To install the Flatpak, use the name of the file you downloaded:
 
     flatpak install --user ./satori-<version>-linux-x86_64.flatpak
+
+The AppImage needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, current
+Fedora) and your system's Vulkan drivers. Make it executable, then run it:
+
+    chmod +x ./satori-<version>-linux-x86_64.AppImage
+    ./satori-<version>-linux-x86_64.AppImage
+
+It doesn't add a menu entry or open `nostr:` links by itself.
 
 Each release also includes the public keys for its apk packages. The
 Flatpak is published to [Orchard](https://github.com/Letdown2491/orchard)
