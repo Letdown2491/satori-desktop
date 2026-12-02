@@ -30,6 +30,9 @@ pub struct ArticleView {
     /// manager::comments's order), pumped in as they land.
     comments: Vec<Event>,
     list: ListState,
+    /// Comment ids in list order when the list last learned its rows, so
+    /// a reader among the comments stays on the same one (#100).
+    listed: Vec<EventId>,
     /// The comments list's visible range (the scroll handler), so the
     /// avatar fetch/pin window follows the scroll — the whole comment
     /// set must never pin (D60: a viral article's 5000 avatars would
@@ -63,6 +66,7 @@ impl ArticleView {
             profiles: HashMap::new(),
             comments: vec![],
             list: ListState::new(0, ListAlignment::Top, px(400.)),
+            listed: Vec::new(),
             vis_start: 0,
             vis_end: 0,
             blocks,
@@ -625,7 +629,24 @@ impl Render for ArticleView {
 
         let item_count = comments_base + 1 + self.comments.len();
         if self.list.item_count() != item_count {
+            // Comments landing must not move the reader (#100): reset()
+            // alone sent them back to the top. Rows above the comments
+            // keep their number; a comment is found again by id.
+            let top = self.list.logical_scroll_top();
+            let now: Vec<EventId> = self.comments.iter().map(|c| c.id).collect();
+            let item_ix = super::same_row(
+                top.item_ix,
+                comments_base + 1,
+                &self.listed,
+                &now,
+                item_count,
+            );
             self.list.reset(item_count);
+            self.list.scroll_to(gpui::ListOffset {
+                item_ix,
+                offset_in_item: top.offset_in_item,
+            });
+            self.listed = now;
         }
         // Comment-row snapshot data (AnyElement isn't Clone — the block
         // closure rebuilds per row): names, avatars, timestamps (mode

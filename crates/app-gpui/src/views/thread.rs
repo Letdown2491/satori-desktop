@@ -22,6 +22,10 @@ use satori_core::wot::Verdict;
 use super::{actions, content, engagement, nav::Nav, quotes, states};
 use crate::{media, theme};
 
+/// The list's rows (#100): 0 holds the earlier posts, 1 the opened note,
+/// and the replies start here.
+const FIRST_REPLY: usize = 2;
+
 pub struct ThreadView {
     core: Arc<Core>,
     anchor: Option<Event>,
@@ -49,6 +53,9 @@ pub struct ThreadView {
     parents: HashMap<String, ParentNote>,
     parents_asked: HashSet<String>,
     list: ListState,
+    /// The reply ids in list order when the list last learned its rows:
+    /// `relist` finds the reader's reply again by id (#100).
+    listed: Vec<EventId>,
     /// The action row's mirrors (engagement.rs): seeded from core's
     /// persisted engagement sets at construction, kept optimistic per
     /// toggle.
@@ -196,7 +203,8 @@ impl ThreadView {
             addr,
             parents: HashMap::new(),
             parents_asked: HashSet::new(),
-            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            list: ListState::new(FIRST_REPLY + 1, ListAlignment::Top, px(400.)),
+            listed: Vec::new(),
             engagement,
             snap: None,
             snap_dirty: true,
@@ -210,6 +218,12 @@ impl ThreadView {
         // The wallet broadcast (D20): the thread's bolts follow every zap,
         // theirs or the sheet's, wherever it started.
         engagement::pump_wallet(&view.core, &cx.entity(), cx);
+        // Open on the opened note: earlier posts wait above it, and
+        // landing there later doesn't move it (the list anchors to it).
+        view.list.scroll_to(gpui::ListOffset {
+            item_ix: 1,
+            offset_in_item: px(0.),
+        });
         // The visible window (notifications.rs's shape): the scroll stream
         // tracks which reply rows are on screen so the media pins stay
         // window-scoped (D60's rule — the thread was the last whole-set
@@ -396,13 +410,11 @@ impl ThreadView {
             _ => {}
         }
         if self.replies.len() != before {
-            // The replies stream in (store paint, then relay rounds): a
-            // later landing must not yank a reader who already scrolled.
-            let top = self.list.logical_scroll_top();
-            self.list.reset(self.replies.len());
-            if before > 0 {
-                self.list.scroll_to(top);
-            }
+            // The replies stream in (store paint, then relay rounds). A
+            // later landing must not move the reader: render's relist
+            // keeps them on the same note.
+            let rows = self.row_count();
+            self.relist(rows);
         }
         cx.notify();
     }
@@ -418,7 +430,8 @@ impl ThreadView {
     /// Sweep + pin the visible window's media (feed/notifications.rs's
     /// pin_window discipline). Called at render (landings) and from the
     /// scroll stream — the two moments the on-screen set changes. The set:
-    /// the anchor card's media + og thumbnails (it never scrolls out), the
+    /// the opened note's and earlier posts' media while their rows are on
+    /// screen (#100: they scroll now), the
     /// VISIBLE reply rows' media + og thumbnails, and the avatars on
     /// screen (the anchor's author plus the visible rows' authors) keyed
     /// by their ≤128px thumb. D80 (perf + resource lenses): the avatar
@@ -431,18 +444,28 @@ impl ThreadView {
     /// scroll-back like any pane's.
     fn pin_window(&mut self, cx: &mut Context<Self>) {
         let viewer = cx.entity_id();
-        let win_start = self.first_visible_start.min(self.replies.len());
+        // List rows to reply indices; rows 0 and 1 are the head.
+        let head_shown = self.first_visible_start < FIRST_REPLY;
+        let win_start = self
+            .first_visible_start
+            .saturating_sub(FIRST_REPLY)
+            .min(self.replies.len());
         let win_end = self
             .last_visible_end
+            .saturating_sub(FIRST_REPLY)
             .max(win_start + 8)
             .min(self.replies.len());
+        let head: Vec<&Event> = if head_shown {
+            self.anchor.iter().chain(self.ancestors.iter()).collect()
+        } else {
+            Vec::new()
+        };
         let mut painted: Vec<String> = Vec::new();
         // On-screen avatars: collect first (the window borrow ends), fetch
         // + pin by thumb key after — the thumb is the entry the avatar
         // paints and it is near-byte-free in the pin budget.
         let mut avatar_urls: Vec<String> = Vec::new();
-        // The anchor and its parent chain (option B) never scroll out.
-        for a in self.anchor.iter().chain(self.ancestors.iter()) {
+        for a in head.iter() {
             if let Some(p) = self.profiles.get(&a.pubkey)
                 && !p.picture.is_empty()
                 && !avatar_urls.contains(&p.picture)
@@ -462,7 +485,7 @@ impl ThreadView {
             media::fetch(&self.core, url.clone(), viewer, cx);
             painted.push(media::thumb_key(&url));
         }
-        for a in self.anchor.iter().chain(self.ancestors.iter()) {
+        for a in head.iter() {
             for url in content::note_media_urls(a) {
                 if !painted.contains(&url) {
                     media::fetch(&self.core, url.clone(), viewer, cx);
@@ -1011,7 +1034,6 @@ impl Render for ThreadView {
         let quotes = snap.quotes.clone();
         let eng = snap.engagement.clone();
         let anchor_handle = handle.clone();
-        let reply_all_handle = handle.clone();
         // The action row's glyph states, snapshotted once per render
         // (mirrors mutated optimistically by the ActionHost impl).
         let reduced_motion = actions::reduced_motion(cx);
@@ -1042,14 +1064,6 @@ impl Render for ThreadView {
                     .map(|pid| self.parent_whisper(&pid.to_hex()))
             })
             .collect();
-        // The chain above the focus names the parent already: the one-line
-        // whisper only stands in until it lands.
-        let anchor_whisper = anchor
-            .as_ref()
-            .filter(|_| self.ancestors.is_empty())
-            .and_then(direct_parent_id)
-            .filter(|pid| !present.contains(pid))
-            .map(|pid| self.parent_whisper(&pid.to_hex()));
         // WS3 collapse plan: out-of-network replies start collapsed, their
         // descendants folded under them and counted (never deleted). The
         // pref (`thread_collapse`, default ON) turns the whole rule off.
@@ -1057,137 +1071,52 @@ impl Render for ThreadView {
         let outside = |pk: &PublicKey| self.core.verdict(pk) == Verdict::NotInNetwork;
         let plans = collapse_plan(&replies, &outside, &self.expanded.clone(), enabled);
 
+        let rows = self.row_count();
+        if self.list.item_count() != rows {
+            self.relist(rows);
+        }
+        let row_handle = handle.clone();
+        // An opened reply starts at the top of the screen, with earlier
+        // posts above it. With few replies the list would pull those back
+        // into view to fill the window, so the list ends with a window's
+        // height of space. A thread's first post needs none.
+        let is_reply = self
+            .anchor
+            .as_ref()
+            .is_some_and(|a| satori_core::nip::nip10::reply_parent(a).is_some());
+        let last_row = rows - 1;
         div()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .flex()
             .flex_col()
+            .items_center()
+            // One scrolling list (#100): earlier posts, the opened note
+            // and its buttons, then the replies. Nothing sits outside it,
+            // so a long note or chain can always be read to the end.
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    // The centered timeline column (the web app's reading
-                    // width) — anchor and replies ride it together.
-                    .items_center()
-                    .child(match anchor {
-                        Some(note) => {
-                            let anchor_ev = std::sync::Arc::new(note.clone());
-                            div()
-                                .w_full()
-                                .max_w(px(content::COL_W))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                // No left inset: the focus and its chain
-                                // share the reply rows' left edge.
-                                .pr_4()
-                                .py_4()
-                                .children(self.ancestors_block(&handle, &media, &quotes, &profiles))
-                                .child(
-                                    // The identity opens the profile (the
-                                    // reply rows wear the same click): one
-                                    // avatar+name target, the user report.
-                                    div()
-                                        .id(SharedString::from("thread-who"))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .on_click({
-                                            let handle = handle.clone();
-                                            let who = note.pubkey;
-                                            move |_, _, cx| {
-                                                handle.update(cx, |_, cx| {
-                                                    cx.emit(Nav::OpenProfile(who))
-                                                })
-                                            }
-                                        })
-                                        .child(media::avatar(
-                                            &media,
-                                            &self
-                                                .profiles
-                                                .get(&note.pubkey)
-                                                .map(|p| p.picture.clone())
-                                                .unwrap_or_default(),
-                                            &self.name_for(note),
-                                            28.0,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(theme::T_UI))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(theme::ink()))
-                                                .child(self.name_for(note)),
-                                        ),
-                                )
-                                .children(anchor_whisper.map(|w| {
-                                    div()
-                                        .text_size(px(theme::T_SMALL))
-                                        .text_color(rgb(theme::muted()))
-                                        .child(w)
-                                }))
-                                .child(content::body(
-                                    note,
-                                    &content::Body {
-                                        media: &media,
-                                        quotes: &quotes,
-                                        profiles: &profiles,
-                                        emoji: content::body_parse(note).emoji.clone(),
-                                    },
-                                    handle.clone(),
-                                ))
-                                .child(actions::action_row(
-                                    &note.id.to_string(),
-                                    &anchor_ev,
-                                    note_state(note),
-                                    reply_all_handle,
-                                ))
-                                .into_any_element()
-                        }
-                        None => div()
-                            .w_full()
-                            .max_w(px(content::COL_W))
-                            .p_4()
-                            .text_color(rgb(theme::muted()))
-                            .child(status.clone())
-                            .into_any_element(),
-                    })
-                    // §4.3: the kinded error strip on the reading column.
-                    .when_some(self.error.clone(), |d, err| {
-                        let retry = handle.clone();
-                        let dismiss = handle.clone();
-                        d.child(div().w_full().max_w(px(content::COL_W)).child(
-                            states::error_strip(
-                                &err,
-                                // Retry: re-ask the anchor and the thread.
-                                move |_, _, cx| {
-                                    retry.update(cx, |view, cx| {
-                                        view.error = None;
-                                        if let Some(id) = view.anchor_id {
-                                            view.pump(
-                                                view.core.event_by_id(id, Vec::new(), None),
-                                                cx,
-                                            );
-                                            view.pump(view.core.thread(id), cx);
-                                        } else if let Some((k, who, d)) = view.addr.clone() {
-                                            view.pump(view.core.event_by_address(k, who, d), cx);
-                                        }
-                                    });
-                                },
-                                move |_, _, cx| {
-                                    dismiss.update(cx, |view, cx| {
-                                        view.error = None;
-                                        cx.notify();
-                                    });
-                                },
-                            ),
-                        ))
-                    })
-                    .child(if replies_empty {
-                        div()
+                list(self.list.clone(), move |idx, _w, cx| {
+                    if idx < FIRST_REPLY {
+                        return row_handle.update(cx, |view, cx| {
+                            if idx == 0 {
+                                view.ancestors_row(cx)
+                            } else {
+                                view.opened_row(cx)
+                            }
+                        });
+                    }
+                    if idx == last_row {
+                        let h = if is_reply {
+                            _w.viewport_size().height
+                        } else {
+                            px(0.)
+                        };
+                        return div().h(h).into_any_element();
+                    }
+                    let idx = idx - FIRST_REPLY;
+                    if replies_empty {
+                        return div()
                             .w_full()
                             .max_w(px(content::COL_W))
                             .p_4()
@@ -1197,83 +1126,271 @@ impl Render for ThreadView {
                             } else {
                                 status.clone()
                             })
-                            .into_any_element()
-                    } else {
-                        list(self.list.clone(), move |idx, _w, cx| {
-                            match replies.get(idx) {
-                                Some((ev, depth)) => {
-                                    // WS3: the collapse projection — a
-                                    // collapsed root renders the count line
-                                    // (whisper style, the ↩ house model); a
-                                    // row folded under one renders nothing.
-                                    match plans[idx].hidden_by {
-                                        Some(j) if j == idx => {
-                                            let ev = ev.clone();
-                                            let n = plans[idx].hidden;
-                                            let collapse_handle = collapse_handle.clone();
-                                            div()
-                                                .w_full()
-                                                .max_w(px(content::COL_W))
-                                                .pl(px(20.0))
-                                                .py_1()
-                                                .child(
-                                                    theme::pressable(
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "collapse-{idx}"
-                                                            )))
-                                                            .cursor_pointer()
-                                                            .text_size(px(theme::T_SMALL)),
-                                                    )
-                                                    .on_click(move |_, _, cx| {
-                                                        collapse_handle.update(cx, |view, cx| {
-                                                            view.expanded.insert(ev.id);
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                    .child(format!(
-                                                        "{n} from outside your network, expand"
-                                                    )),
-                                                )
-                                                .into_any_element()
-                                        }
-                                        Some(_) => div().into_any_element(),
-                                        None => {
-                                            let key = ev.pubkey;
-                                            let name =
-                                                content::display_name(profiles.get(&key), &key);
-                                            // The stamp reads the current mode +
-                                            // blocktime cache per frame; ensure
-                                            // refines Block mode from the bridge.
-                                            let secs = ev.created_at.as_secs();
-                                            let time = crate::timefmt::stamp(secs, cx);
-                                            crate::timefmt::ensure(secs, cx);
-                                            reply_row(
-                                                idx,
-                                                ev,
-                                                *depth,
-                                                name,
-                                                whispers.get(idx).cloned().flatten(),
-                                                &media,
-                                                &quotes,
-                                                &profiles,
-                                                time,
-                                                note_state(ev),
-                                                anchor_handle.clone(),
+                            .into_any_element();
+                    }
+                    match replies.get(idx) {
+                        Some((ev, depth)) => {
+                            // WS3: the collapse projection — a
+                            // collapsed root renders the count line
+                            // (whisper style, the ↩ house model); a
+                            // row folded under one renders nothing.
+                            match plans[idx].hidden_by {
+                                Some(j) if j == idx => {
+                                    let ev = ev.clone();
+                                    let n = plans[idx].hidden;
+                                    let collapse_handle = collapse_handle.clone();
+                                    div()
+                                        .w_full()
+                                        .max_w(px(content::COL_W))
+                                        .pl(px(20.0))
+                                        .py_1()
+                                        .child(
+                                            theme::pressable(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "collapse-{idx}"
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .text_size(px(theme::T_SMALL)),
                                             )
-                                            .into_any_element()
-                                        }
-                                    }
+                                            .on_click(move |_, _, cx| {
+                                                collapse_handle.update(cx, |view, cx| {
+                                                    view.expanded.insert(ev.id);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(
+                                                format!("{n} from outside your network, expand"),
+                                            ),
+                                        )
+                                        .into_any_element()
                                 }
-                                None => div().into_any_element(),
+                                Some(_) => div().into_any_element(),
+                                None => {
+                                    let key = ev.pubkey;
+                                    let name = content::display_name(profiles.get(&key), &key);
+                                    // The stamp reads the current mode +
+                                    // blocktime cache per frame; ensure
+                                    // refines Block mode from the bridge.
+                                    let secs = ev.created_at.as_secs();
+                                    let time = crate::timefmt::stamp(secs, cx);
+                                    crate::timefmt::ensure(secs, cx);
+                                    reply_row(
+                                        idx,
+                                        ev,
+                                        *depth,
+                                        name,
+                                        whispers.get(idx).cloned().flatten(),
+                                        &media,
+                                        &quotes,
+                                        &profiles,
+                                        time,
+                                        note_state(ev),
+                                        anchor_handle.clone(),
+                                    )
+                                    .into_any_element()
+                                }
                             }
-                        })
+                        }
+                        None => div().into_any_element(),
+                    }
+                })
+                .w_full()
+                .max_w(px(content::COL_W))
+                .h_full(),
+            )
+    }
+}
+
+impl ThreadView {
+    /// Earlier posts, the opened note, the replies (or a line saying
+    /// there are none), and the closing space.
+    fn row_count(&self) -> usize {
+        FIRST_REPLY + self.replies.len().max(1) + 1
+    }
+
+    /// Tell the list its new row count, keeping the reader on the same
+    /// row and offset (#100). A reply row is found again by its note, so
+    /// replies landing above it don't move the reader.
+    fn relist(&mut self, rows: usize) {
+        let top = self.list.logical_scroll_top();
+        let now: Vec<EventId> = self.replies.iter().map(|(ev, _)| ev.id).collect();
+        let item_ix = super::same_row(top.item_ix, FIRST_REPLY, &self.listed, &now, rows);
+        self.list.reset(rows);
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix,
+            offset_in_item: top.offset_in_item,
+        });
+        self.listed = now;
+    }
+
+    /// Row 0: the posts before the opened note, if it's a reply.
+    fn ancestors_row(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let handle = cx.entity();
+        let media = media::Snapshot::new(cx);
+        let (quotes, profiles) = match &self.snap {
+            Some(snap) => (snap.quotes.clone(), snap.profiles.clone()),
+            None => return div().into_any_element(),
+        };
+        div()
+            .w_full()
+            .max_w(px(content::COL_W))
+            .pr_4()
+            .pt_4()
+            .children(self.ancestors_block(&handle, &media, &quotes, &profiles))
+            .into_any_element()
+    }
+
+    /// Row 1: the opened note and its buttons (or the loading line), and
+    /// the error strip.
+    fn opened_row(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let handle = cx.entity();
+        let reply_all_handle = handle.clone();
+        let status = self.status.clone();
+        let media = media::Snapshot::new(cx);
+        let Some(snap) = self.snap.as_ref() else {
+            return div().into_any_element();
+        };
+        let (quotes, profiles, eng) = (
+            snap.quotes.clone(),
+            snap.profiles.clone(),
+            snap.engagement.clone(),
+        );
+        let anchor_owned = self.anchor.clone();
+        let anchor = &anchor_owned;
+        let reduced_motion = actions::reduced_motion(cx);
+        let note_state = move |note: &Event| eng.action_state(&note.id, 0, reduced_motion);
+        let present: HashSet<EventId> = self
+            .replies
+            .iter()
+            .map(|(e, _)| e.id)
+            .chain(anchor.iter().map(|a| a.id))
+            .collect();
+        // The chain above the focus names the parent already: the one-line
+        // whisper only stands in until it lands.
+        let anchor_whisper = anchor
+            .as_ref()
+            .filter(|_| self.ancestors.is_empty())
+            .and_then(direct_parent_id)
+            .filter(|pid| !present.contains(pid))
+            .map(|pid| self.parent_whisper(&pid.to_hex()));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(match anchor {
+                Some(note) => {
+                    let anchor_ev = std::sync::Arc::new(note.clone());
+                    div()
                         .w_full()
                         .max_w(px(content::COL_W))
-                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        // No left inset: the focus and its chain
+                        // share the reply rows' left edge.
+                        .pr_4()
+                        .py_4()
+                        .child(
+                            // The identity opens the profile (the
+                            // reply rows wear the same click): one
+                            // avatar+name target, the user report.
+                            div()
+                                .id(SharedString::from("thread-who"))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click({
+                                    let handle = handle.clone();
+                                    let who = note.pubkey;
+                                    move |_, _, cx| {
+                                        handle.update(cx, |_, cx| cx.emit(Nav::OpenProfile(who)))
+                                    }
+                                })
+                                .child(media::avatar(
+                                    &media,
+                                    &self
+                                        .profiles
+                                        .get(&note.pubkey)
+                                        .map(|p| p.picture.clone())
+                                        .unwrap_or_default(),
+                                    &self.name_for(note),
+                                    28.0,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::T_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::ink()))
+                                        .child(self.name_for(note)),
+                                ),
+                        )
+                        .children(anchor_whisper.map(|w| {
+                            div()
+                                .text_size(px(theme::T_SMALL))
+                                .text_color(rgb(theme::muted()))
+                                .child(w)
+                        }))
+                        .child(content::body(
+                            note,
+                            &content::Body {
+                                media: &media,
+                                quotes: &quotes,
+                                profiles: &profiles,
+                                emoji: content::body_parse(note).emoji.clone(),
+                            },
+                            handle.clone(),
+                        ))
+                        .child(actions::action_row(
+                            &note.id.to_string(),
+                            &anchor_ev,
+                            note_state(note),
+                            reply_all_handle,
+                        ))
                         .into_any_element()
-                    }),
-            )
+                }
+                None => div()
+                    .w_full()
+                    .max_w(px(content::COL_W))
+                    .p_4()
+                    .text_color(rgb(theme::muted()))
+                    .child(status.clone())
+                    .into_any_element(),
+            })
+            // §4.3: the kinded error strip on the reading column.
+            .when_some(self.error.clone(), |d, err| {
+                let retry = handle.clone();
+                let dismiss = handle.clone();
+                d.child(
+                    div()
+                        .w_full()
+                        .max_w(px(content::COL_W))
+                        .child(states::error_strip(
+                            &err,
+                            // Retry: re-ask the anchor and the thread.
+                            move |_, _, cx| {
+                                retry.update(cx, |view, cx| {
+                                    view.error = None;
+                                    if let Some(id) = view.anchor_id {
+                                        view.pump(view.core.event_by_id(id, Vec::new(), None), cx);
+                                        view.pump(view.core.thread(id), cx);
+                                    } else if let Some((k, who, d)) = view.addr.clone() {
+                                        view.pump(view.core.event_by_address(k, who, d), cx);
+                                    }
+                                });
+                            },
+                            move |_, _, cx| {
+                                dismiss.update(cx, |view, cx| {
+                                    view.error = None;
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                )
+            })
+            .into_any_element()
     }
 }
 

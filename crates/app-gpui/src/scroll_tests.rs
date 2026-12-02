@@ -104,6 +104,31 @@ impl<'a> Harness<'a> {
         self.draw();
     }
 
+    pub fn scroll_to(&mut self, item_ix: usize, offset: f32) {
+        self.state.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(offset),
+        });
+        self.draw();
+    }
+
+    /// Replace every row the way the thread and article views do when
+    /// their rows change: `reset`, then back to the same row, found by id
+    /// from `first` on (`views::same_row`).
+    pub fn relist(&mut self, new: Vec<Row>, first: usize) {
+        let top = self.state.logical_scroll_top();
+        let before = self.ids();
+        let now: Vec<u64> = new.iter().map(|r| r.id).collect();
+        let ix = crate::views::same_row(top.item_ix, first, &before, &now, now.len());
+        *self.rows.borrow_mut() = new;
+        self.state.reset(now.len());
+        self.state.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: top.offset_in_item,
+        });
+        self.draw();
+    }
+
     pub fn ids(&self) -> Vec<u64> {
         self.rows.borrow().iter().map(|r| r.id).collect()
     }
@@ -160,4 +185,75 @@ fn at_the_very_top_new_rows_appear_on_screen(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
     h.insert(0, rows(100..103, 20.));
     assert_eq!(h.top(), (100, 0.));
+}
+
+// --- threads (#100): row 0 earlier posts, row 1 the opened note, then
+// replies. Ids: 0 earlier posts, 1 the opened note, 100+ replies.
+
+fn thread(earlier: f32, opened: f32, replies: std::ops::Range<u64>) -> Vec<Row> {
+    let mut v = vec![
+        Row {
+            id: 0,
+            height: earlier,
+        },
+        Row {
+            id: 1,
+            height: opened,
+        },
+    ];
+    v.extend(rows(replies, 40.));
+    v
+}
+
+#[gpui::test]
+fn a_very_long_opened_note_can_be_read_to_the_end_and_past_it(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, thread(0., 3000., 100..110), 400.);
+    h.scroll_to(1, 0.);
+    h.scroll_by(2900.);
+    assert_eq!(h.top(), (1, 2900.), "the note's last screen");
+    h.scroll_by(200.);
+    assert_eq!(h.top(), (100, 0.), "then its replies");
+    h.scroll_by(10_000.);
+    let (id, _) = h.top();
+    assert!(id >= 100, "the end of the replies is reachable");
+}
+
+#[gpui::test]
+fn earlier_posts_landing_late_dont_move_the_opened_note(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, thread(0., 300., 100..110), 400.);
+    h.scroll_to(1, 0.);
+    h.resize(0, 600.);
+    assert_eq!(h.top(), (1, 0.));
+    // And scrolling up shows them.
+    h.scroll_by(-600.);
+    assert_eq!(h.top(), (0, 0.));
+}
+
+#[gpui::test]
+fn replies_landing_above_the_reader_dont_move_them(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, thread(0., 300., 100..120), 400.);
+    h.scroll_to(1, 0.);
+    h.scroll_by(300. + 5. * 40. + 10.);
+    assert_eq!(h.top(), (105, 10.));
+    // Three replies land above, and one at the end.
+    let mut new = thread(0., 300., 100..103);
+    new.extend(rows(200..203, 40.));
+    new.extend(rows(103..120, 40.));
+    new.extend(rows(300..301, 40.));
+    h.relist(new, 2);
+    assert_eq!(h.top(), (105, 10.));
+}
+
+#[gpui::test]
+fn a_reply_with_few_replies_still_opens_at_the_top(cx: &mut TestAppContext) {
+    // The thread view ends its list with a window's height of space
+    // when the opened note is a reply.
+    let mut rows = thread(300., 100., 100..101);
+    rows.push(Row {
+        id: 999,
+        height: 400.,
+    });
+    let mut h = Harness::new(cx, rows, 400.);
+    h.scroll_to(1, 0.);
+    assert_eq!(h.top(), (1, 0.));
 }
