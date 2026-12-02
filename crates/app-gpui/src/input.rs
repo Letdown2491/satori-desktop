@@ -177,6 +177,37 @@ pub struct Input {
     scroll_reveal: Option<gpui::ScrollHandle>,
 }
 
+/// `offset` pulled inside `text` and back onto a char boundary. Every
+/// position from a saved layout goes through this (or `clamp_range`)
+/// before it touches the text: the layout can be a frame stale, or be
+/// the placeholder's (#124), and a slice off the end or mid-character
+/// panics.
+fn clamp_offset(text: &str, offset: usize) -> usize {
+    let mut o = offset.min(text.len());
+    while !text.is_char_boundary(o) {
+        o -= 1;
+    }
+    o
+}
+
+fn clamp_range(text: &str, range: &Range<usize>) -> Range<usize> {
+    let (a, b) = (
+        clamp_offset(text, range.start),
+        clamp_offset(text, range.end),
+    );
+    a.min(b)..a.max(b)
+}
+
+/// `text` with `range` replaced by `new`, and the byte offset just after
+/// the inserted text. Out-of-range or mid-character ends are clamped.
+fn splice(text: &str, range: &Range<usize>, new: &str) -> (String, usize) {
+    let r = clamp_range(text, range);
+    (
+        format!("{}{new}{}", &text[..r.start], &text[r.end..]),
+        r.start + new.len(),
+    )
+}
+
 /// The tripwire's shared alert (true = show the strip). A bool global, not
 /// per-entity state: the paste happens inside the Input entity, the strip
 /// renders in the pane around it. Carries NO pasted value — the key never
@@ -556,7 +587,7 @@ impl Input {
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[clamp_range(&self.content, &self.selected_range)].to_string(),
             ));
         }
     }
@@ -564,7 +595,7 @@ impl Input {
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[clamp_range(&self.content, &self.selected_range)].to_string(),
             ));
             self.replace_text_in_range(None, "", window, cx);
         }
@@ -586,9 +617,9 @@ impl Input {
     }
 
     fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        let range = self.selected_range.clone();
-        self.content = self.content[0..range.start].to_string() + text + &self.content[range.end..];
-        self.selected_range = range.start + text.len()..range.start + text.len();
+        let (content, caret) = splice(&self.content, &self.selected_range, text);
+        self.content = content;
+        self.selected_range = caret..caret;
         self.restart_blink(cx);
         self.reveal_caret();
         cx.notify();
@@ -633,6 +664,7 @@ impl Input {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = clamp_offset(&self.content, offset);
         self.selected_range = offset..offset;
         self.restart_blink(cx);
         self.reveal_caret();
@@ -751,6 +783,8 @@ impl Input {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = clamp_offset(&self.content, offset);
+        self.selected_range = clamp_range(&self.content, &self.selected_range);
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -823,7 +857,7 @@ impl EntityInputHandler for Input {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
+        let range = clamp_range(&self.content, &self.range_from_utf16(&range_utf16));
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_string())
     }
@@ -874,9 +908,9 @@ impl EntityInputHandler for Input {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        self.content =
-            self.content[0..range.start].to_string() + new_text + &self.content[range.end..];
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        let (content, caret) = splice(&self.content, &range, new_text);
+        self.content = content;
+        self.selected_range = caret..caret;
         self.marked_range.take();
         self.restart_blink(cx);
         cx.notify();
@@ -895,9 +929,10 @@ impl EntityInputHandler for Input {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let range = clamp_range(&self.content, &range);
 
-        self.content =
-            self.content[0..range.start].to_string() + new_text + &self.content[range.end..];
+        let (content, _) = splice(&self.content, &range, new_text);
+        self.content = content;
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
@@ -908,6 +943,7 @@ impl EntityInputHandler for Input {
             .map(|r| self.range_from_utf16(r))
             .map(|new_range| new_range.start + range.start..new_range.end + range.end)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selected_range = clamp_range(&self.content, &self.selected_range);
         cx.notify();
     }
 
@@ -951,7 +987,7 @@ impl EntityInputHandler for Input {
                         layout.line_height,
                     )
                     .unwrap_or_else(|clamped| clamped);
-                return Some(self.offset_to_utf16(para.start + ix));
+                return Some(self.offset_to_utf16(para.start + ix.min(para.len)));
             }
         }
         None
@@ -1251,9 +1287,18 @@ impl Element for InputElement {
             window.paint_quad(cursor);
         }
 
-        let paras = prepaint.paras.clone();
+        let mut paras = prepaint.paras.clone();
         let line_height = prepaint.line_height;
         self.input.update(cx, |input, _cx| {
+            // An empty field painted its placeholder. Keep the shapes for
+            // positioning, but with no text: every hit-test and line motion
+            // then lands at 0, never inside the placeholder (#124).
+            if input.content.is_empty() {
+                paras.truncate(1);
+                for para in &mut paras {
+                    para.len = 0;
+                }
+            }
             input.last_layout = Some(Layout { paras, line_height });
             input.last_bounds = Some(bounds);
         });
@@ -1378,7 +1423,28 @@ impl Focusable for Input {
 
 #[cfg(test)]
 mod tests {
-    use super::split_emoji_runs;
+    use super::{clamp_offset, clamp_range, splice, split_emoji_runs};
+
+    /// #124: a click inside an empty field's placeholder left the caret at
+    /// the placeholder's offset (say 9), and the next keystroke sliced the
+    /// empty text there and panicked.
+    #[test]
+    fn typing_at_a_placeholder_offset_lands_at_the_start() {
+        assert_eq!(splice("", &(9..9), "n"), ("n".to_string(), 1));
+        assert_eq!(splice("", &(3..12), "pasted"), ("pasted".to_string(), 6));
+    }
+
+    #[test]
+    fn offsets_clamp_to_the_text_and_to_char_boundaries() {
+        assert_eq!(clamp_offset("", 5), 0);
+        assert_eq!(clamp_offset("abc", 99), 3);
+        // "é" is two bytes: offset 1 is mid-character.
+        assert_eq!(clamp_offset("é", 1), 0);
+        assert_eq!(clamp_offset("aé", 2), 1);
+        let backwards = std::ops::Range { start: 7, end: 1 };
+        assert_eq!(clamp_range("abc", &backwards), 1..3);
+        assert_eq!(splice("aé", &(2..2), "x"), ("axé".to_string(), 2));
+    }
 
     #[test]
     fn emoji_runs_partition_the_paragraph_bytes_exactly() {
