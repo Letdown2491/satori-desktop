@@ -1,7 +1,13 @@
-//! Test-only NIP-01 relay mock: enough wire for the live-subscription
-//! tests (REQ/CLOSED/EOSE bookkeeping, EVENT broadcast, late-REQ replay,
-//! a server-side kick). The mock never matches filters — the SDK routes
-//! by subscription id and the tests control what publishes.
+//! Test-only NIP-01 relay mock: REQ/CLOSED/EOSE bookkeeping, EVENT
+//! broadcast, stored-event replay, a server-side kick.
+//!
+//! A REQ replays the stored events that match its filters the way
+//! NIP-01 says: an event matches if it matches ANY filter, every field
+//! is checked (ids, authors, kinds, tags, since, until), and a filter's
+//! `limit` keeps only its newest matches (ties: lowest id first). The
+//! replay is sent newest first, then EOSE. Live `publish` still routes
+//! by subscription id without matching, and the tests control what
+//! publishes.
 
 use crate::pool::Pool;
 use futures_util::{SinkExt, StreamExt};
@@ -34,6 +40,12 @@ impl MockRelay {
             .filter(|ev| ev.kind == kind)
             .cloned()
             .collect()
+    }
+
+    /// Store events without broadcasting them, as if the relay already
+    /// had them before anyone connected (history for REQ replay).
+    pub fn seed(&self, events: impl IntoIterator<Item = Event>) {
+        self.events.lock().extend(events);
     }
 
     pub async fn spawn() -> Self {
@@ -203,47 +215,32 @@ impl MockRelay {
                         }
                         match kind {
                             "REQ" => {
-                                subs_in.lock().push(sub_id.to_string());
-                                // Replay the store (naive kind+author
-                                // match — the test controls both).
-                                let store = events_in.lock().clone();
-                                for ev in store {
-                                    let ev_kind: u16 = ev.kind.into();
-                                    let kind_ok = arr[2..].iter().all(|f| {
-                                        f.get("kinds")
-                                            .and_then(|k| k.as_array())
-                                            .map(|ks| {
-                                                ks.iter().any(|k| {
-                                                    k.as_u64() == Some(ev_kind as u64)
-                                                        || k.as_str()
-                                                            == Some(ev_kind.to_string().as_str())
-                                                })
-                                            })
-                                            .unwrap_or(true)
-                                    });
-                                    let author_ok = arr[2..]
-                                        .iter()
-                                        .filter_map(|f| f.get("authors"))
-                                        .filter_map(|a| a.as_array())
-                                        .all(|as_| {
-                                            as_.is_empty()
-                                                || as_.iter().any(|a| {
-                                                    a.as_str() == Some(&ev.pubkey.to_string())
-                                                })
-                                        });
-                                    if kind_ok && author_ok {
-                                        let frame = Message::Text(
-                                            serde_json::json!([
-                                                "EVENT",
-                                                sub_id,
-                                                serde_json::to_value(&ev)
-                                                    .expect("event serializes"),
-                                            ])
+                                let filters: Result<Vec<Filter>, _> = arr[2..]
+                                    .iter()
+                                    .map(|f| serde_json::from_value::<Filter>(f.clone()))
+                                    .collect();
+                                let Ok(filters) = filters else {
+                                    let closed = Message::Text(
+                                        serde_json::json!(["CLOSED", sub_id, "error: bad filter"])
                                             .to_string()
                                             .into(),
-                                        );
-                                        let _ = tx_in.send(frame);
-                                    }
+                                    );
+                                    let _ = tx_in.send(closed);
+                                    continue;
+                                };
+                                subs_in.lock().push(sub_id.to_string());
+                                let store = events_in.lock().clone();
+                                for ev in replay(&store, &filters) {
+                                    let frame = Message::Text(
+                                        serde_json::json!([
+                                            "EVENT",
+                                            sub_id,
+                                            serde_json::to_value(&ev).expect("event serializes"),
+                                        ])
+                                        .to_string()
+                                        .into(),
+                                    );
+                                    let _ = tx_in.send(frame);
                                 }
                                 let eose = Message::Text(
                                     serde_json::json!(["EOSE", sub_id]).to_string().into(),
@@ -373,6 +370,27 @@ impl MockRelay {
     }
 }
 
+/// The stored events a REQ with `filters` gets back, newest first.
+fn replay(store: &[Event], filters: &[Filter]) -> Vec<Event> {
+    let mut newest_first: Vec<&Event> = store.iter().collect();
+    newest_first.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+    let mut out: Vec<Event> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for filter in filters {
+        let matches = newest_first
+            .iter()
+            .filter(|ev| filter.match_event(ev, MatchEventOptions::new()))
+            .take(filter.limit.unwrap_or(usize::MAX));
+        for ev in matches {
+            if seen.insert(ev.id) {
+                out.push((*ev).clone());
+            }
+        }
+    }
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+    out
+}
+
 /// Did `want` land on the notification stream within 3s? (Silence or
 /// stream end → false.)
 pub async fn delivered(
@@ -450,4 +468,127 @@ pub async fn pool_with_auth_mock(tag: &str) -> (LiveGuard, MockRelay, Pool, Stri
         pool,
         url,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(keys: &Keys, at: u64, tags: Vec<Tag>) -> Event {
+        EventBuilder::new(Kind::TextNote, format!("at {at}"))
+            .tags(tags)
+            .custom_created_at(Timestamp::from(at))
+            .finalize(keys)
+            .expect("signs")
+    }
+
+    fn times(events: &[Event]) -> Vec<u64> {
+        events.iter().map(|e| e.created_at.as_secs()).collect()
+    }
+
+    #[test]
+    fn since_and_until_are_inclusive_bounds() {
+        let k = Keys::generate();
+        let store: Vec<Event> = (1..=5).map(|t| note(&k, t * 100, vec![])).collect();
+        let f = Filter::new()
+            .kind(Kind::TextNote)
+            .since(Timestamp::from(200))
+            .until(Timestamp::from(400));
+        assert_eq!(times(&replay(&store, &[f])), vec![400, 300, 200]);
+    }
+
+    #[test]
+    fn limit_keeps_the_newest_matches_with_lowest_id_on_ties() {
+        let k = Keys::generate();
+        let mut store: Vec<Event> = (1..=5).map(|t| note(&k, t * 100, vec![])).collect();
+        let (a, b) = (note(&k, 600, vec![]), note(&Keys::generate(), 600, vec![]));
+        let low = a.id.min(b.id);
+        store.extend([a, b]);
+        let got = replay(&store, &[Filter::new().limit(1)]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, low, "ties break on the lowest id");
+        assert_eq!(
+            times(&replay(&store, &[Filter::new().limit(3)])),
+            vec![600, 600, 500]
+        );
+    }
+
+    #[test]
+    fn filters_are_ored_and_each_has_its_own_limit() {
+        let (alice, bob) = (Keys::generate(), Keys::generate());
+        let mut store: Vec<Event> = (1..=3).map(|t| note(&alice, t * 100, vec![])).collect();
+        store.extend((1..=3).map(|t| note(&bob, t * 100 + 50, vec![])));
+        let got = replay(
+            &store,
+            &[
+                Filter::new().author(alice.public_key()).limit(1),
+                Filter::new().author(bob.public_key()).limit(2),
+            ],
+        );
+        assert_eq!(times(&got), vec![350, 300, 250]);
+        // An event matching both filters is sent once.
+        let both = replay(
+            &store,
+            &[Filter::new(), Filter::new().author(bob.public_key())],
+        );
+        assert_eq!(both.len(), 6);
+    }
+
+    #[test]
+    fn tags_kinds_and_ids_are_matched() {
+        let k = Keys::generate();
+        let tagged = note(&k, 100, vec![Tag::hashtag("satori")]);
+        let plain = note(&k, 200, vec![]);
+        let store = vec![tagged.clone(), plain.clone()];
+        let by_tag = replay(&store, &[Filter::new().hashtag("satori")]);
+        assert_eq!(
+            by_tag.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![tagged.id]
+        );
+        assert!(replay(&store, &[Filter::new().kind(Kind::Reaction)]).is_empty());
+        let by_id = replay(&store, &[Filter::new().id(plain.id)]);
+        assert_eq!(
+            by_id.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![plain.id]
+        );
+    }
+
+    /// Over the wire: seeded history comes back filtered and newest
+    /// first, then EOSE; a filter that does not parse gets CLOSED.
+    #[tokio::test]
+    async fn req_over_the_socket_replays_seeded_history() {
+        let mock = MockRelay::spawn().await;
+        let k = Keys::generate();
+        mock.seed((1..=4).map(|t| note(&k, t * 100, vec![])));
+        let (mut ws, _) = tokio_tungstenite::connect_async(mock.url())
+            .await
+            .expect("connects");
+        let req = serde_json::json!(["REQ", "s1", {"kinds": [1], "since": 200, "limit": 2}]);
+        ws.send(Message::Text(req.to_string().into()))
+            .await
+            .unwrap();
+        let bad = serde_json::json!(["REQ", "s2", {"kinds": "not a list"}]);
+        ws.send(Message::Text(bad.to_string().into()))
+            .await
+            .unwrap();
+
+        let mut got = Vec::new();
+        let mut closed = None;
+        while closed.is_none() {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .expect("mock answers")
+                .expect("socket open")
+                .expect("frame");
+            let Message::Text(text) = frame else { continue };
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            match v[0].as_str() {
+                Some("EVENT") => got.push(v[2]["created_at"].as_u64().unwrap()),
+                Some("EOSE") => assert_eq!(got, vec![400, 300], "s1 replay"),
+                Some("CLOSED") => closed = Some(v[1].as_str().unwrap().to_string()),
+                _ => {}
+            }
+        }
+        assert_eq!(closed.as_deref(), Some("s2"));
+    }
 }
