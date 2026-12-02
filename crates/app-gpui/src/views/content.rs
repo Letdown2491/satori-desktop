@@ -1712,12 +1712,21 @@ fn video_tile(
     // runs or when it fails. Any hit paints under the centered play mark;
     // none means the quiet 16:9 panel, mark only (the filename row is gone
     // — nobody read it).
+    // The blurhash is a blur decoded at a fixed 16:9, not the video's
+    // shape, so it stretches to fill the box. Fitted like a real poster,
+    // it showed as a wide strip in a tall box, and the box seemed to grow
+    // when the poster replaced it.
     let shown = poster
         .and_then(|p| ctx.media.png(p))
         .or_else(|| ctx.media.png(&crate::poster::poster_key(url)))
-        .or_else(|| blurhash.and_then(|b| ctx.media.png(&crate::poster::blurhash_key(b))));
+        .map(|png| (png, ObjectFit::Contain))
+        .or_else(|| {
+            blurhash
+                .and_then(|b| ctx.media.png(&crate::poster::blurhash_key(b)))
+                .map(|png| (png, ObjectFit::Fill))
+        });
     match shown {
-        Some(png) => frame
+        Some((png, fit)) => frame
             .child(
                 div()
                     .relative()
@@ -1725,7 +1734,7 @@ fn video_tile(
                     // Contain: the box has the video's shape, so a poster
                     // of the same shape fills it, and one of another shape
                     // shows whole rather than cropped (#113).
-                    .child(img(png).w_full().h_full().object_fit(ObjectFit::Contain))
+                    .child(img(png).w_full().h_full().object_fit(fit))
                     .child(
                         div()
                             .absolute()
