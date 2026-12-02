@@ -58,14 +58,12 @@ impl Core {
 
         // The pairing secret rides the keyring so RESUMED sessions can
         // carry it back on the reconnect handshake (some signers demand
-        // it on every connect). A paste without one clears any stale
-        // value: a secret from a different pairing is worse than none.
-        if let NostrConnectUri::Bunker { secret, .. } = &parsed {
-            match secret {
-                Some(s) => secrets::store(secrets::BUNKER_PAIRING_SECRET, s).await?,
-                None => secrets::delete(secrets::BUNKER_PAIRING_SECRET),
-            }
-        }
+        // it on every connect). It's saved only once the signer approves
+        // (#123): a failed or cancelled sign-in leaves the saved one alone.
+        let pairing: Option<Zeroizing<String>> = match &parsed {
+            NostrConnectUri::Bunker { secret, .. } => secret.clone().map(Zeroizing::new),
+            _ => None,
+        };
 
         // bunker://<remote>?relay=... (client:// initiation is out of scope).
         let remote = match &parsed {
@@ -125,6 +123,12 @@ impl Core {
             &Zeroizing::new(client_keys.secret_key().display_secret().to_string()),
         )
         .await?;
+        // A paste without a pairing secret clears any stale value: a
+        // secret from a different pairing is worse than none.
+        match &pairing {
+            Some(s) => secrets::store(secrets::BUNKER_PAIRING_SECRET, s).await?,
+            None => secrets::delete(secrets::BUNKER_PAIRING_SECRET),
+        }
         let session = Session {
             pubkey: pk.to_string(),
             mode: SessionMode::Bunker { remote, relays },
@@ -222,12 +226,15 @@ impl Core {
         if let NostrConnectUri::Client { metadata, .. } = &mut uri {
             metadata.description = Some("A quiet Nostr reader.".to_string());
         }
-        // The pairing secret is generated INSIDE the client URI. Persist
-        // it now: a resumed session's reconnect handshake carries it back
-        // (some signers demand the pairing secret on every connect).
-        if let NostrConnectUri::Client { secret, .. } = &uri {
-            secrets::store(secrets::BUNKER_PAIRING_SECRET, secret).await?;
-        }
+        // The pairing secret is generated INSIDE the client URI. A resumed
+        // session's reconnect handshake carries it back (some signers
+        // demand it on every connect), so it's saved, but only once the
+        // signer approves (#123): showing, refreshing or cancelling the QR
+        // code leaves the saved one alone.
+        let pairing = match &uri {
+            NostrConnectUri::Client { secret, .. } => Zeroizing::new(secret.clone()),
+            _ => Zeroizing::new(String::new()),
+        };
         // The SDK emits the client identity as a metadata= JSON blob (the
         // pre-2025 NIP-46 draft); the current spec spells flat query params
         // (name/url/image). Append both — old signers read the blob, current
@@ -280,6 +287,7 @@ impl Core {
             &Zeroizing::new(client_keys.secret_key().display_secret().to_string()),
         )
         .await?;
+        secrets::store(secrets::BUNKER_PAIRING_SECRET, &pairing).await?;
         let remote = match connect
             .bunker_uri()
             .await
@@ -611,5 +619,65 @@ impl Core {
                 Ok(())
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved_pairing(core: &Core) -> Option<String> {
+        core.rt
+            .block_on(secrets::load(secrets::BUNKER_PAIRING_SECRET))
+            .expect("load")
+            .map(|v| v.as_str().to_string())
+    }
+
+    /// #123: a pasted bunker:// sign-in that fails (here its relay is
+    /// refused before anything is dialed) leaves the saved pairing secret
+    /// alone. It used to be replaced before the handshake began.
+    #[test]
+    fn a_failed_bunker_sign_in_keeps_the_saved_pairing_secret() {
+        let _env = crate::test_env::EnvGuard::new("pairing-bunker");
+        let core = Arc::new(Core::new());
+        core.rt
+            .block_on(secrets::store(secrets::BUNKER_PAIRING_SECRET, "saved"))
+            .unwrap();
+        let signer = Keys::generate().public_key();
+        let uri = format!("bunker://{signer}?relay=ws://10.255.255.1:1&secret=fresh");
+        let seq = core.login_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let got = core.rt.block_on(core.connect_bunker_inner(&uri, seq));
+        assert!(matches!(got, Err(LoginError::RelayScreened(_))), "{got:?}");
+        assert_eq!(saved_pairing(&core).as_deref(), Some("saved"));
+    }
+
+    /// #123: showing the nostrconnect QR code and cancelling it leaves the
+    /// saved pairing secret alone. It used to be replaced as soon as the
+    /// login screen opened.
+    #[test]
+    fn a_cancelled_nostrconnect_sign_in_keeps_the_saved_pairing_secret() {
+        let _env = crate::test_env::EnvGuard::new("pairing-nostrconnect");
+        let core = Arc::new(Core::new());
+        core.rt
+            .block_on(secrets::store(secrets::BUNKER_PAIRING_SECRET, "saved"))
+            .unwrap();
+        let mut rx = core.connect_nostrconnect("ws://127.0.0.1:9".into());
+        let uri = std::thread::spawn(move || {
+            while let Some(ev) = rx.blocking_recv() {
+                if let ConnectEvent::Uri(u) = ev {
+                    return Some(u);
+                }
+            }
+            None
+        })
+        .join()
+        .unwrap();
+        assert!(
+            uri.is_some_and(|u| u.contains("secret=")),
+            "the QR code was shown"
+        );
+        core.cancel_login();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(saved_pairing(&core).as_deref(), Some("saved"));
     }
 }

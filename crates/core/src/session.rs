@@ -89,7 +89,8 @@ mod tests {
             _ => panic!("wrong mode"),
         }
 
-        // Secret store: no keyring in the container -> 0600 file fallback.
+        // Secret store: no keyring -> 0600 file fallback.
+        let was_down = secrets::keyring_down_for_test(true);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -113,6 +114,7 @@ mod tests {
                 );
             });
 
+        secrets::keyring_down_for_test(was_down);
         secrets::delete(secrets::NSEC);
         clear();
         assert!(load().is_none());

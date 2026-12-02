@@ -6,6 +6,14 @@
 //! convention for systems without one. The master key never lives here —
 //! D17 removed the nsec login door; the `NSEC` slot survives only so the
 //! test fixture's local mode can read old session files.
+//!
+//! Every install keeps its own keyring entries (D139, #123): the user
+//! name is the slot plus the data folder's install id, so the Flatpak, a
+//! native install and a run with another `XDG_DATA_HOME` never read,
+//! replace or delete each other's secrets. Entries from before D139 had
+//! no install id and were shared: [`load`] copies them into this
+//! install's entry and leaves them in place, because another install may
+//! still need them.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -17,12 +25,12 @@ use crate::config;
 use crate::error::{LoginError, Result};
 use zeroize::Zeroizing;
 
-// Renamed with the app ID (D12). Entries under the old capitalized service
-// are NOT orphaned anymore: load() migrates them on first miss (below).
+// Renamed with the app ID (D12).
 const SERVICE: &str = "io.github.Letdown2491.satori";
-/// The pre-D12 service string. Read-only — migrate_legacy_service clears
-/// each slot as it copies it across.
+/// The pre-D12 service string. Read-only, like the shared entries.
 const LEGACY_SERVICE: &str = "io.github.Letdown2491.Satori";
+/// The file in the data folder that names this install (D139).
+const INSTALL_ID_FILE: &str = "install-id";
 pub const BUNKER_CLIENT_SECRET: &str = "bunker-client-secret";
 /// The NIP-46 pairing secret: the one the pairing URI carried (generated
 /// client-side in the nostrconnect flow, taken from the bunker:// URI in
@@ -39,9 +47,142 @@ pub const NSEC: &str = "nsec";
 /// wallet credential — NOT identity material (D17 is untouched).
 pub const NWC_SECRET: &str = "nwc-connection-secret";
 
-fn entry(name: &str) -> Result<keyring::Entry> {
-    // A unique "user" per slot keeps entries distinct in the Secret Service UI.
-    keyring::Entry::new(SERVICE, name).map_err(LoginError::from)
+/// The keyring, behind a seam: tests share one in-memory keyring across
+/// "installs" (data folders), which the real one can't be in CI.
+mod vault {
+    #[cfg(not(test))]
+    use crate::error::Result;
+
+    #[cfg(not(test))]
+    pub fn get(service: &str, user: &str) -> Result<Option<String>> {
+        match keyring::Entry::new(service, user)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[cfg(not(test))]
+    pub fn set(service: &str, user: &str, secret: &str) -> Result<()> {
+        Ok(keyring::Entry::new(service, user)?.set_password(secret)?)
+    }
+
+    #[cfg(not(test))]
+    pub fn delete(service: &str, user: &str) -> Result<()> {
+        match keyring::Entry::new(service, user)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub use mem::{delete, get, set};
+
+    #[cfg(test)]
+    pub(super) mod mem {
+        use crate::error::{LoginError, Result};
+        use parking_lot::Mutex;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static ENTRIES: Mutex<Option<HashMap<(String, String), String>>> = Mutex::new(None);
+        /// No Secret Service: every call fails, so the file fallback runs.
+        pub static DOWN: AtomicBool = AtomicBool::new(false);
+
+        fn up() -> Result<()> {
+            if DOWN.load(Ordering::SeqCst) {
+                Err(LoginError::Store("no secret service".into()))
+            } else {
+                Ok(())
+            }
+        }
+
+        pub fn get(service: &str, user: &str) -> Result<Option<String>> {
+            up()?;
+            let map = ENTRIES.lock();
+            Ok(map
+                .as_ref()
+                .and_then(|m| m.get(&(service.into(), user.into())).cloned()))
+        }
+
+        pub fn set(service: &str, user: &str, secret: &str) -> Result<()> {
+            up()?;
+            ENTRIES
+                .lock()
+                .get_or_insert_with(HashMap::new)
+                .insert((service.into(), user.into()), secret.into());
+            Ok(())
+        }
+
+        pub fn delete(service: &str, user: &str) -> Result<()> {
+            up()?;
+            if let Some(m) = ENTRIES.lock().as_mut() {
+                m.remove(&(service.into(), user.into()));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Tests: act as if there is no Secret Service, so the file fallback
+/// runs. Returns the previous state.
+#[cfg(test)]
+pub(crate) fn keyring_down_for_test(down: bool) -> bool {
+    vault::mem::DOWN.swap(down, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// This install's id: random, kept in the data folder, so it survives
+/// updates and restarts and moves with the folder (D139). The AppImage's
+/// mount path changes on every run, so nothing path-based about the
+/// binary can name an install. If the file can't be written, a hash of
+/// the data folder's path stands in: stable while the folder stays put.
+pub fn install_id() -> String {
+    let dir = config::data_dir();
+    let path = dir.join(INSTALL_ID_FILE);
+    let read = |p: &std::path::Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if let Some(id) = read(&path) {
+        return id;
+    }
+    let fresh = format!("{:032x}", rand::random::<u128>());
+    let _ = std::fs::create_dir_all(&dir);
+    // create_new: two processes racing on a new folder agree on the
+    // winner's id, and a planted link is never followed.
+    let wrote = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| writeln!(f, "{fresh}"));
+    match wrote {
+        Ok(()) => fresh,
+        Err(_) => read(&path).unwrap_or_else(|| path_hash(&dir)),
+    }
+}
+
+/// FNV-1a over the path's bytes, twice with different seeds: stable
+/// across Rust versions, unlike std's hasher.
+fn path_hash(dir: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let fnv = |seed: u64| {
+        dir.as_os_str().as_bytes().iter().fold(seed, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
+    format!(
+        "{:016x}{:016x}",
+        fnv(0xcbf2_9ce4_8422_2325),
+        fnv(0x6c62_272e_07bb_0142)
+    )
+}
+
+/// This install's keyring user name for a slot.
+fn user(name: &str) -> String {
+    format!("{name}:{}", install_id())
 }
 
 /// The keyring path can BLOCK for the D-Bus timeout on systems without a
@@ -76,13 +217,10 @@ pub async fn store(name: &'static str, secret: &str) -> Result<()> {
     // Zeroized on drop: our copy of the secret never lingers in freed heap.
     let secret = Zeroizing::new(secret.to_string());
     let stored: bool = {
-        let (n, v) = (name.clone(), secret.clone());
-        with_deadline(move || match entry(&n) {
-            Ok(e) => e.set_password(&v).map(|_| true).map_err(LoginError::from),
-            Err(e) => Err(e),
-        })
-        .await
-        .unwrap_or(false) // no service / timeout → file fallback
+        let (u, v) = (user(&name), secret.clone());
+        with_deadline(move || vault::set(SERVICE, &u, &v).map(|_| true))
+            .await
+            .unwrap_or(false) // no service / timeout → file fallback
     };
     if !stored {
         file_store(&name, &secret)?;
@@ -90,76 +228,58 @@ pub async fn store(name: &'static str, secret: &str) -> Result<()> {
     Ok(())
 }
 
-/// Load a secret; `None` when never stored. A keyring miss first tries the
-/// pre-rename (D12) service — one-time migration, invisible to callers.
+/// Load a secret; `None` when never stored. Looks in this install's
+/// keyring entry, then its fallback file (both are this install's own),
+/// then the entries every install shared before D139: the current
+/// service's, then the pre-D12 one's. A shared hit is copied into this
+/// install's entry and left in place for installs that haven't updated.
+///
+/// Only an install with a saved sign-in or wallet ever loads, so a new
+/// install never adopts another one's shared secrets.
+///
 /// The round-trip copy is `Zeroizing`: dropped memory is wiped (#31
-/// hardening) — the nsec, the bunker transport + pairing secrets and the
-/// NWC secret don't linger in freed heap between here and the parser.
+/// hardening).
 pub async fn load(name: &str) -> Result<Option<Zeroizing<String>>> {
-    let from_keyring: Option<Zeroizing<String>> = {
-        let name = name.to_string();
-        with_deadline(move || match entry(&name) {
-            Ok(e) => match e.get_password() {
-                Ok(v) => Ok(Some(Zeroizing::new(v))),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(LoginError::from(e)),
-            },
-            Err(e) => Err(e),
-        })
-        .await
-        .unwrap_or(None) // no service / timeout → file fallback
+    let own: Option<Zeroizing<String>> = {
+        let u = user(name);
+        with_deadline(move || Ok(vault::get(SERVICE, &u)?.map(Zeroizing::new)))
+            .await
+            .unwrap_or(None) // no service / timeout → file fallback
     };
-    let from_keyring = match from_keyring {
-        Some(v) => Some(v),
-        None => migrate_legacy_service(name).await?,
-    };
-    match from_keyring {
-        Some(v) => Ok(Some(v)),
-        None => file_load(name),
+    if let Some(v) = own {
+        return Ok(Some(v));
     }
+    if let Some(v) = file_load(name)? {
+        return Ok(Some(v));
+    }
+    Ok(adopt_shared(name).await)
 }
 
-/// One-time migration for the D12 app-id rename: the keyring service was
-/// `io.github.Letdown2491.Satori` (capital S) before it, so a miss under the
-/// current service reads the legacy entry, copies the secret across, and
-/// clears the orphan. Best-effort in both directions: any legacy-read
-/// trouble is a clean miss (the file fallback still runs), and a failed
-/// copy keeps the legacy entry for the next attempt.
-async fn migrate_legacy_service(name: &str) -> Result<Option<Zeroizing<String>>> {
-    let name = name.to_string();
-    let migrated: Option<Zeroizing<String>> = with_deadline(move || {
-        let legacy = match keyring::Entry::new(LEGACY_SERVICE, &name) {
-            Ok(e) => e,
-            Err(_) => return Ok(None),
-        };
-        match legacy.get_password() {
-            Ok(secret) => {
-                let copied = entry(&name)
-                    .ok()
-                    .and_then(|cur| cur.set_password(&secret).ok());
-                if copied.is_some() {
-                    let _ = legacy.delete_credential();
-                } else {
-                    eprintln!("[secrets] legacy migration: copy failed, orphan kept");
+/// The pre-D139 shared entry for `name`, copied into this install's own
+/// entry. Never deleted: another install may still be using it. Any
+/// keyring trouble is a clean miss.
+async fn adopt_shared(name: &str) -> Option<Zeroizing<String>> {
+    let (name, own) = (name.to_string(), user(name));
+    with_deadline(move || {
+        for service in [SERVICE, LEGACY_SERVICE] {
+            if let Ok(Some(secret)) = vault::get(service, &name) {
+                let secret = Zeroizing::new(secret);
+                if vault::set(SERVICE, &own, &secret).is_err() {
+                    eprintln!("[secrets] couldn't copy a shared entry; will retry next launch");
                 }
-                // Resume with the legacy secret either way — this launch
-                // works, and a failed copy migrates on the next one.
-                Ok(Some(Zeroizing::new(secret)))
-            }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => {
-                eprintln!("[secrets] legacy migration read failed: {e}");
-                Ok(None)
+                return Ok(Some(secret));
             }
         }
+        Ok(None)
     })
     .await
-    .unwrap_or(None); // no service / timeout → treat as no legacy entry
-    Ok(migrated)
+    .unwrap_or(None)
 }
 
-/// Best-effort delete from both stores (logout must not leave residue).
-/// Fire-and-forget thread: safe from the UI thread, immune to D-Bus hangs.
+/// Best-effort delete of this install's entry and fallback file. The
+/// pre-D139 shared entries stay: another install may still need them
+/// (D139). Fire-and-forget thread: safe from the UI thread, immune to
+/// D-Bus hangs.
 ///
 /// Ordered against stores by ticket (#33's CI catch): logout's slow delete
 /// used to land after a FAST logout→login's fresh store and eat the new
@@ -169,15 +289,16 @@ async fn migrate_legacy_service(name: &str) -> Result<Option<Zeroizing<String>>>
 /// is still current, so any newer store or delete supersedes it.
 pub fn delete(name: &'static str) {
     let ticket = take_ticket(name);
+    // Named now: the data folder (and so the install) is the caller's.
+    let own = user(name);
+    let file = fallback_path(name);
     std::thread::spawn(move || {
         if !ticket_live(name, ticket) {
             return; // superseded: a newer store or delete owns this slot
         }
-        if let Ok(e) = entry(name) {
-            let _ = e.delete_credential();
-        }
+        let _ = vault::delete(SERVICE, &own);
         if ticket_live(name, ticket) {
-            let _ = std::fs::remove_file(fallback_path(name));
+            let _ = std::fs::remove_file(&file);
         }
     });
 }
@@ -272,5 +393,140 @@ mod tests {
             );
         }
         let _ = env;
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Point the data folder at `dir` (the guard restores it).
+    fn use_install(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        unsafe { std::env::set_var("XDG_DATA_HOME", dir) };
+    }
+
+    /// delete() is fire-and-forget: wait for its thread to land.
+    fn settle() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    fn load_now(rt: &tokio::runtime::Runtime, name: &str) -> Option<String> {
+        rt.block_on(load(name))
+            .expect("load")
+            .map(|v| v.as_str().to_string())
+    }
+
+    #[test]
+    fn the_install_id_is_stable_and_differs_between_data_folders() {
+        let env = crate::test_env::EnvGuard::new("secrets-id");
+        let (a, b) = (env.dir().join("a"), env.dir().join("b"));
+        use_install(&a);
+        let id = install_id();
+        assert_eq!(id.len(), 32);
+        assert_eq!(install_id(), id, "the same folder keeps its id");
+        use_install(&b);
+        assert_ne!(install_id(), id, "another folder is another install");
+        use_install(&a);
+        assert_eq!(install_id(), id);
+    }
+
+    /// #123: signing in, signing out and changing the wallet in one
+    /// install must leave another install's secrets alone.
+    #[test]
+    fn installs_keep_separate_entries() {
+        let env = crate::test_env::EnvGuard::new("secrets-separate");
+        let rt = rt();
+        let (a, b) = (env.dir().join("flatpak"), env.dir().join("native"));
+        use_install(&a);
+        rt.block_on(store(BUNKER_CLIENT_SECRET, "a-client"))
+            .unwrap();
+        rt.block_on(store(NWC_SECRET, "a-wallet")).unwrap();
+        use_install(&b);
+        assert_eq!(
+            load_now(&rt, BUNKER_CLIENT_SECRET),
+            None,
+            "b never adopts a's"
+        );
+        rt.block_on(store(BUNKER_CLIENT_SECRET, "b-client"))
+            .unwrap();
+        rt.block_on(store(NWC_SECRET, "b-wallet")).unwrap();
+        // b signs out and disconnects its wallet.
+        delete(BUNKER_CLIENT_SECRET);
+        delete(NWC_SECRET);
+        settle();
+        assert_eq!(load_now(&rt, BUNKER_CLIENT_SECRET), None);
+        use_install(&a);
+        assert_eq!(
+            load_now(&rt, BUNKER_CLIENT_SECRET).as_deref(),
+            Some("a-client")
+        );
+        assert_eq!(load_now(&rt, NWC_SECRET).as_deref(), Some("a-wallet"));
+    }
+
+    /// Two installs that shared the pre-D139 entries both keep working
+    /// after updating, whichever updates first, and one signing out
+    /// doesn't sign the other out.
+    #[test]
+    fn shared_entries_from_before_the_update_are_copied_not_taken() {
+        let env = crate::test_env::EnvGuard::new("secrets-upgrade");
+        let rt = rt();
+        vault::set(SERVICE, BUNKER_CLIENT_SECRET, "shared-client").unwrap();
+        vault::set(LEGACY_SERVICE, BUNKER_PAIRING_SECRET, "old-pairing").unwrap();
+        let (a, b) = (env.dir().join("a"), env.dir().join("b"));
+        use_install(&a);
+        assert_eq!(
+            load_now(&rt, BUNKER_CLIENT_SECRET).as_deref(),
+            Some("shared-client")
+        );
+        assert_eq!(
+            load_now(&rt, BUNKER_PAIRING_SECRET).as_deref(),
+            Some("old-pairing")
+        );
+        delete(BUNKER_CLIENT_SECRET);
+        delete(BUNKER_PAIRING_SECRET);
+        settle();
+        // a's own copies are gone; the shared entries are untouched.
+        assert_eq!(
+            vault::get(SERVICE, &user(BUNKER_CLIENT_SECRET)).unwrap(),
+            None
+        );
+        use_install(&b);
+        assert_eq!(
+            load_now(&rt, BUNKER_CLIENT_SECRET).as_deref(),
+            Some("shared-client")
+        );
+        assert_eq!(
+            load_now(&rt, BUNKER_PAIRING_SECRET).as_deref(),
+            Some("old-pairing")
+        );
+        assert_eq!(
+            vault::get(SERVICE, &user(BUNKER_CLIENT_SECRET))
+                .unwrap()
+                .as_deref(),
+            Some("shared-client"),
+            "b now has its own copy"
+        );
+        vault::delete(SERVICE, BUNKER_CLIENT_SECRET).unwrap();
+        vault::delete(LEGACY_SERVICE, BUNKER_PAIRING_SECRET).unwrap();
+    }
+
+    /// This install's fallback file is its own, so it beats a shared
+    /// entry another install may have written.
+    #[test]
+    fn the_fallback_file_beats_a_shared_entry() {
+        use std::sync::atomic::Ordering;
+        let env = crate::test_env::EnvGuard::new("secrets-file");
+        let rt = rt();
+        use_install(&env.dir().join("a"));
+        vault::mem::DOWN.store(true, Ordering::SeqCst);
+        let stored = rt.block_on(store(NWC_SECRET, "from-file"));
+        vault::mem::DOWN.store(false, Ordering::SeqCst);
+        stored.unwrap();
+        vault::set(SERVICE, NWC_SECRET, "someone-elses").unwrap();
+        assert_eq!(load_now(&rt, NWC_SECRET).as_deref(), Some("from-file"));
+        vault::delete(SERVICE, NWC_SECRET).unwrap();
     }
 }

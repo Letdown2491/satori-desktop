@@ -25,7 +25,11 @@ path = "src/main.rs"
 maintainer = "martin <github.penknife946@passmail.net>"
 license-file = ["../../LICENSE", "0"]
 depends = "$auto"
-recommends = "gstreamer1-plugins-good, gstreamer1-libav"
+# Debian and Ubuntu package names (#123; the rpm keeps Fedora's). The
+# plugins the AppImage bundles: playback, Ogg and Opus are in base; HTTP,
+# MP4, Matroska and VP8/9 in good; AV1 and MPEG-TS in bad; H.264 and AAC
+# in libav. Audio output is its own package here.
+recommends = "gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-pulseaudio | gstreamer1.0-pipewire | gstreamer1.0-alsa"
 extended-description = """\
 A quiet Nostr client with a GPU-rendered UI and a local-first event
 store: a follows-driven timeline, threads, reactions, zaps, reposts
