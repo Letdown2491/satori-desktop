@@ -8,6 +8,7 @@ pub mod engagement;
 pub mod feed;
 pub mod lists;
 pub mod login;
+pub mod long_note;
 pub mod nav;
 pub mod network;
 pub mod notifications;

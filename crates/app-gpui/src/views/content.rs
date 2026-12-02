@@ -1227,8 +1227,17 @@ pub(crate) fn push_block(body: Div, run: &mut Vec<AnyElement>) -> Div {
 /// Render a note body: word-flow paragraphs, media gallery section, quote
 /// embeds. Media fetches ride the shared cache (`media::Snapshot`); the view
 /// queues them via `content::media_urls` + `media::fetch`.
+///
+/// A long note shows about twelve lines and a Show more button (#97);
+/// [`body_full`] is for the one place a note always shows whole, the note
+/// opened in a thread.
 pub fn body<V: EventEmitter<Nav> + 'static>(ev: &Event, ctx: &Body, handle: Entity<V>) -> Div {
-    body_with(ev, ctx, handle, false)
+    body_inner(ev, ctx, handle, false, true)
+}
+
+/// The whole note, however long.
+pub fn body_full<V: EventEmitter<Nav> + 'static>(ev: &Event, ctx: &Body, handle: Entity<V>) -> Div {
+    body_inner(ev, ctx, handle, false, false)
 }
 
 /// The body with the first content line dropped (`skip_title_line`): a
@@ -1240,6 +1249,16 @@ pub fn body_with<V: EventEmitter<Nav> + 'static>(
     ctx: &Body,
     handle: Entity<V>,
     skip_title_line: bool,
+) -> Div {
+    body_inner(ev, ctx, handle, skip_title_line, true)
+}
+
+fn body_inner<V: EventEmitter<Nav> + 'static>(
+    ev: &Event,
+    ctx: &Body,
+    handle: Entity<V>,
+    skip_title_line: bool,
+    shorten: bool,
 ) -> Div {
     // D110: every surface that renders a note's text (threads,
     // notifications, embeds, the reader's comments) wears the filter's
@@ -1268,6 +1287,26 @@ pub fn body_with<V: EventEmitter<Nav> + 'static>(
     } else {
         &ev.content
     };
+    // #97: a long note's text is cut here, before an element is built
+    // for each word. Media, link previews and quotes below still come
+    // from the whole note.
+    let cut = if shorten {
+        long_note_cut(ev, skip_title_line, text)
+    } else {
+        None
+    };
+    let open = cut.is_some() && super::long_note::is_open(handle.entity_id(), ev.id);
+    let text = match cut {
+        Some(at) if !open => &text[..at],
+        _ => text,
+    };
+    // A long note's paragraphs collect in their own column, which the
+    // shortening clamps; other notes' go straight into the body.
+    let mut outer = None;
+    if cut.is_some() {
+        outer = Some(body);
+        body = div().w_full().flex().flex_col().gap_4();
+    }
 
     // Paragraph rhythm follows the TS renderer's pre-wrap semantics
     // (TODO(port): src/render/content.ts — `.content` is pre-wrap): a single
@@ -1329,6 +1368,9 @@ pub fn body_with<V: EventEmitter<Nav> + 'static>(
         };
     }
     body = push_block(body, &mut run);
+    if let Some(outer) = outer {
+        body = outer.child(long_text(ev.id, body, open, &handle));
+    }
 
     // Media section (content.ts): pictures and videos in reading order — one
     // item full-width by its aspect, several as a horizontal strip; picture
@@ -1364,6 +1406,96 @@ pub fn body_with<V: EventEmitter<Nav> + 'static>(
     }
 
     body
+}
+
+/// Where a long note's text is cut (#97), memoized per note: the estimate
+/// walks the whole text, and rows render every frame.
+fn long_note_cut(ev: &Event, skip_title_line: bool, text: &str) -> Option<usize> {
+    const CAP: usize = 4096;
+    type Memo = (
+        HashMap<(EventId, bool), Option<usize>>,
+        std::collections::VecDeque<(EventId, bool)>,
+    );
+    static MEMO: std::sync::OnceLock<parking_lot::Mutex<Memo>> = std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(Default::default);
+    let key = (ev.id, skip_title_line);
+    if let Some(hit) = memo.lock().0.get(&key) {
+        return *hit;
+    }
+    // Lines the body renders outside the text: quoted notes, and links
+    // the media section shows.
+    let folded = |line: &str| {
+        standalone_ref(line).is_some()
+            || matches!(standalone(line), Some(Seg::Link(url))
+                if is_video_url(&url)
+                    || youtube_thumb(&url).is_some()
+                    || is_audio_url(&url)
+                    || is_image_url(&url))
+    };
+    let at = super::long_note::cut(text, folded);
+    let mut memo = memo.lock();
+    let (map, order) = &mut *memo;
+    fifo_trim(map, order, CAP);
+    order.push_back(key);
+    map.insert(key, at);
+    at
+}
+
+/// A long note's text: shortened, it stops at about twelve lines and fades
+/// into its Show more button; expanded, it ends with Show less.
+fn long_text<V: EventEmitter<Nav> + 'static>(
+    id: EventId,
+    text: Div,
+    open: bool,
+    handle: &Entity<V>,
+) -> Div {
+    let view = handle.entity_id();
+    let handle = handle.clone();
+    let button = div()
+        .id(SharedString::from(format!("more-{id}")))
+        .cursor_pointer()
+        .text_size(px(theme::T_UI))
+        .text_color(rgb(theme::muted()))
+        .hover(|s| s.text_color(rgb(theme::vermilion())))
+        .on_click(move |_, _, cx| {
+            // Only the button expands; a click elsewhere opens the thread.
+            cx.stop_propagation();
+            super::long_note::toggle(view, id);
+            handle.update(cx, |_, cx| cx.notify());
+        })
+        .a11y_button(if open { "Show less" } else { "Show more" })
+        .child(if open { "Show less" } else { "Show more" });
+    let col = div().w_full().flex().flex_col().gap_2();
+    if open {
+        return col.child(text).child(button);
+    }
+    // Lines are the body face's pitch: 1.2 line height plus the flow's
+    // 4px row gap.
+    let pitch = (theme::t_reader() * 1.2).round() + 4.0;
+    let fade = pitch * 1.5;
+    let washi = gpui::Hsla::from(rgb(theme::washi()));
+    col.child(
+        div()
+            .relative()
+            .w_full()
+            .max_h(px(pitch * super::long_note::SHOWN_LINES))
+            .overflow_hidden()
+            .child(text)
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(fade))
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(washi.opacity(0.), 0.),
+                        gpui::linear_color_stop(washi, 1.),
+                    )),
+            ),
+    )
+    .child(button)
 }
 
 /// Pubkeys mentioned inline (nostr:npub / nprofile entities), so a pane can

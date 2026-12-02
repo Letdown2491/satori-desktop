@@ -12,6 +12,8 @@ Nothing skipped or cut off. The timeline no longer leaves gaps after a refresh, 
 
 Threads scroll as one page. Before, only the replies scrolled, so a long post or a long chain of earlier posts could be cut off with no way to reach the rest. A reply you open starts at the top of the screen, with the earlier posts above it, and replies or earlier posts that load later no longer move what you are reading. Comments loading under an article no longer send you back to the top.
 
+Long posts no longer take over the timeline. A post longer than about 18 lines shows its first 12, with a Show more button that expands it in place. Photos, videos, link previews and quoted posts still show below it. The post you open in a thread always shows in full.
+
 Videos keep the same size before, during and after playback, so starting one no longer pushes the rest of the post down. Previews show the whole video shape instead of a cropped 16:9 box, and the controls now sit over the bottom of the video.
 
 Each install of Satori now keeps its own sign-in and wallet secrets. Before, the Flatpak, a native install and the AppImage shared them, so signing in or out of one could sign another out, and just opening the login screen could stop a signer from reconnecting. Existing sign-ins keep working after the update. Secrets saved by earlier versions stay in your keyring for installs that haven't updated yet. Once every install has updated, you can remove the old `io.github.Letdown2491.satori` entries that have no install id in your keyring app.

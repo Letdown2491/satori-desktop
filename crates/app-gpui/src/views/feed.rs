@@ -1548,6 +1548,15 @@ fn note_card(
 impl Render for Feed {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let handle = cx.entity();
+        // #97: a note just collapsed with its start off-screen.
+        let notes = &self.notes;
+        super::long_note::back_to_start(handle.entity_id(), &self.list, |id| {
+            notes.iter().position(|n| {
+                n.id == id
+                    || (u16::from(n.kind) == 6
+                        && content::repost_inner_cached(n).is_some_and(|inner| inner.id == id))
+            })
+        });
         // The band's line: a whisper when there is one, else (D115) the
         // overdue-first-load admission. The connecting state itself is
         // the placeholder rows below, never words.

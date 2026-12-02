@@ -1002,6 +1002,14 @@ fn reply_row(
 impl Render for ThreadView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let handle = cx.entity();
+        // #97: a reply just collapsed with its start off-screen.
+        let replies = &self.replies;
+        super::long_note::back_to_start(handle.entity_id(), &self.list, |id| {
+            replies
+                .iter()
+                .position(|(ev, _)| ev.id == id)
+                .map(|i| i + FIRST_REPLY)
+        });
         let status = self.status.clone();
         let replies_empty = self.replies.is_empty();
         let media = media::Snapshot::new(cx);
@@ -1333,7 +1341,7 @@ impl ThreadView {
                                 .text_color(rgb(theme::muted()))
                                 .child(w)
                         }))
-                        .child(content::body(
+                        .child(content::body_full(
                             note,
                             &content::Body {
                                 media: &media,
