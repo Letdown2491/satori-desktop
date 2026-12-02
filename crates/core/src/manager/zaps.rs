@@ -196,7 +196,7 @@ impl Core {
                     continue;
                 }
             };
-            let _ = self.pay_stored(&record, &signed, tx).await;
+            self.pay_stored(&record, &signed, tx).await;
         }
         Ok(())
     }
@@ -409,7 +409,7 @@ impl Core {
             event: serde_json::to_string(&signed).unwrap_or_default(),
         };
         wallet::ledger_update(record.clone());
-        let _ = self.pay_stored(&record, &signed, tx).await;
+        self.pay_stored(&record, &signed, tx).await;
         Ok(())
     }
 
@@ -464,7 +464,24 @@ impl Core {
     /// The shared pay path for a STORED, signed request (fresh or retry):
     /// fetch the invoice from the recipient's LNURL-pay endpoint, hand the
     /// bolt11 to the NWC wallet, classify the answer per the Feather rule.
+    /// Every outcome is reported here, failures included: both callers go
+    /// on to the next receiver, and a failure they dropped left the UI's
+    /// zap stuck in flight with no message (#125).
     pub(super) async fn pay_stored(
+        self: &Arc<Self>,
+        record: &wallet::ZapRecord,
+        signed: &Event,
+        tx: &mpsc::UnboundedSender<WalletEvent>,
+    ) {
+        if let Err(ev) = self.pay_stored_inner(record, signed, tx).await {
+            self.wallet.emit(ev.clone());
+            let _ = tx.send(ev);
+        }
+    }
+
+    /// `pay_stored`'s steps. An `Err` is a definite failure before any
+    /// invoice existed, so nothing was paid and the record is gone.
+    async fn pay_stored_inner(
         self: &Arc<Self>,
         record: &wallet::ZapRecord,
         signed: &Event,
@@ -481,13 +498,19 @@ impl Core {
             .iter()
             .find(|t| t.as_slice().first().map(String::as_str) == Some("lnurl"))
             .and_then(|t| t.as_slice().get(1).cloned())
-            .ok_or_else(|| WalletEvent::ZapFailed {
-                note: note.clone(),
-                reason: "zap request has no lnurl tag".into(),
+            .ok_or_else(|| {
+                wallet::ledger_remove(&req);
+                WalletEvent::ZapFailed {
+                    note: note.clone(),
+                    reason: "zap request has no lnurl tag".into(),
+                }
             })?;
-        let endpoint = wallet::lnurlp_url(&lnurl_tag).map_err(|e| WalletEvent::ZapFailed {
-            note: note.clone(),
-            reason: e,
+        let endpoint = wallet::lnurlp_url(&lnurl_tag).map_err(|e| {
+            wallet::ledger_remove(&req);
+            WalletEvent::ZapFailed {
+                note: note.clone(),
+                reason: e,
+            }
         })?;
         // No invoice yet → nothing CAN have been paid: a definite LNURL
         // error erases the record, the user just taps again.
@@ -638,5 +661,51 @@ impl Core {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #125: a stored request that fails before any invoice exists (here,
+    /// it has no lnurl tag) must reach the UI as ZapFailed and leave the
+    /// ledger. It used to be dropped, which left the zap in flight with no
+    /// message.
+    #[test]
+    fn a_retry_that_fails_before_the_invoice_is_reported() {
+        let _env = crate::test_env::EnvGuard::new("zap-retry-fails");
+        let core = Arc::new(Core::new());
+        let keys = Keys::generate();
+        let signed = EventBuilder::new(Kind::ZapRequest, "")
+            .finalize(&keys)
+            .expect("signs");
+        let note = EventId::from_byte_array([7; 32]).to_string();
+        wallet::ledger_update(wallet::ZapRecord {
+            req: signed.id.to_string(),
+            note: note.clone(),
+            recipient: keys.public_key().to_string(),
+            msat: 21_000,
+            state: wallet::ZapState::Pending,
+            created_at: 0,
+            event: serde_json::to_string(&signed).unwrap(),
+        });
+        let mut broadcast = core.subscribe_wallet();
+        let mut rx = core.retry_zap(note.clone());
+        let got = std::thread::spawn(move || rx.blocking_recv())
+            .join()
+            .unwrap();
+        assert!(
+            matches!(&got, Some(WalletEvent::ZapFailed { note: n, .. }) if *n == note),
+            "the retry's failure reached its caller: {got:?}"
+        );
+        assert!(
+            matches!(broadcast.try_recv(), Ok(WalletEvent::ZapFailed { .. })),
+            "and the wallet broadcast the feed listens to"
+        );
+        assert!(
+            wallet::ledger_for_note(&note).is_empty(),
+            "nothing was paid"
+        );
     }
 }

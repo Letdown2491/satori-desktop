@@ -27,6 +27,49 @@ use crate::{icons, theme};
 /// Hold (~500ms) or right-click = the amount sheet; tap = 21 sats.
 const ZAP_HOLD: Duration = Duration::from_millis(500);
 
+/// The zap button's press in progress: which button, and when the press
+/// began. It lives outside the row because the row is rebuilt on every
+/// render, and a render between press and release (a focus change does
+/// it) used to lose the start time and drop the click (#125). One mouse,
+/// so one press at a time.
+mod zap_press {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static PRESS: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
+    }
+
+    pub fn begin(key: &str, at: Instant) {
+        PRESS.with(|p| *p.borrow_mut() = Some((key.to_string(), at)));
+    }
+
+    /// The release on `key`'s button: `Some(held)` if a press on that same
+    /// button is pending, which it consumes, so one press can only zap once.
+    pub fn end(key: &str, at: Instant, hold: Duration) -> Option<bool> {
+        PRESS.with(|p| {
+            let mut p = p.borrow_mut();
+            match p.take() {
+                Some((k, t0)) if k == key => Some(at.saturating_duration_since(t0) >= hold),
+                other => {
+                    *p = other;
+                    None
+                }
+            }
+        })
+    }
+
+    /// Released somewhere else: the press is abandoned.
+    pub fn cancel(key: &str) {
+        PRESS.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.as_ref().is_some_and(|(k, _)| k == key) {
+                *p = None;
+            }
+        });
+    }
+}
+
 /// What the row's toggles DO on their host. The host owns the optimistic
 /// mirrors and the core publishes; the row only calls.
 pub trait ActionHost: EventEmitter<Nav> + Sized + 'static {
@@ -174,7 +217,7 @@ pub(crate) fn action_row<H: ActionHost>(
             } else {
                 theme::muted()
             };
-            let start = std::rc::Rc::new(std::cell::Cell::new(Option::<std::time::Instant>::None));
+            let press_key = format!("zap-{key}");
             let bolt = div()
                 .id(SharedString::from(format!("zap-{key}")))
                 .a11y_button(if st.zapped { "Zapped" } else { "Zap" })
@@ -192,19 +235,25 @@ pub(crate) fn action_row<H: ActionHost>(
                 })
                 // Left: remember when the press began; the release decides
                 // tap vs hold (no timer machinery, the decision is honest
-                // at release).
+                // at release). The press survives re-renders (zap_press).
                 .on_mouse_down(gpui::MouseButton::Left, {
-                    let start = start.clone();
-                    move |_, _, _| start.set(Some(std::time::Instant::now()))
+                    let press_key = press_key.clone();
+                    move |_, _, _| zap_press::begin(&press_key, std::time::Instant::now())
+                })
+                .on_mouse_up_out(gpui::MouseButton::Left, {
+                    let press_key = press_key.clone();
+                    move |_, _, _| zap_press::cancel(&press_key)
                 })
                 .on_mouse_up(gpui::MouseButton::Left, {
-                    let start = start.clone();
+                    let press_key = press_key.clone();
                     let ev = ev_for_zap.clone();
                     let handle = handle_zap.clone();
                     move |_, _, cx| {
-                        let Some(t0) = start.get() else { return };
-                        start.set(None);
-                        let held = t0.elapsed() >= ZAP_HOLD;
+                        let Some(held) =
+                            zap_press::end(&press_key, std::time::Instant::now(), ZAP_HOLD)
+                        else {
+                            return;
+                        };
                         handle.update(cx, |host, cx| {
                             if held {
                                 cx.emit(Nav::OpenZapSheet((*ev).clone()));
@@ -317,4 +366,38 @@ pub(crate) fn action_row<H: ActionHost>(
 /// mirror feed.rs's render uses).
 pub(crate) fn reduced_motion(cx: &mut gpui::App) -> bool {
     desktop::Desktop::get(cx).reduced_motion
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ZAP_HOLD, zap_press};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_press_is_resolved_once_on_its_own_button() {
+        let t0 = Instant::now();
+        zap_press::begin("zap-a", t0);
+        // A re-render between press and release used to lose the press;
+        // the press is no longer tied to the rendered row.
+        assert_eq!(zap_press::end("zap-b", t0, ZAP_HOLD), None);
+        assert_eq!(
+            zap_press::end("zap-a", t0 + Duration::from_millis(80), ZAP_HOLD),
+            Some(false)
+        );
+        // The press was consumed: a second release can't zap again.
+        assert_eq!(
+            zap_press::end("zap-a", t0 + Duration::from_millis(90), ZAP_HOLD),
+            None
+        );
+    }
+
+    #[test]
+    fn holding_opens_the_sheet_and_releasing_elsewhere_cancels() {
+        let t0 = Instant::now();
+        zap_press::begin("zap-a", t0);
+        assert_eq!(zap_press::end("zap-a", t0 + ZAP_HOLD, ZAP_HOLD), Some(true));
+        zap_press::begin("zap-a", t0);
+        zap_press::cancel("zap-a");
+        assert_eq!(zap_press::end("zap-a", t0, ZAP_HOLD), None);
+    }
 }
