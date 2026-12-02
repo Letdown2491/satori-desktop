@@ -10,6 +10,8 @@ truth, not the other way around).
 
 Each install of Satori now keeps its own sign-in and wallet secrets. Before, the Flatpak, a native install and the AppImage shared them, so signing in or out of one could sign another out, and just opening the login screen could stop a signer from reconnecting. Existing sign-ins keep working after the update. Secrets saved by earlier versions stay in your keyring for installs that haven't updated yet. Once every install has updated, you can remove the old `io.github.Letdown2491.satori` entries without an install id in your keyring app.
 
+The timeline no longer skips posts. After a refresh, at startup or after a long scroll, posts between the newest ones and the ones already shown could be left out, and scrolling down never brought them back. A refresh now loads everything down to the posts you were reading. If too many arrived to show at once, the timeline starts again from the newest and fills in as you scroll.
+
 Fixes: clicking an empty text field's placeholder and then typing could crash Satori. A tap on the zap button could be lost, and a zap that failed before paying could stay in progress with no message. The deb now recommends the right GStreamer packages for Debian and Ubuntu, so video and audio play after a normal install.
 
 ## 0.15.0 - 2026-11-28

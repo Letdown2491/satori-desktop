@@ -187,6 +187,10 @@ pub struct Feed {
     /// Endless scroll: the relays may have more; a round trip is in flight.
     has_more: bool,
     paging: bool,
+    /// Bumped when the window's bottom is replaced (a trim, a restart):
+    /// an `older()` page asked for before then is dropped, or it would
+    /// open the gap again (#92).
+    window_gen: u64,
     /// Consecutive dry rounds (pages that came back with no more): the
     /// seal is the LAST round's verdict, not the timeline's — a slow relay
     /// round (the wot graph mid-load, a cold pool) used to seal the reader
@@ -194,10 +198,9 @@ pub struct Feed {
     /// until DRY_CAP rounds come back dry in a row.
     dry_rounds: usize,
     last_dry: Option<std::time::Instant>,
-    /// The paging anchor: the oldest note timestamp EVER absorbed — not the
-    /// window's last row. The RAM window (trim_window) drops the tail, and
-    /// `older()` must continue from where the STREAM ended, not where the
-    /// Vec ends, or the next page would re-fetch the rows just dropped.
+    /// The paging anchor: the oldest note timestamp absorbed since the
+    /// window's bottom was last replaced. A trim or a restart moves it to
+    /// the window's new last row (#92).
     oldest_ts: Option<u64>,
     /// Render snapshot (D13's snapshot rule, made cheap): the render item
     /// closure used to clone the whole notes vec + profile map on every
@@ -348,6 +351,7 @@ impl Feed {
             error: None,
             has_more: true,
             paging: false,
+            window_gen: 0,
             dry_rounds: 0,
             last_dry: None,
             oldest_ts: None,
@@ -588,8 +592,48 @@ impl Feed {
             FeedMode::Profile(who) => self.core.profile_older(*who, oldest),
             _ => self.core.older(oldest, self.mode.kinds()),
         };
-        self.pump(rx, cx);
+        self.pump_older(rx, self.window_gen, cx);
         cx.notify();
+    }
+
+    /// The refresh's starting point (#92): about a page down from the top.
+    fn refresh_anchor(&self) -> Option<u64> {
+        satori_core::manager::refresh_anchor(self.notes.iter().map(|n| n.created_at.as_secs()))
+    }
+
+    /// The window's bottom was replaced: page on from its new last row,
+    /// with paging open again, and drop any page already on its way.
+    fn new_window_bottom(&mut self) {
+        self.oldest_ts = self.notes.last().map(|n| n.created_at.as_secs());
+        self.window_gen += 1;
+        self.paging = false;
+        self.has_more = !matches!(self.mode, FeedMode::Bookmarks);
+        self.dry_rounds = 0;
+    }
+
+    /// Drop every row: more new notes arrived than a refresh shows, so the
+    /// window starts again from the newest page (#92).
+    fn clear_window(&mut self) {
+        self.notes.clear();
+        self.note_ids.clear();
+        self.poll_tallies.clear();
+        self.poll_sel.clear();
+        self.goal_msat.clear();
+        self.new_window_bottom();
+    }
+
+    /// `pump` for an `older()` page asked for at `window_gen` `asked`.
+    fn pump_older(&self, mut rx: FeedRx, asked: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if asked == this.window_gen {
+                        this.on_event(ev, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// The feed's RAM window. Notes are KB-scale events and the timeline
@@ -601,9 +645,10 @@ impl Feed {
     /// reader sits well above the trim line: splice preserves heights (and
     /// the scroll anchor) for rows above the removed range, and the paging
     /// anchor (`oldest_ts`) keeps `older()` streaming from where the stream
-    /// ended, not where the Vec ends. `note_ids` keeps the dropped ids —
-    /// a reload overlapping the trimmed range must dedup (a re-added note
-    /// would land at the bottom, out of order).
+    /// ended, not where the Vec ends. Paging then continues from the last
+    /// row kept: the dropped ids leave `note_ids` too, so loading them
+    /// again is safe, and continuing from the old anchor skipped them
+    /// (#92).
     fn trim_window(&mut self, cx: &mut Context<Self>) {
         let Some(to) = trim_target(self.notes.len(), self.last_visible_end) else {
             return;
@@ -632,6 +677,7 @@ impl Feed {
         // The end cap replaces the dropped tail: range to..old_len becomes
         // one row. Rows above `to` (the reader's anchor) keep their heights.
         self.list.splice(to..old_len, 1);
+        self.new_window_bottom();
         self.touch();
         cx.notify();
     }
@@ -671,7 +717,7 @@ impl Feed {
             FeedMode::Hashtag(tag) => self.core.hashtag(tag.clone()),
             FeedMode::Profile(who) => self.core.profile(*who),
             FeedMode::Bookmarks => self.core.bookmarked_notes(),
-            _ => self.core.refresh(self.mode.kinds()),
+            _ => self.core.refresh(self.mode.kinds(), self.refresh_anchor()),
         };
         self.pump(rx, cx);
         cx.notify();
@@ -691,6 +737,15 @@ impl Feed {
             Append(usize),
             None,
         }
+        // A restart is a load into an empty window (#92).
+        let restart = matches!(ev, FeedEvent::Restart(_));
+        let ev = match ev {
+            FeedEvent::Restart(page) => {
+                self.clear_window();
+                FeedEvent::Loaded(page)
+            }
+            ev => ev,
+        };
         let mut reflow = Reflow::Reset;
         let before = self.list_len();
         match ev {
@@ -815,6 +870,10 @@ impl Feed {
         // patches need neither (list.rs: "elements outside the scrolled area
         // do not change their height").
         match reflow {
+            Reflow::Reset if restart => {
+                self.list.reset(self.list_len());
+                self.scroll_top();
+            }
             Reflow::Reset if self.list_len() != before => self.list.reset(self.list_len()),
             Reflow::Append(old) => {
                 // splice inserts `count` items at `old`, keeping the suffix:
@@ -1637,7 +1696,8 @@ impl Render for Feed {
                                     // that the store page, near instant.
                                     feed.loading_new = true;
                                     feed.scroll_top();
-                                    let rx = feed.core.refresh(feed.mode.kinds());
+                                    let rx =
+                                        feed.core.refresh(feed.mode.kinds(), feed.refresh_anchor());
                                     feed.pump(rx, cx);
                                     cx.notify();
                                 });

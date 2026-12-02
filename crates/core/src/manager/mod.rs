@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 mod drafts;
 pub use drafts::PrivateRelayList;
 mod feed;
+pub use feed::refresh_anchor;
 mod lists;
 mod login;
 mod notifications;
@@ -51,6 +52,10 @@ const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Feed page size; the bootstrap fetch keeps depth for "view older".
 const PAGE: usize = 40;
+/// How far a refresh reads the store back to the pane's notes (#92).
+/// Every note loaded also starts its image downloads, so past this the
+/// pane starts again from the newest page instead.
+const REFRESH_CAP: usize = 200;
 /// How deep one older-page top-up reaches into the relays (the web app's
 /// fetchRoutedPage asked limit*2 per author shard — same spirit: each round
 /// trip should feed several pages before the next one).
@@ -171,6 +176,11 @@ fn zap_receipt_relays(privacy: wallet::ZapPrivacy, write_relays: &[String]) -> V
 #[allow(clippy::large_enum_variant)]
 pub enum FeedEvent {
     Loaded(FeedPage),
+    /// More notes arrived than one refresh shows (#92): the pane drops
+    /// its rows and starts again from this page, the newest, so it never
+    /// shows two parts with a gap between them as continuous. `older()`
+    /// then loads the rest.
+    Restart(FeedPage),
     /// Older page + has-more.
     Older(FeedPage, bool),
     Replies(Vec<Event>, Vec<Profile>),

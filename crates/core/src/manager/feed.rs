@@ -70,11 +70,14 @@ impl Core {
                 crate::boot_mark!("relays dialing");
             }
         };
+        let mut anchor: Option<u64> = None;
         if !cached_follows.is_empty() {
             active.set_follows(cached_follows.clone());
             let (page, ()) =
                 tokio::join!(self.page_from_store(&active, None, &kinds), early_connect);
             let page = page?;
+            // The fresh page below reads back to here (#92).
+            anchor = page.notes.last().map(|ev| ev.created_at.as_secs());
             crate::boot_mark!("store paint sent ({} notes)", page.notes.len());
             // `Loaded` ends the page's loading state. An empty store says
             // nothing about the relays, so the fetched page below decides
@@ -358,7 +361,7 @@ impl Core {
                 st.warm_at.insert(warm_key, now_secs());
             });
         }
-        let page = self.page_from_store(&active, None, &kinds).await?;
+        let (page, reached) = self.page_down_to(&active, &kinds, anchor).await?;
         eprintln!("[core] bootstrap page: {} notes", page.notes.len());
         crate::boot_mark!("fresh page sent ({} notes)", page.notes.len());
         // D121: the store's background copy (btrfs NOCOW rewrite, size
@@ -394,7 +397,7 @@ impl Core {
             }
         }
         let shown: Vec<PublicKey> = page.notes.iter().map(|e| e.pubkey).collect();
-        let _ = tx.send(FeedEvent::Loaded(page));
+        Self::send_down_to(tx, page, reached, &mut anchor);
         // D116: the signer round trips come AFTER the page. If the mute
         // list turned out to cover an author on the page just sent,
         // re-project once so they drop (the veil covers them meanwhile:
@@ -406,8 +409,8 @@ impl Core {
             shown.iter().any(|pk| m.contains(pk))
         };
         if now_muted {
-            let page = self.page_from_store(&active, None, &kinds).await?;
-            let _ = tx.send(FeedEvent::Loaded(page));
+            let (page, reached) = self.page_down_to(&active, &kinds, anchor).await?;
+            Self::send_down_to(tx, page, reached, &mut anchor);
         }
         Ok(())
     }
@@ -540,7 +543,10 @@ impl Core {
     /// so a store projection IS the news — the relay fan-out is a
     /// deepener whose second Loaded dedups in the pane (note_ids). The
     /// badge's click-to-paint delay was this fan-out gating the paint.
-    pub fn refresh(self: &Arc<Self>, kinds: Vec<Kind>) -> FeedRx {
+    /// `anchor` is the pane's starting point ([`refresh_anchor`]): the
+    /// pages sent read the store back to it, so nothing between the new
+    /// notes and the ones shown is skipped (#92).
+    pub fn refresh(self: &Arc<Self>, kinds: Vec<Kind>, anchor: Option<u64>) -> FeedRx {
         let (tx, rx) = mpsc::unbounded_channel();
         // Single-flight (audit perf M4): overlapping refreshes stacked
         // full routed fan-outs. A click while one runs used to drop the
@@ -554,16 +560,16 @@ impl Core {
             let this = Arc::clone(self);
             self.rt.spawn(async move {
                 if let Ok(active) = this.active().await
-                    && let Ok(page) = this.page_from_store(&active, None, &kinds).await
+                    && let Ok((page, reached)) = this.page_down_to(&active, &kinds, anchor).await
                 {
-                    let _ = tx.send(FeedEvent::Loaded(page));
+                    Self::send_down_to(&tx, page, reached, &mut Some(0));
                 }
             });
             return rx;
         }
         let this = Arc::clone(self);
         self.rt.spawn(async move {
-            if let Err(e) = this.refresh_inner(&tx, kinds).await {
+            if let Err(e) = this.refresh_inner(&tx, kinds, anchor).await {
                 let _ = tx.send(FeedEvent::Failed(e.to_string()));
             }
             this.refreshing
@@ -576,6 +582,7 @@ impl Core {
         self: &Arc<Self>,
         tx: &mpsc::UnboundedSender<FeedEvent>,
         kinds: Vec<Kind>,
+        mut anchor: Option<u64>,
     ) -> Result<()> {
         let active = self.active().await?;
         let follows = active.follows.clone();
@@ -585,9 +592,11 @@ impl Core {
         // The store paints NOW (see refresh's doc): the badge's promise is
         // the notes the live sub already saved, and they are on disk.
         // An empty store waits for the relays, as in the bootstrap.
-        let page = self.page_from_store(&active, None, &kinds).await?;
+        // Both loads read back to the same starting point. If the first
+        // starts the pane again, its page is the second's starting point.
+        let (page, reached) = self.page_down_to(&active, &kinds, anchor).await?;
         if !page.notes.is_empty() {
-            let _ = tx.send(FeedEvent::Loaded(page));
+            Self::send_down_to(tx, page, reached, &mut anchor);
         }
         // The 'since' probe: newest known kind-1 (newest_created_at docs:
         // the all-kinds page materialized one event per author-kind pair,
@@ -632,8 +641,8 @@ impl Core {
             // are down, so project from the store regardless: the missed
             // notes appear with zero relay round-trips.
             crate::dlog!("refresh: relay fetch empty; projecting the store");
-            let page = self.page_from_store(&active, None, &kinds).await?;
-            let _ = tx.send(FeedEvent::Loaded(page));
+            let (page, reached) = self.page_down_to(&active, &kinds, anchor).await?;
+            Self::send_down_to(tx, page, reached, &mut anchor);
             return Ok(());
         }
         // The SDK saves what it receives; the store projection follows.
@@ -644,10 +653,63 @@ impl Core {
                 .since(Timestamp::from(since.saturating_sub(86400)));
             let _ = active.pool.get(del_filter).await;
         }
-        let page = self.page_from_store(&active, None, &kinds).await?;
-        eprintln!("[core] bootstrap page: {} notes", page.notes.len());
-        let _ = tx.send(FeedEvent::Loaded(page));
+        let (page, reached) = self.page_down_to(&active, &kinds, anchor).await?;
+        eprintln!("[core] refresh page: {} notes", page.notes.len());
+        Self::send_down_to(tx, page, reached, &mut anchor);
         Ok(())
+    }
+
+    /// The newest notes, read back to `anchor` (#92). At least a page, so
+    /// a short feed still picks up older posts, and at most
+    /// [`REFRESH_CAP`]. `reached` is false when the store holds more than
+    /// that above the anchor: the page is then just the newest one, and
+    /// the pane must start again from it. No anchor reads one page.
+    ///
+    /// Whether the anchor was reached is decided before mutes and
+    /// deletions thin the page, so a muted author can't fake a gap.
+    pub(super) async fn page_down_to(
+        &self,
+        active: &Active,
+        kinds: &[Kind],
+        anchor: Option<u64>,
+    ) -> Result<(FeedPage, bool)> {
+        let query = |limit| {
+            active
+                .pool
+                .store
+                .feed_page_kinds(&active.follows, None, limit, kinds.to_vec())
+        };
+        let err = |e: nostr_database::error::Error| LoginError::Resume(e.to_string());
+        let mut notes = query(PAGE).await.map_err(err)?;
+        let mut limit = PAGE;
+        if let Some(a) = anchor
+            && notes.len() == PAGE
+            && notes.last().is_some_and(|ev| ev.created_at.as_secs() > a)
+        {
+            limit = REFRESH_CAP + 1;
+            notes = query(limit).await.map_err(err)?;
+        }
+        let (keep, reached) = down_to(&notes, anchor, limit);
+        notes.truncate(keep);
+        let page = self.finish_page(active, notes).await;
+        Ok((page, reached))
+    }
+
+    /// Send a [`page_down_to`] page: `Loaded` when it joins the pane's
+    /// notes, `Restart` when it doesn't, which also makes the page's
+    /// bottom the starting point for the next load of the same refresh.
+    pub(super) fn send_down_to(
+        tx: &mpsc::UnboundedSender<FeedEvent>,
+        page: FeedPage,
+        reached: bool,
+        anchor: &mut Option<u64>,
+    ) {
+        if reached {
+            let _ = tx.send(FeedEvent::Loaded(page));
+        } else {
+            *anchor = page.notes.last().map(|ev| ev.created_at.as_secs());
+            let _ = tx.send(FeedEvent::Restart(page));
+        }
     }
 
     /// Older page: project the store; when it runs dry, top up from the
@@ -857,12 +919,18 @@ impl Core {
         kinds: &[Kind],
     ) -> Result<FeedPage> {
         let follows = active.follows.clone();
-        let mut notes = active
+        let notes = active
             .pool
             .store
             .feed_page_kinds(&follows, until, PAGE, kinds.to_vec())
             .await
             .map_err(|e| LoginError::Resume(e.to_string()))?;
+        Ok(self.finish_page(active, notes).await)
+    }
+
+    /// A store page's last steps: the mutes and deletions gate, then the
+    /// cached profiles.
+    pub(super) async fn finish_page(&self, active: &Active, mut notes: Vec<Event>) -> FeedPage {
         // Mutes + deletions gate here — every feed page passes this
         // chokepoint (pool.ts: NIP-09/NIP-40 consume-at-the-chokepoint role).
         {
@@ -875,7 +943,7 @@ impl Core {
         for p in &profiles {
             active.profiles.absorb(p.clone());
         }
-        Ok(FeedPage { notes, profiles })
+        FeedPage { notes, profiles }
     }
 
     /// The per-event mention scan memo (D80 perf lens): profiles_for runs
@@ -971,6 +1039,33 @@ impl Core {
     }
 }
 
+/// A pane's starting point for a refresh (#92): about a page down from
+/// its top, not its newest note, so a note dated in the future can't hide
+/// a gap and late arrivals just above the anchor are still read.
+/// `created_at` is the pane's notes, newest first.
+pub fn refresh_anchor(created_at: impl IntoIterator<Item = u64>) -> Option<u64> {
+    created_at.into_iter().take(PAGE).last()
+}
+
+/// How many of `notes` (newest first, read with `limit`) a refresh keeps,
+/// and whether they reach `anchor`. Everything down to the anchor, and at
+/// least a page. If the read was full and never got down to the anchor,
+/// only the newest page.
+fn down_to(notes: &[Event], anchor: Option<u64>, limit: usize) -> (usize, bool) {
+    let Some(a) = anchor else {
+        return (notes.len().min(PAGE), true);
+    };
+    let reached = notes.len() < limit || notes.iter().any(|ev| ev.created_at.as_secs() <= a);
+    if !reached {
+        return (notes.len().min(PAGE), false);
+    }
+    let above = notes
+        .iter()
+        .take_while(|ev| ev.created_at.as_secs() >= a)
+        .count();
+    (above.max(PAGE).min(notes.len()), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::drafts::tests::{finish, signed_in};
@@ -1024,6 +1119,82 @@ mod tests {
         let photo = Signer::Local(author).sign_event(photo).await.unwrap();
         active.pool.store.save(&photo).await.unwrap();
         assert_eq!(paints(&core).await, vec![1]);
+        finish(core, active).await;
+    }
+
+    fn at(ts: u64) -> Event {
+        EventBuilder::new(Kind::TextNote, format!("note {ts}"))
+            .custom_created_at(Timestamp::from(ts))
+            .finalize(&Keys::generate())
+            .unwrap()
+    }
+
+    fn times(range: std::ops::Range<u64>) -> Vec<Event> {
+        range.rev().map(at).collect()
+    }
+
+    #[test]
+    fn the_anchor_is_about_a_page_down_from_the_top() {
+        assert_eq!(refresh_anchor([]), None);
+        assert_eq!(refresh_anchor([9, 8, 7]), Some(7));
+        // A note dated far in the future sits at the top; the anchor is
+        // still a page below it, among the notes actually shown.
+        let shown = std::iter::once(u64::MAX).chain((1000..1100).rev());
+        assert_eq!(refresh_anchor(shown), Some(1061));
+    }
+
+    #[test]
+    fn a_refresh_keeps_everything_down_to_the_anchor() {
+        // No anchor: the newest page, as before.
+        assert_eq!(down_to(&times(0..100), None, 201), (40, true));
+        // 100 new notes above the anchor at 50: all of them are kept.
+        let notes = times(0..150);
+        assert_eq!(down_to(&notes, Some(50), 201), (100, true));
+        // Few new notes: still a whole page, for short feeds.
+        assert_eq!(down_to(&notes, Some(140), 201), (40, true));
+        // A store that runs out before the anchor reached everything.
+        assert_eq!(down_to(&times(100..130), Some(50), 201), (30, true));
+        // More than the cap above the anchor: only the newest page, and
+        // the pane must start again.
+        assert_eq!(down_to(&times(100..301), Some(10), 201), (40, false));
+    }
+
+    /// #92: more than a page of new notes in the store. The refresh used
+    /// to paint only the newest 40, leaving the rest between that page and
+    /// the notes already shown, where paging never looks.
+    #[tokio::test]
+    async fn a_refresh_reads_the_store_back_to_the_notes_shown() {
+        let (_guard, _mock, pool, url) = pool_with_mock("feed-refresh-gap").await;
+        let me = Keys::generate();
+        let author = Keys::generate();
+        let (core, mut active) = signed_in(pool, &url, &me);
+        active.set_follows(vec![author.public_key()]);
+        let note = |ts: u64| {
+            EventBuilder::new(Kind::TextNote, format!("note {ts}"))
+                .custom_created_at(Timestamp::from(ts))
+                .finalize(&author)
+                .unwrap()
+        };
+        // The pane shows 1000..1040; 90 notes arrive above them.
+        for ts in 1000..1130 {
+            active.pool.store.save(&note(ts)).await.unwrap();
+        }
+        let anchor = refresh_anchor((1000..1040).rev());
+        let kinds = [Kind::TextNote];
+        let (page, reached) = core.page_down_to(&active, &kinds, anchor).await.unwrap();
+        assert!(reached);
+        let ts: Vec<u64> = page.notes.iter().map(|e| e.created_at.as_secs()).collect();
+        assert_eq!(ts.first(), Some(&1129));
+        assert_eq!(ts.last(), Some(&1000), "no gap above the notes shown");
+        assert_eq!(ts.len(), 130);
+
+        // Past the cap the newest page comes back alone, flagged.
+        for ts in 1130..1300 {
+            active.pool.store.save(&note(ts)).await.unwrap();
+        }
+        let (page, reached) = core.page_down_to(&active, &kinds, anchor).await.unwrap();
+        assert!(!reached);
+        assert_eq!(page.notes.len(), PAGE);
         finish(core, active).await;
     }
 }
