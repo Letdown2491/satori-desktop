@@ -247,6 +247,8 @@ disk, unlike the web app's bunker path.
 
 ## 5. UI design language ("sumi-e ink on washi")
 
+**[`docs/design.md`](docs/design.md) is the shared design for desktop and Android (D138, #126), and replaces this section wherever the two apps share something: colors, type, words and components. Change it there first. What follows is desktop history and desktop-only detail.**
+
 *(The token table below is the GTK-era spec, carried verbatim into
 `theme.rs`; values match both palettes. The mechanics around it changed in
 the P4 cutover: tokens are Rust constants in `crates/app-gpui/src/theme.rs`,

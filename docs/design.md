@@ -1,0 +1,179 @@
+# Satori design
+
+One design for Satori on desktop and Android, so someone who uses both feels at home in each (D138, #126). It covers look and feel only, not features. Change it here first, then in each app.
+
+Neither app is the reference. Each decision below comes from how both apps look, work and feel today: desktop at `af938c3`, Android at `d87235b2` (1.4.0). Layouts can differ by platform. Desktop keeps several columns, hover, right-click and keyboard shortcuts, and Android keeps its tabs and side menu. Every element should still be recognizable in both.
+
+Each section ends with what changes. Desktop changes ship in 0.17 (#127) unless another issue is named, and Android's in 1.6.0 (satori-android#61).
+
+## Colors
+
+Both apps use the sumi-e palette: ink on washi paper, with vermilion for moments that matter (a like, a zap, a destructive action). Desktop's tokens are in `crates/app-gpui/src/theme.rs`, Android's in `ui/theme/SatoriPalette.kt`.
+
+| Token | Dark | Light | Used for |
+|---|---|---|---|
+| washi (background) | `#15140F` | `#E3DAC4` | The page |
+| panel | `#1E1C16` | `#D9CFB5` | Cards, sheets, menus |
+| hairline | `#322E25` | `#C9BD9F` | Borders and separators |
+| ink | `#E9E3D6` | `#191714` | Text |
+| muted | `#8C8376` | `#5C574E` | Secondary text, idle icons |
+| vermilion | `#DF6A4F` | `#B23A26` | Liked, zapped, destructive |
+| ok | `#8A9A7B` | `#6F7D5E` | Success |
+| warn | `#CFA14E` | `#9A7320` | In progress, caution |
+| error | `#DC5C43` | `#9E2B1C` | Errors |
+
+- **Muted and error follow Android.** Desktop's light muted (`#6E695F`) is 3.5:1 on panels, below WCAG AA. Android's darker value is 4.6:1 there. Desktop's dark muted and dark error are a shade under Android's, which pass AA on both surfaces.
+- **Live** (`#4CAF6A`, live streams) is desktop's only extra token. Android's live badge uses its own green. Both use this value.
+- **Themes:** Android also has about 15 named themes (Nord, Dracula, Gruvbox and others) and a custom one. Desktop has only Satori's light and dark. Satori stays the default in both. Named themes on desktop are a feature, so they wait (D138).
+
+**Changes.** Desktop: light muted to `#5C574E`, dark muted to `#8C8376`, dark error to `#DC5C43`. Android: live badge to `#4CAF6A`.
+
+## Spacing and shape
+
+Both apps use a 4px grid: 2, 4, 8, 12, 16, 20 and 32. Posts have 16 on each side in both. Desktop has 12 above and below each post and Android less, because a phone shows fewer posts at once. That difference stays. Corners are 6 for quotes and code, 8 for inputs, buttons and small menus, 10 to 12 for media and cards, and 14 for sheets and dialogs. They already match closely. Android's `medium` and `large` shapes are 12, and desktop's media corner is 10. Media corners become 12 in both.
+
+**Changes.** Desktop: `R_MEDIA` to 12.
+
+## Type
+
+Both apps use **Inter** for everything except article titles, which use **Source Serif 4**. Both fonts ship inside the app, so text never depends on what's installed. Desktop keeps the font setting (D123), so a reader can pick another face.
+
+Sizes are set as a body size per platform, with every role a fixed ratio of it. A phone is read closer than a monitor, so Android's body is 16 and desktop's is 15. Desktop stays a little denser.
+
+| Role | Ratio | Android | Desktop | Weight |
+|---|---|---|---|---|
+| Body (posts, replies, composer) | 1 | 16 on 23 | 15 on 22 | Regular |
+| Opened post in a thread | 1.19 | 19 on 27 | 18 on 26 | Regular |
+| Article title | 1.31 | 21, Source Serif 4 | 20, Source Serif 4 | SemiBold |
+| Article body | 1.06 | 17 | 16 | Regular |
+| Author name | 0.94 | 15 | 14 | SemiBold |
+| Quoted post | 0.94 | 15 on 21 | 14 on 20 | Regular |
+| Interface (times, meta, menus) | 0.81 to 0.88 | 13 to 14 | 13 | Regular or Medium |
+| Small (badges, counts) | 0.75 to 0.81 | 12 to 13 | 12 | Medium |
+
+- **Nothing under 12** on desktop: GPUI's grayscale antialiasing makes smaller text mushy. Android's 11sp labels move to 12sp so the scales match.
+- **Large text:** Android adds 2sp to every role. Desktop's text size setting scales the reading roles (body, opened post, quotes, articles) and leaves interface sizes fixed, so fixed-height rows never clip. Both are kept.
+- **The serif accent:** desktop sets the parent's line in a reply, and a few quiet labels, in serif italic. Android uses Inter there. Both use Inter italic, since one serif face is enough.
+
+**Changes.** Desktop: bundle Inter and Source Serif 4 and make them the defaults (replacing Adwaita Sans and C059), body 14 to 15, reader 15 to 16, opened post and author sizes as above, the reply line in Inter italic. Android: 11sp labels to 12sp.
+
+## Words
+
+- **Sentence case everywhere**, in buttons, menus, titles and settings: "Copy note ID", "Send zap", "Muted words". Android uses Title Case in many places today.
+- **Repost, not boost.** "Alice reposted", "Repost", "Undo repost". Desktop says "boosted" today.
+- **Note or post?** "Post" for the thing you write and read ("New post", "Copy post ID"). "Note" only where Nostr's own term matters, such as a `nevent` or "kind 1 note" in settings.
+- **Say what happened and what to do**, without blame or jargon: "The signer declined, so nothing was sent." Android's action messages are the model. Desktop's lowercase whispers ("zap didn't go through: …") become sentences.
+- **No em or en dashes** in either app's copy. Use a comma, a period or a middot (`·`).
+- **One word per thing.** Both apps use the same names for the same screens and actions. The table in Navigation is the list to check against.
+
+**Changes.** Desktop: "boosted" to "reposted", whispers into sentences, post wording. Android: Title Case to sentence case, post wording. Both: check every label against this section.
+
+## Posts
+
+### Header
+
+Avatar, name, NIP-05 or short key, and time, then a ⋮ button at the end. The menu holds: Copy text, Copy post ID, Copy link, Share (Android), Copy JSON, Mute thread, Mute author, Pin to profile (own posts), Delete (own posts), Report (#118). Verified and proof-of-work badges sit after the name in both.
+
+- **Desktop** opens the same menu with right-click anywhere on the post, and the ⋮ button appears on hover and when the post has keyboard focus. Its copy icon goes into the menu.
+- **Android** keeps the ⋮ button always visible.
+
+**Changes.** Desktop: ⋮ menu and right-click, badges. Android: menu order and wording as above.
+
+### Buttons under posts
+
+Five buttons in this order: **reply, react, zap, repost, add to list**. Repost opens a small menu with Repost (or Undo repost) and Quote. Only the reply count shows next to its button (satori-android#38). Other counts are behind the chevron at the end, which opens the reactions, zaps and reposts list.
+
+- **Desktop** keeps its shortcuts: hold or right-click zap for the amount sheet, right-click react for the quick reactions.
+- **Android** keeps long-press for the same things.
+
+**Changes.** Desktop: merge repost and quote into one button with a menu, hide counts other than replies, add the chevron. Android: none beyond the menu wording.
+
+### Reply context
+
+- **In feeds:** "Replying to Alice" (and "and 2 others") above the post, in muted Inter. Clicking a name opens the profile, clicking the line opens the parent.
+- **In threads:** the rail connects a reply to its parent, so the "Replying to" line is left out. When the parent isn't the post directly above (a branch, an expanded subtree), the rail's top is dashed, as Android draws it.
+- Desktop's ↳ glyph and the parent's quoted line in italics go. A post's own text is the focus.
+
+**Changes.** Desktop: "Replying to" line in feeds, rail and dashed top in threads.
+
+### Long posts
+
+Feeds show a long post up to about 12 lines, then fade into a "Show more" button that expands it in place. Threads show the opened post in full. Android currently shows every post in full, and desktop limits images but not text. #97 implements this on desktop, and Android adopts the same rule.
+
+## Home
+
+Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set or a relay) with a source picker, and its **type** (All, Notes, Articles, Photos, Videos, Polls) with a filter. The types are desktop's Browse pages, so on desktop the filter and Browse lead to the same feeds, and #95 decides whether Browse stays.
+
+- **Android:** the header holds the side menu button, the type filter, the source picker and the network count, as today.
+- **Desktop:** the source picker's button is in the sidebar, at the top above Home, showing the current source's name. The type filter sits in the column's header. Every column has its own source and type. #95 is reworked around this.
+
+### New posts
+
+New posts never move what the reader is looking at. A pill at the top says "3 new posts", with the newest authors' avatars. Clicking it scrolls to the top and shows them. Scrolling up to them does the same. Android's "Hide until restart" and "Hide forever" menu stays, and desktop adds it on right-click. #94 implements this on desktop.
+
+### Back to top
+
+After scrolling a few screens down, an up-arrow button appears at the bottom right of the feed, thread or column. It scrolls to the top and hides. #101 adds it to threads, profiles and columns.
+
+## Navigation
+
+Where both apps have an item, it has the same name, icon and place in the order.
+
+| Item | Desktop | Android |
+|---|---|---|
+| Source picker | Sidebar, top | Home header |
+| Home | Sidebar | Tab 1 |
+| Search | Sidebar | Tab 2 |
+| New post | Sidebar, bottom, vermilion | Tab 3, vermilion |
+| Notifications | Sidebar | Tab 4 |
+| Messages | Not in desktop (D138) | Tab 5 |
+| Browse (Articles, Photos, Videos, Polls) | Sidebar (hidden in columns mode, D131) | Side menu |
+| Profile, Bookmarks, Lists, Drafts, Wallet, Relays | Settings and menus | Side menu |
+| Settings | Sidebar, bottom | Side menu |
+
+Desktop's settings sections follow the side menu's groups and names: **Account** (profile, keys, signer), **Feed** (content, filters, muted), **Relays**, **Wallet**, **Appearance** (theme, text), **Privacy**, **About**. Each app leaves out the groups it has no features for.
+
+**Changes.** Desktop: source picker in the sidebar, New post at the bottom, settings regrouped. Android: none.
+
+## Threads
+
+One scrolling list in both apps:
+
+1. **Earlier posts**, collapsed to a "3 earlier posts" line when there are more than two. Opening them doesn't move the reader.
+2. **The opened post**, in full, at the opened post size, with its buttons and the full time and client.
+3. **Replies**, nested to depth 3 with a rail on the left. Deeper replies fold behind a "4 more replies" line that expands in place, keeping the reader's place. Replies from outside the reader's network, and spam, sink below the rest behind a collapsed line.
+4. **A reply box**, pinned to the bottom of the thread, that always replies to the opened post. To reply to a reply, use that reply's button.
+
+If a reply was opened, it starts at the top of the screen with earlier posts above it. Loading replies never moves what the reader is looking at. Desktop's thread pane builds this in #100, and the reply box in #102.
+
+## Media
+
+- **Images:** rounded 12, never cropped to a fixed shape in the opened post. Feeds limit very tall images and say how much is hidden (#98).
+- **Video:** the play button, time and controls sit over the video, and fade after two seconds of playing. Both apps keep a video's size fixed while it loads (#113). Desktop moves its controls from under the video (#99).
+- **Alt text:** an "ALT" badge on images that have it, which opens the description.
+
+## Relays, search and reports
+
+Android already has blocked relays, search relays and their screens. Desktop's (#114, #115) start from Android's screens and words, laid out for a wider window. Report (#118) is new in both: one dialog with the NIP-56 reasons in plain words ("Spam", "Impersonation", "Illegal content", "Nudity or sexual content", "Something else"), an optional note, and a clear line about who will see it.
+
+## Onboarding
+
+Desktop mirrors Android's flow (D138): relays, profile, topics, suggested accounts, then a first post. Accounts are created in a signer app, never in Satori (D17), so desktop starts with signing in. The project chooses the suggested accounts (#109). Android also suggests people who posted in the last 20 minutes, and desktop filters them for spam before showing them. #119 and #96 build this in 0.25.
+
+## States, dialogs and messages
+
+- **Loading:** a quiet line of text where the content will be ("Loading replies…"), never a spinner over content that's already there.
+- **Empty:** one sentence saying what will appear and, if there's one, the action that fills it: "No replies yet. Be the first."
+- **Errors:** what happened and what to do, with a Retry button when retrying can help. Never a raw error code alone. A detail line can follow in muted text.
+- **Messages after an action** ("Copied", "Posted to 5 relays", "Zap didn't go through, because…"): Android's snackbar, and desktop's whisper. Same words, and an Undo button where the action can be undone.
+- **Dialogs:** a title that's a question or a plain name, one or two sentences, and the buttons on the right with the main one last. Destructive buttons are vermilion and say what they do ("Delete post", not "OK").
+
+## Accessibility
+
+Every decision above is checked for:
+
+- **Large text:** Android's large text and desktop's text size, at their largest. Nothing clips or overlaps.
+- **Screen readers:** every button has a name, every image its alt text or a description, and the post's buttons say their state ("Liked", "Reposted").
+- **Reduced motion:** no pulsing or sliding when it's on. The zap's in-flight state stays steady instead.
+- **Contrast:** text meets WCAG AA (4.5:1) on both washi and panel, in light and dark.
+- **Keyboard (desktop):** everything reachable and visible when focused.
