@@ -589,6 +589,7 @@ impl Core {
         if follows.is_empty() {
             return self.bootstrap_inner(tx, kinds).await;
         }
+        let pane_anchor = anchor;
         // The store paints NOW (see refresh's doc): the badge's promise is
         // the notes the live sub already saved, and they are on disk.
         // An empty store waits for the relays, as in the bootstrap.
@@ -616,8 +617,8 @@ impl Core {
                 .await
                 .map(|page| page.first().map(|ev| ev.created_at.as_secs()))
         }
-        .map_err(|e| LoginError::Resume(e.to_string()))?
-        .unwrap_or(0);
+        .map_err(|e| LoginError::Resume(e.to_string()))?;
+        let since = refresh_since(since, pane_anchor);
         // The full outbox model (nip65.ts routeAuthorsToRelays): each follow
         // is read from the relays THEY write to — set-cover-bounded, 2x
         // redundancy, orphans recovered to their own relays. The guard
@@ -1047,6 +1048,17 @@ pub fn refresh_anchor(created_at: impl IntoIterator<Item = u64>) -> Option<u64> 
     created_at.into_iter().take(PAGE).last()
 }
 
+/// Where a refresh's relay request starts (#105): the store's newest
+/// note, but never later than the pane's starting point. The live
+/// subscription saves new posts first after sleep or time offline, which
+/// moved the newest note past every post missed meanwhile.
+fn refresh_since(newest: Option<u64>, anchor: Option<u64>) -> u64 {
+    match (newest, anchor) {
+        (Some(n), Some(a)) => n.min(a),
+        (n, a) => n.or(a).unwrap_or(0),
+    }
+}
+
 /// How many of `notes` (newest first, read with `limit`) a refresh keeps,
 /// and whether they reach `anchor`. Everything down to the anchor, and at
 /// least a page. If the read was full and never got down to the anchor,
@@ -1141,6 +1153,20 @@ mod tests {
         // still a page below it, among the notes actually shown.
         let shown = std::iter::once(u64::MAX).chain((1000..1100).rev());
         assert_eq!(refresh_anchor(shown), Some(1061));
+    }
+
+    /// #105: after time offline, a live note saved on waking sets the
+    /// store's newest note to now. The refresh must still ask for
+    /// everything since the reader's notes.
+    #[test]
+    fn a_refresh_asks_relays_from_the_notes_shown() {
+        let (asleep, woke) = (1_000, 90_000);
+        assert_eq!(refresh_since(Some(woke), Some(asleep)), asleep);
+        // A future-dated note shown doesn't push it later than the store.
+        assert_eq!(refresh_since(Some(woke), Some(u64::MAX)), woke);
+        assert_eq!(refresh_since(None, Some(asleep)), asleep);
+        assert_eq!(refresh_since(Some(woke), None), woke);
+        assert_eq!(refresh_since(None, None), 0);
     }
 
     #[test]
