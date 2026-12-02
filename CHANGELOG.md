@@ -6,17 +6,15 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
-## Unreleased
+## 0.16.0 - 2026-12-02
 
-Each install of Satori now keeps its own sign-in and wallet secrets. Before, the Flatpak, a native install and the AppImage shared them, so signing in or out of one could sign another out, and just opening the login screen could stop a signer from reconnecting. Existing sign-ins keep working after the update. Secrets saved by earlier versions stay in your keyring for installs that haven't updated yet. Once every install has updated, you can remove the old `io.github.Letdown2491.satori` entries without an install id in your keyring app.
-
-The timeline no longer skips posts. After a refresh, at startup or after a long scroll, posts between the newest ones and the ones already shown could be left out, and scrolling down never brought them back. A refresh now loads everything down to the posts you were reading. If too many arrived to show at once, the timeline starts again from the newest and fills in as you scroll.
+Nothing skipped or cut off. The timeline no longer leaves gaps after a refresh, at startup or after a long scroll. Before, posts between the newest ones and the ones already shown could be left out, and scrolling down never brought them back. A refresh now loads everything down to the posts you were reading. If too many arrived to show at once, the timeline starts again from the newest and fills in as you scroll. Posts published while your computer slept, or while Satori was offline, also load when you refresh. Before, new posts arriving first could make the refresh skip everything in between.
 
 Threads scroll as one page. Before, only the replies scrolled, so a long post or a long chain of earlier posts could be cut off with no way to reach the rest. A reply you open starts at the top of the screen, with the earlier posts above it, and replies or earlier posts that load later no longer move what you are reading. Comments loading under an article no longer send you back to the top.
 
 Videos keep the same size before, during and after playback, so starting one no longer pushes the rest of the post down. Previews show the whole video shape instead of a cropped 16:9 box, and the controls now sit over the bottom of the video.
 
-Posts published while your computer slept, or while Satori was offline, now load when you refresh. Before, new posts arriving first could make the refresh skip everything in between.
+Each install of Satori now keeps its own sign-in and wallet secrets. Before, the Flatpak, a native install and the AppImage shared them, so signing in or out of one could sign another out, and just opening the login screen could stop a signer from reconnecting. Existing sign-ins keep working after the update. Secrets saved by earlier versions stay in your keyring for installs that haven't updated yet. Once every install has updated, you can remove the old `io.github.Letdown2491.satori` entries that have no install id in your keyring app.
 
 Fixes: clicking an empty text field's placeholder and then typing could crash Satori. A tap on the zap button could be lost, and a zap that failed before paying could stay in progress with no message. The deb now recommends the right GStreamer packages for Debian and Ubuntu, so video and audio play after a normal install.
 
