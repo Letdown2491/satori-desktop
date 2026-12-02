@@ -1,0 +1,163 @@
+//! Scrolling tests (#103): a real GPUI list in a headless window, with
+//! rows that stand in for posts. Each row has an id and a height, and the
+//! tests check that the reader keeps the same post at the same offset,
+//! not just the same row number.
+//!
+//! The trial's findings: a `TestAppContext` window lays out and paints a
+//! `list()` with no display, GPU or fonts, in the dev container and in
+//! CI. Rows here are plain fixed-height boxes, so text measurement never
+//! enters it. What fonts and drivers do to real posts stays a hand test.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{
+    AppContext, Context, IntoElement, ListAlignment, ListOffset, ListState, Pixels, Render, Styled,
+    TestAppContext, VisualTestContext, Window, div, list, point, px, size,
+};
+
+/// A post stand-in: an id that never changes, and its height.
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    pub id: u64,
+    pub height: f32,
+}
+
+type Rows = Rc<RefCell<Vec<Row>>>;
+
+struct ListView {
+    state: ListState,
+    rows: Rows,
+}
+
+impl Render for ListView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.rows.clone();
+        list(self.state.clone(), move |ix, _, _| {
+            let h = rows.borrow().get(ix).map_or(0., |r| r.height);
+            div().h(px(h)).w_full().into_any_element()
+        })
+        .w_full()
+        .h_full()
+    }
+}
+
+/// A list in a window, and the rows behind it.
+pub struct Harness<'a> {
+    cx: &'a mut VisualTestContext,
+    pub state: ListState,
+    rows: Rows,
+    height: Pixels,
+}
+
+impl<'a> Harness<'a> {
+    pub fn new(cx: &'a mut TestAppContext, rows: Vec<Row>, height: f32) -> Self {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(rows.len(), ListAlignment::Top, px(200.));
+        let mut h = Self {
+            cx,
+            state,
+            rows: Rc::new(RefCell::new(rows)),
+            height: px(height),
+        };
+        h.draw();
+        h
+    }
+
+    pub fn draw(&mut self) {
+        let (state, rows) = (self.state.clone(), self.rows.clone());
+        self.cx.draw(
+            point(px(0.), px(0.)),
+            size(px(300.), self.height),
+            move |_, cx| cx.new(|_| ListView { state, rows }).into_any_element(),
+        );
+    }
+
+    pub fn scroll_by(&mut self, dy: f32) {
+        self.state.scroll_by(px(dy));
+        self.draw();
+    }
+
+    /// The post at the top of the window, and how far into it the window
+    /// starts.
+    pub fn top(&self) -> (u64, f32) {
+        let ListOffset {
+            item_ix,
+            offset_in_item,
+        } = self.state.logical_scroll_top();
+        (self.rows.borrow()[item_ix].id, f32::from(offset_in_item))
+    }
+
+    /// Insert rows at `at`, telling the list the way the feed does
+    /// (`splice`, never `reset`).
+    pub fn insert(&mut self, at: usize, new: Vec<Row>) {
+        let n = new.len();
+        self.rows.borrow_mut().splice(at..at, new);
+        self.state.splice(at..at, n);
+        self.draw();
+    }
+
+    /// Change one row's height, telling the list to measure it again.
+    pub fn resize(&mut self, ix: usize, height: f32) {
+        self.rows.borrow_mut()[ix].height = height;
+        self.state.splice(ix..ix + 1, 1);
+        self.draw();
+    }
+
+    pub fn ids(&self) -> Vec<u64> {
+        self.rows.borrow().iter().map(|r| r.id).collect()
+    }
+}
+
+pub fn rows(ids: std::ops::Range<u64>, height: f32) -> Vec<Row> {
+    ids.map(|id| Row { id, height }).collect()
+}
+
+#[gpui::test]
+fn the_trial_draws_scrolls_and_reads_the_position(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    assert_eq!(h.top(), (0, 0.));
+    h.scroll_by(205.);
+    assert_eq!(h.top(), (10, 5.));
+}
+
+#[gpui::test]
+fn rows_added_above_the_window_keep_the_reader_on_the_same_post(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.scroll_by(205.);
+    h.insert(0, rows(100..103, 20.));
+    assert_eq!(h.top(), (10, 5.));
+    h.insert(5, rows(200..202, 35.));
+    assert_eq!(h.top(), (10, 5.));
+}
+
+#[gpui::test]
+fn rows_added_inside_or_below_the_window_leave_the_top_alone(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.scroll_by(205.);
+    h.insert(12, rows(100..102, 20.));
+    assert_eq!(h.top(), (10, 5.));
+    h.insert(40, rows(200..210, 20.));
+    assert_eq!(h.top(), (10, 5.));
+    let ids = h.ids();
+    assert_eq!(ids.len(), 62, "nothing lost or doubled");
+}
+
+#[gpui::test]
+fn a_row_above_the_window_that_grows_doesnt_move_the_reader(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.scroll_by(205.);
+    h.resize(3, 300.);
+    assert_eq!(h.top(), (10, 5.));
+}
+
+/// GPUI's rule, recorded: a reader at the very top (row 0, offset 0) is
+/// anchored to the row NUMBER, so rows spliced in at 0 appear on screen
+/// and the post they were reading moves down. Anywhere else the anchor
+/// is the post. #94 decides whether new posts should wait above instead.
+#[gpui::test]
+fn at_the_very_top_new_rows_appear_on_screen(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.insert(0, rows(100..103, 20.));
+    assert_eq!(h.top(), (100, 0.));
+}

@@ -110,3 +110,7 @@ mimalloc = { workspace = true }
 tokio = { workspace = true }
 # The Date timestamp mode (timefmt.rs) — local-time rendering.
 chrono = { workspace = true }
+
+[dev-dependencies]
+# Headless windows for the scrolling tests (#103).
+gpui = { workspace = true, features = ["test-support"] }

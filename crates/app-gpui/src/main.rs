@@ -15,6 +15,8 @@ mod media_guard;
 mod og;
 mod poster;
 mod prefs;
+#[cfg(test)]
+mod scroll_tests;
 mod theme;
 mod timefmt;
 mod uris;
