@@ -401,6 +401,76 @@ pub fn abandon_previews() {
     }
 }
 
+/// The box a video is shown in (#113): `width` wide, the video's shape
+/// (`w`, `h`) without cropping, and `lo` to `hi` tall. Past `hi` the box
+/// gets narrower instead of gaining side bars. Unknown shapes get 16:9.
+pub fn video_box(width: f32, shape: Option<(u32, u32)>, lo: f32, hi: f32) -> (f32, f32) {
+    let ar = shape
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
+    let h = width / ar;
+    if h > hi {
+        (hi * ar, hi)
+    } else {
+        (width, h.max(lo))
+    }
+}
+
+/// The boxes already shown, by video and width: worked out once, so a
+/// poster or frame landing later, or playback starting or ending, never
+/// changes a video's size on screen (#113). A shape playback reveals is
+/// saved for videos not yet shown (`learn_shape`). #98 revisits this.
+type Boxes = std::collections::HashMap<(String, u32), (f32, f32)>;
+static BOXES: RwLock<Option<Boxes>> = RwLock::new(None);
+static LEARNED: RwLock<Option<std::collections::HashMap<String, f32>>> = RwLock::new(None);
+const BOXES_CAP: usize = 4096;
+
+/// `url`'s box at `width`: the one already shown, else a new one from
+/// `shape` (or a shape playback revealed earlier).
+pub fn locked_box(
+    url: &str,
+    width: f32,
+    shape: Option<(u32, u32)>,
+    lo: f32,
+    hi: f32,
+) -> (f32, f32) {
+    let key = (url.to_string(), width.round() as u32);
+    if let Some(b) = BOXES
+        .read()
+        .ok()
+        .and_then(|m| m.as_ref()?.get(&key).copied())
+    {
+        return b;
+    }
+    let shape = shape.filter(|(w, h)| *w > 0 && *h > 0).or_else(|| {
+        let ar = LEARNED.read().ok()?.as_ref()?.get(url).copied()?;
+        Some(((ar * 1000.0).round() as u32, 1000))
+    });
+    let b = video_box(width, shape, lo, hi);
+    if let Ok(mut m) = BOXES.write() {
+        let m = m.get_or_insert_with(Default::default);
+        if m.len() >= BOXES_CAP {
+            m.clear();
+        }
+        m.insert(key, b);
+    }
+    b
+}
+
+/// Save the shape playback revealed, for boxes not yet worked out.
+pub fn learn_shape(url: &str, aspect: f32) {
+    if aspect.is_finite()
+        && aspect > 0.0
+        && let Ok(mut m) = LEARNED.write()
+    {
+        let m = m.get_or_insert_with(Default::default);
+        if m.len() >= BOXES_CAP {
+            m.clear();
+        }
+        m.insert(url.to_string(), aspect);
+    }
+}
+
 /// The player element in an aspect box: the crate's element aspect-fits and
 /// centers its frame within the given bounds, so the box IS the layout
 /// contract — callers hand the area they can spare.
@@ -410,7 +480,35 @@ pub fn element(video: &Video, box_w: f32, box_h: f32) -> gpui_video_player::Vide
 
 #[cfg(test)]
 mod tests {
-    use super::inline_able;
+    use super::{inline_able, video_box};
+
+    /// #113: one box per video, from its real shape, within the limits.
+    #[test]
+    fn video_boxes_keep_the_shape_within_the_limits() {
+        // 16:9 and unknown shapes: the same box.
+        assert_eq!(
+            video_box(576.0, Some((1920, 1080)), 80.0, 560.0),
+            (576.0, 324.0)
+        );
+        assert_eq!(video_box(576.0, None, 80.0, 560.0), (576.0, 324.0));
+        // Square: 576 tall is past the limit, so the box narrows.
+        assert_eq!(
+            video_box(576.0, Some((1000, 1000)), 80.0, 560.0),
+            (560.0, 560.0)
+        );
+        // 9:16: narrow and at the limit, never cropped or barred.
+        assert_eq!(
+            video_box(576.0, Some((1080, 1920)), 80.0, 560.0),
+            (315.0, 560.0)
+        );
+        // Very wide: held at the lower limit (#98 removes the bars).
+        assert_eq!(
+            video_box(576.0, Some((4000, 400)), 80.0, 560.0),
+            (576.0, 80.0)
+        );
+        // A zero size is unknown, not a division by zero.
+        assert_eq!(video_box(576.0, Some((0, 0)), 80.0, 560.0), (576.0, 324.0));
+    }
 
     /// PR #7: the inline pipeline hands the URL to a GStreamer playbin,
     /// which dials it with no SSRF discipline — cleartext http never

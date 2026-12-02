@@ -14,6 +14,8 @@ The timeline no longer skips posts. After a refresh, at startup or after a long 
 
 Threads scroll as one page. Before, only the replies scrolled, so a long post or a long chain of earlier posts could be cut off with no way to reach the rest. A reply you open starts at the top of the screen, with the earlier posts above it, and replies or earlier posts that load later no longer move what you are reading. Comments loading under an article no longer send you back to the top.
 
+Videos keep the same size before, during and after playback, so starting one no longer pushes the rest of the post down. Previews show the whole video shape instead of a cropped 16:9 box, and the controls now sit over the bottom of the video.
+
 Fixes: clicking an empty text field's placeholder and then typing could crash Satori. A tap on the zap button could be lost, and a zap that failed before paying could stay in progress with no message. The deb now recommends the right GStreamer packages for Debian and Ubuntu, so video and audio play after a normal install.
 
 ## 0.15.0 - 2026-11-28

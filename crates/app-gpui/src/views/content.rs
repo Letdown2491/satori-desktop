@@ -1522,61 +1522,72 @@ fn og_card(
 /// (⏸/▶, ✕, ↗ browser) instead; the tap opens the player when the URL is
 /// inline-able (video.rs gates — strict Tor and YouTube stay browser
 /// links), else the browser.
+#[allow(clippy::too_many_arguments)] // the box's inputs, spelled out
 fn video_tile(
     url: &str,
     poster: Option<&str>,
     blurhash: Option<&str>,
     mime: Option<&str>,
     w: Option<f32>,
-    h: f32,
+    shape: Option<(u32, u32)>,
+    (lo, hi): (f32, f32),
     ctx: &Body,
 ) -> AnyElement {
     let url_for_open = url.to_string();
     let mime_for_open = mime.map(str::to_string);
 
-    // The inline player is live for this URL: the element paints the frame
-    // (the crate aspect-fits inside the box it's given), the row below is
-    // its controls — all sealed against the tile's own click.
-    if let Some(v) = crate::video::active(url) {
-        let max_w = w.unwrap_or(COL_W - 32.0);
-        let ar = v.aspect_ratio();
-        let box_h = if ar > 0.0 {
-            (max_w / ar).clamp(80.0, 560.0)
+    // One box for the preview, the loading state and the player (#113),
+    // worked out once per video: starting or ending playback never moves
+    // the post. A box narrowed for a tall video is pinned to its width;
+    // otherwise the tile fills the card, as before.
+    let width = w.unwrap_or(COL_W - 32.0);
+    let (box_w, box_h) = crate::video::locked_box(url, width, shape, lo, hi);
+    let narrowed = w.is_some() || box_w < width - 0.5;
+    let sized = move |d: gpui::Stateful<Div>| {
+        let d = if narrowed {
+            d.w(px(box_w)).max_w_full()
         } else {
-            h
+            d.w_full()
         };
+        d.h(px(box_h))
+    };
+
+    // The inline player is live for this URL: the element paints the frame
+    // (the crate aspect-fits inside the box it's given), and its controls
+    // sit over the bottom of the box, all sealed against the tile's click.
+    if let Some(v) = crate::video::active(url) {
+        crate::video::learn_shape(url, v.aspect_ratio());
         let paused_now = v.paused();
         let browser_target = url.to_string();
-        return div()
-            .id(seg_id("video-player", url))
+        return sized(div().id(seg_id("video-player", url)))
             .flex_none()
+            .relative()
             .overflow_hidden()
             .rounded(px(theme::R_EMBED))
             .border_1()
             .border_color(rgb(theme::hairline()))
             .bg(rgb(0x000000))
-            .map(|d| match w {
-                Some(w) => d.w(px(w)),
-                None => d.w_full(),
-            })
-            .flex()
-            .flex_col()
             .child(
                 div()
+                    .size_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .h(px(box_h))
-                    .child(crate::video::element(&v, max_w, box_h)),
+                    .child(crate::video::element(&v, box_w, box_h)),
             )
             .child(
                 div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
                     .flex()
                     .items_center()
                     .gap_3()
                     .px_2()
                     .py_1()
                     .bg(rgb(theme::panel()))
+                    .opacity(0.9)
                     .child(
                         div()
                             .id(seg_id("vp-toggle", url))
@@ -1646,11 +1657,8 @@ fn video_tile(
         }
     };
 
-    // D38: the preview panel is a fixed 16:9 — posters mostly are, and a
-    // uniform shape reads cleaner than every video its own. The player
-    // above keeps the video's true aspect; this is just the poster box.
-    let panel_w = w.unwrap_or(COL_W - 32.0);
-    let panel_h = panel_w * 9.0 / 16.0;
+    // D140 replaced D38's fixed 16:9 preview: the preview wears the same
+    // box as the player (#113).
 
     // A gifs.nostr.build tile (D104's "the feed animates too"): the
     // poster is the original and THIS url is its mp4 twin. It animates
@@ -1663,8 +1671,7 @@ fn video_tile(
         .and_then(satori_core::gifs::mp4_from_original)
         .is_some_and(|mp4| mp4 == url)
         && !crate::desktop::reduced_motion();
-    let frame = div()
-        .id(seg_id("video-tile", url))
+    let frame = sized(div().id(seg_id("video-tile", url)))
         .cursor_pointer()
         .flex_none()
         .overflow_hidden()
@@ -1672,11 +1679,6 @@ fn video_tile(
         .border_1()
         .border_color(rgb(theme::hairline()))
         .bg(rgb(theme::panel()))
-        .map(|d| match w {
-            Some(w) => d.w(px(w)),
-            None => d.w_full(),
-        })
-        .h(px(panel_h))
         .when(gif_twin, |d| {
             let mp4 = url.to_string();
             d.on_hover(move |hovered: &bool, _, cx| {
@@ -1720,9 +1722,10 @@ fn video_tile(
                 div()
                     .relative()
                     .size_full()
-                    // Cover: the panel is the shape now — a non-16:9 poster
-                    // crops (Contain's letterbox bars read as breakage).
-                    .child(img(png).w_full().h_full().object_fit(ObjectFit::Cover))
+                    // Contain: the box has the video's shape, so a poster
+                    // of the same shape fills it, and one of another shape
+                    // shows whole rather than cropped (#113).
+                    .child(img(png).w_full().h_full().object_fit(ObjectFit::Contain))
                     .child(
                         div()
                             .absolute()
@@ -1746,6 +1749,23 @@ fn video_tile(
             )
             .into_any_element(),
     }
+}
+
+/// A video's shape for its box: the imeta dim (it describes the video),
+/// then the poster's landed size, then the sniffed frame's. Only read
+/// the first time the box is worked out (`video::locked_box`).
+fn video_shape(
+    ctx: &Body,
+    dims: &HashMap<String, Option<(u32, u32)>>,
+    url: &str,
+    poster: Option<&str>,
+) -> Option<(u32, u32)> {
+    dims.get(url)
+        .copied()
+        .flatten()
+        .filter(|d| d.0 > 0 && d.1 > 0)
+        .or_else(|| poster.and_then(|p| ctx.media.size(p)))
+        .or_else(|| ctx.media.size(&crate::poster::poster_key(url)))
 }
 
 /// The NIP-A0 voice row (#52): waveform bars, the duration, and the play
@@ -1955,7 +1975,8 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
                 blurhash.as_deref(),
                 mime.as_deref(),
                 None,
-                height(url, poster.as_deref(), 360.0),
+                video_shape(ctx, dims, url, poster.as_deref()),
+                (80.0, 560.0),
                 ctx,
             )
             .into_any_element(),
@@ -2028,30 +2049,14 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
                 blurhash,
                 mime,
             } => {
-                // The imeta dim describes the video itself; the poster
-                // (when there is one) shares its aspect, as does the
-                // sniffed frame.
-                let aspect = dims
-                    .get(&url)
-                    .copied()
-                    .flatten()
-                    .filter(|d| d.0 > 0)
-                    .or_else(|| poster.as_deref().and_then(|p| ctx.media.size(p)))
-                    .or_else(|| ctx.media.size(&crate::poster::poster_key(&url)));
-                let height = aspect.map_or(480.0, |(w, h)| {
-                    if w > 0 {
-                        (560.0 * h as f32 / w as f32).clamp(240.0, 480.0)
-                    } else {
-                        480.0
-                    }
-                });
                 strip = strip.child(video_tile(
                     &url,
                     poster.as_deref(),
                     blurhash.as_deref(),
                     mime.as_deref(),
                     Some(560.0),
-                    height,
+                    video_shape(ctx, dims, &url, poster.as_deref()),
+                    (240.0, 480.0),
                     ctx,
                 ));
             }
