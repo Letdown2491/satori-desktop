@@ -1059,6 +1059,7 @@ fn notif_card(
             media,
             &picture,
             name,
+            profiles.get(&key).map(|p| p.nip05.as_str()).unwrap_or(""),
             Some(verb_el),
             time,
             format!("notif-{idx}"),

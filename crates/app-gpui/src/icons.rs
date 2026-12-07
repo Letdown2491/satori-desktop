@@ -108,6 +108,14 @@ fn check(b: &mut PathBuilder, g: &Grid) {
     b.line_to(g.p(4.5, 11.5));
 }
 
+// The verified tick (NIP-05): a check in a ring.
+fn verified(b: &mut PathBuilder, g: &Grid) {
+    circle(b, g, 12.0, 12.0, 9.5);
+    b.move_to(g.p(16.5, 9.0));
+    b.line_to(g.p(10.5, 15.5));
+    b.line_to(g.p(7.5, 12.3));
+}
+
 // The timeframe clock: a face + hands (feather clock) — the notifications
 // strip's window dropdown marks that its scope is TIME.
 fn clock(b: &mut PathBuilder, g: &Grid) {
@@ -243,6 +251,16 @@ pub fn at_icon(color: u32) -> impl IntoElement {
 /// The post menu's ⋮ (docs/design.md, Posts: Header).
 pub fn dots_icon(color: u32) -> impl IntoElement {
     icon(dots, color, 16.0)
+}
+
+/// A post's details toggle: down when closed, up when open.
+pub fn chevron_icon(open: bool, color: u32) -> impl IntoElement {
+    icon(if open { chevron_up } else { chevron_down }, color, 18.0)
+}
+
+/// The verified tick after a name (D149).
+pub fn verified_icon(color: u32) -> impl IntoElement {
+    icon(verified, color, 14.0)
 }
 
 pub fn check_icon(color: u32) -> impl IntoElement {
@@ -385,6 +403,19 @@ fn dots(b: &mut PathBuilder, g: &Grid) {
     circle(b, g, 12.0, 5.0, 1.2);
     circle(b, g, 12.0, 12.0, 1.2);
     circle(b, g, 12.0, 19.0, 1.2);
+}
+
+// The chevrons: a post's engagement details, closed and open.
+fn chevron_down(b: &mut PathBuilder, g: &Grid) {
+    b.move_to(g.p(6.0, 9.5));
+    b.line_to(g.p(12.0, 15.5));
+    b.line_to(g.p(18.0, 9.5));
+}
+
+fn chevron_up(b: &mut PathBuilder, g: &Grid) {
+    b.move_to(g.p(6.0, 14.5));
+    b.line_to(g.p(12.0, 8.5));
+    b.line_to(g.p(18.0, 14.5));
 }
 
 // The bell: dome with a smile-arc clapper.

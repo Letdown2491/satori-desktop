@@ -149,3 +149,206 @@ impl Core {
         rx
     }
 }
+
+/// One of your bookmark lists (NIP-51 kind 30003), for Add to List
+/// (D148). `notes` are its public `e` entries, the ones Android writes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BookmarkSet {
+    pub d: String,
+    pub name: String,
+    pub notes: Vec<EventId>,
+}
+
+impl BookmarkSet {
+    /// The list's name: its `title`, then its `name`, then its `d`, as
+    /// Android reads it. None for an event with no `d`.
+    pub fn from_event(ev: &Event) -> Option<Self> {
+        let tag = |name: &str| {
+            ev.tags
+                .iter()
+                .find(|t| t.kind() == name)
+                .and_then(|t| t.content().map(str::to_string))
+                .filter(|v| !v.trim().is_empty())
+        };
+        let d = ev
+            .tags
+            .iter()
+            .find(|t| t.kind() == "d")
+            .and_then(|t| t.content().map(str::to_string))?;
+        let name = tag("title")
+            .or_else(|| tag("name"))
+            .unwrap_or_else(|| percent_decode(&d));
+        let mut notes: Vec<EventId> = Vec::new();
+        for id in ev.tags.event_ids() {
+            if !notes.contains(&id) {
+                notes.push(id);
+            }
+        }
+        Some(Self { d, name, notes })
+    }
+}
+
+/// A bookmark list's tags with `id` taken out, then `add` (its `e` tag)
+/// put last when given. Every other tag stays as it was.
+pub(super) fn bookmark_set_tags(mut tags: Vec<Tag>, id: EventId, add: Option<Tag>) -> Vec<Tag> {
+    let hex = id.to_hex();
+    tags.retain(|t| !(t.kind() == "e" && t.content() == Some(hex.as_str())));
+    tags.extend(add);
+    tags
+}
+
+impl Core {
+    /// Your bookmark lists, newest per `d`, sorted by name: the store's
+    /// first, then again after a relay round.
+    pub fn bookmark_sets(self: &Arc<Self>) -> mpsc::UnboundedReceiver<Vec<BookmarkSet>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let this = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(active) = this.active().await else {
+                return;
+            };
+            let me = active.me();
+            let _ = tx.send(Self::bookmark_sets_from_store(&active, me).await);
+            let filter = Filter::new()
+                .author(me)
+                .kind(Kind::Custom(30003))
+                .limit(200);
+            if let Ok(fetched) = active.pool.get(filter).await {
+                for ev in &fetched {
+                    let _ = active.pool.store.save(ev).await;
+                }
+                let _ = tx.send(Self::bookmark_sets_from_store(&active, me).await);
+            }
+        });
+        rx
+    }
+
+    async fn bookmark_sets_from_store(active: &Active, me: PublicKey) -> Vec<BookmarkSet> {
+        let mut newest: HashMap<String, Event> = HashMap::new();
+        for ev in active
+            .pool
+            .store
+            .all_by_kind(me, Kind::Custom(30003))
+            .await
+            .unwrap_or_default()
+        {
+            if crate::deletions::is_deleted(&ev) {
+                continue;
+            }
+            let Some(set) = BookmarkSet::from_event(&ev) else {
+                continue;
+            };
+            match newest.get(&set.d) {
+                Some(old) if old.created_at >= ev.created_at => {}
+                _ => {
+                    newest.insert(set.d, ev);
+                }
+            }
+        }
+        let mut sets: Vec<BookmarkSet> = newest
+            .values()
+            .filter_map(BookmarkSet::from_event)
+            .collect();
+        sets.sort_by_key(|s| s.name.to_lowercase());
+        sets
+    }
+
+    /// Add `target` to your bookmark list `d`, or take it out. The list's
+    /// other entries, title and private content are kept.
+    pub fn set_in_bookmark_set(
+        self: &Arc<Self>,
+        d: String,
+        target: &Event,
+        add: bool,
+    ) -> PublishRx {
+        let id = target.id;
+        let author = target.pubkey;
+        self.publish_task(move |active, tx| {
+            Box::pin(async move {
+                let me = active.me();
+                let stored =
+                    Self::latest_list_event(active, me, Kind::Custom(30003), Some(&d)).await;
+                let (tags, content) = match stored {
+                    Some(ev) => (ev.tags.clone().to_vec(), ev.content.clone()),
+                    None => (vec![Tag::identifier(d.clone())], String::new()),
+                };
+                // The relay hint, as Android adds it.
+                let entry = add.then(|| crate::seen::hint_tag(id, &author));
+                let tags = bookmark_set_tags(tags, id, entry);
+                let unsigned =
+                    UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(30003), tags, content);
+                let signed = active.sign_report(unsigned).await?;
+                Self::commit(active, &signed, tx).await
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adding_and_removing_keeps_the_other_tags() {
+        let a = EventId::from_byte_array([1; 32]);
+        let b = EventId::from_byte_array([2; 32]);
+        let tags = vec![
+            Tag::identifier("reads"),
+            Tag::event(a),
+            Tag::hashtag("rust"),
+        ];
+        let added = bookmark_set_tags(tags.clone(), b, Some(Tag::event(b)));
+        assert_eq!(added.len(), 4);
+        assert_eq!(added.last(), Some(&Tag::event(b)));
+        // Adding twice doesn't list it twice.
+        assert_eq!(
+            bookmark_set_tags(added.clone(), b, Some(Tag::event(b))).len(),
+            4
+        );
+        let removed = bookmark_set_tags(added, a, None);
+        assert_eq!(
+            removed,
+            vec![
+                Tag::identifier("reads"),
+                Tag::hashtag("rust"),
+                Tag::event(b)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_is_named_by_title_then_name_then_d() {
+        let keys = Keys::generate();
+        let list = |tags: Vec<Tag>| {
+            let ev = EventBuilder::new(Kind::Custom(30003), "")
+                .tags(tags)
+                .finalize(&keys)
+                .expect("signs");
+            BookmarkSet::from_event(&ev)
+        };
+        let id = EventId::from_byte_array([3; 32]);
+        let named = list(vec![
+            Tag::identifier("x"),
+            Tag::custom("name", ["Later"]),
+            Tag::event(id),
+            Tag::event(id),
+        ])
+        .expect("has a d");
+        assert_eq!(named.name, "Later");
+        assert_eq!(named.notes, vec![id]);
+        let titled = list(vec![
+            Tag::identifier("x"),
+            Tag::custom("name", ["Later"]),
+            Tag::custom("title", ["Reading"]),
+        ])
+        .expect("has a d");
+        assert_eq!(titled.name, "Reading");
+        assert_eq!(
+            list(vec![Tag::identifier("read%20later")])
+                .expect("has a d")
+                .name,
+            "read later"
+        );
+        assert!(list(vec![]).is_none());
+    }
+}

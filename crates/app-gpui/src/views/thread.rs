@@ -711,12 +711,18 @@ impl ThreadView {
                                     .child(name)
                                     .on_click(who),
                             )
+                            .children(content::verified_for(
+                                &format!("ancestor-{i}"),
+                                &ev.pubkey,
+                                profiles.get(&ev.pubkey),
+                            ))
                             .child(
                                 div()
                                     .text_size(px(theme::T_SMALL))
                                     .text_color(rgb(theme::muted()))
                                     .child(crate::timefmt::stamp_text(ev.created_at.as_secs())),
                             )
+                            .children(content::pow_for(&format!("ancestor-{i}"), ev))
                             .child(div().flex_1())
                             .child(super::post_menu::button(
                                 &format!("ancestor-{i}"),
@@ -954,7 +960,12 @@ fn reply_row(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::ink()))
                                 .child(name),
-                        ),
+                        )
+                        .children(content::verified_for(
+                            &format!("reply-{idx}"),
+                            &ev.pubkey,
+                            profiles.get(&ev.pubkey),
+                        )),
                 )
                 .child(
                     div()
@@ -967,6 +978,7 @@ fn reply_row(
                             SharedString::from(format!("reply-time-{idx}")),
                             time,
                         ))
+                        .children(content::pow_for(&format!("reply-{idx}"), ev))
                         .child(super::post_menu::button(
                             &format!("reply-{idx}"),
                             ev,
@@ -1350,8 +1362,15 @@ impl ThreadView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::ink()))
                                                 .child(self.name_for(note)),
-                                        ),
+                                        )
+                                        .children(content::verified_for(
+                                            "thread-opened",
+                                            &note.pubkey,
+                                            self.profiles.get(&note.pubkey),
+                                        )),
                                 )
+                                .child(div().flex_1())
+                                .children(content::pow_for("thread-opened", note))
                                 .child(super::post_menu::button(
                                     "thread-opened",
                                     note,

@@ -1043,6 +1043,8 @@ pub fn actor_header<V: EventEmitter<Nav> + 'static>(
     snap: &media::Snapshot,
     picture: &str,
     name: String,
+    // The actor's NIP-05 address, for the verified tick ("" for none).
+    nip05: &str,
     verb: Option<AnyElement>,
     time: String,
     id_prefix: String,
@@ -1050,6 +1052,15 @@ pub fn actor_header<V: EventEmitter<Nav> + 'static>(
     menu: Option<&Event>,
     handle: Entity<V>,
 ) -> Div {
+    let badge = open_profile
+        .filter(|pk| satori_core::nip05::verified(pk, nip05))
+        .map(|_| verified_badge(format!("{id_prefix}-verified")));
+    // The work chip belongs to the post, so it shows only when the header
+    // is the post's own author (not a reposter's or a notification's).
+    let pow = menu
+        .filter(|ev| Some(ev.pubkey) == open_profile)
+        .and_then(satori_core::nip05::pow_shown)
+        .map(|bits| pow_chip(format!("{id_prefix}-pow"), bits));
     let menu_button = menu.map(|ev| super::post_menu::button(&id_prefix, ev, handle.clone()));
     // The name always carries an id (the click lives on it only when the
     // actor's profile is openable). The flex rides on whichever middle
@@ -1073,16 +1084,67 @@ pub fn actor_header<V: EventEmitter<Nav> + 'static>(
         .gap_2()
         .children(glyph)
         .child(media::avatar(snap, picture, &name, 28.0));
+    // The name and its tick stay together; the middle element takes the
+    // flex, so the time pins right in both shapes.
+    let who = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .child(name_el)
+        .children(badge);
     match verb {
         Some(v) => {
             head = head
-                .child(name_el)
+                .child(who)
                 .child(div().flex_1().min_w_0().flex().items_center().child(v))
         }
-        None => head = head.child(name_el.flex_1()),
+        None => head = head.child(who.flex_1()),
     }
     head.child(time_toggle(format!("{id_prefix}-time"), time))
+        .children(pow)
         .children(menu_button)
+}
+
+/// The verified tick after a name (D149): the domain in the profile's
+/// NIP-05 address confirmed this key.
+pub(crate) fn verified_badge(id: String) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
+        .flex_none()
+        .a11y_image("Verified")
+        .child(crate::icons::verified_icon(theme::vermilion()))
+}
+
+/// The tick for `pk` when its NIP-05 address checks out (D149).
+pub(crate) fn verified_for(
+    id_prefix: &str,
+    pk: &PublicKey,
+    profile: Option<&satori_core::manager::Profile>,
+) -> Option<AnyElement> {
+    let nip05 = profile.map(|p| p.nip05.as_str()).unwrap_or("");
+    satori_core::nip05::verified(pk, nip05)
+        .then(|| verified_badge(format!("{id_prefix}-verified")).into_any_element())
+}
+
+/// The work chip for `ev`, when it shows one (D149).
+pub(crate) fn pow_for(id_prefix: &str, ev: &Event) -> Option<AnyElement> {
+    satori_core::nip05::pow_shown(ev)
+        .map(|bits| pow_chip(format!("{id_prefix}-pow"), bits).into_any_element())
+}
+
+/// The proof of work chip after the time (D149): "PoW 21", as on Android.
+pub(crate) fn pow_chip(id: String, bits: u8) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
+        .flex_none()
+        .px(px(4.0))
+        .rounded(px(4.0))
+        .bg(rgb(theme::hairline()))
+        .text_size(px(theme::T_SMALL))
+        .text_color(rgb(theme::muted()))
+        .a11y_image(format!("Proof of work, {bits} bits"))
+        .child(format!("PoW {bits}"))
 }
 
 /// The timestamp tap target (timefmt.rs's third mode toggle: relative →
@@ -2563,17 +2625,26 @@ pub(crate) fn compact_card<V: EventEmitter<Nav> + 'static>(
                 .child(media::avatar(media, &picture, &name, 28.0))
                 .child(
                     div()
-                        .id(SharedString::from(format!("{tag}-author-{idx}")))
-                        .cursor_pointer()
                         .flex_1()
-                        .text_size(px(theme::T_NAME))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::ink()))
-                        .on_click(move |_, _, cx| {
-                            let ev = ev_for_profile.clone();
-                            handle_profile.update(cx, |_, cx| cx.emit(Nav::OpenProfile(ev.pubkey)));
-                        })
-                        .child(name),
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{tag}-author-{idx}")))
+                                .cursor_pointer()
+                                .text_size(px(theme::T_NAME))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::ink()))
+                                .on_click(move |_, _, cx| {
+                                    let ev = ev_for_profile.clone();
+                                    handle_profile
+                                        .update(cx, |_, cx| cx.emit(Nav::OpenProfile(ev.pubkey)));
+                                })
+                                .child(name),
+                        )
+                        .children(verified_for(&prefix, &key, profiles.get(&key))),
                 )
                 .child(
                     div()
@@ -2586,6 +2657,7 @@ pub(crate) fn compact_card<V: EventEmitter<Nav> + 'static>(
                             SharedString::from(format!("{tag}-time-{idx}")),
                             time,
                         ))
+                        .children(pow_for(&prefix, ev))
                         .child(super::post_menu::button(&prefix, ev, handle.clone())),
                 ),
         )

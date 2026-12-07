@@ -344,6 +344,7 @@ fn wire_card(
             media_snap,
             &picture,
             name,
+            profiles.get(&key).map(|p| p.nip05.as_str()).unwrap_or(""),
             None,
             time,
             format!("wire-{idx}"),

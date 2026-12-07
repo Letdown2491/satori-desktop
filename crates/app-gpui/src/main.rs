@@ -414,6 +414,20 @@ fn main() {
         if let Some(store) = preopen.take() {
             core.preopen_store(store);
         }
+        // Header badges (D149): redraw when NIP-05 checks land. A feed
+        // page's checks finish close together, so they're gathered for a
+        // moment into one redraw.
+        let mut landings = satori_core::nip05::landings();
+        cx.spawn(async move |cx| {
+            while landings.recv().await.is_some() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                while landings.try_recv().is_ok() {}
+                cx.update(|cx| cx.refresh_windows());
+            }
+        })
+        .detach();
         // The suspend watchdog (DESIGN.md §3.4): after sleep/hibernate,
         // reconnect the relays in seconds instead of the SDK's backoff.
         core.spawn_suspend_watchdog();

@@ -86,7 +86,7 @@ Five buttons in this order: **reply, react, zap, repost, add to list**. Repost o
 - **Desktop** keeps its shortcuts: hold or right-click zap for the amount sheet, right-click react for the quick reactions.
 - **Android** keeps long-press for the same things.
 
-**Changes.** Desktop: merge repost and quote into one button with a menu, hide counts other than replies, add the chevron. Android: none beyond the menu wording.
+**Changes.** Desktop: merge repost and quote into one button with a menu, hide counts other than replies, add the chevron (D147), and turn the bookmark into Add to list (D148). Android: none beyond the menu wording.
 
 ### Reply context
 

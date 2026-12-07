@@ -24,6 +24,11 @@ pub trait A11y: StatefulInteractiveElement + Sized {
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
     }
 
+    /// A picture that says something (a badge): named, not pressable.
+    fn a11y_image(self, label: impl Into<SharedString>) -> Self {
+        self.role(Role::Image).aria_label(label)
+    }
+
     /// A navigation entry (the rail): selected when it is the current
     /// page.
     fn a11y_tab(self, label: impl Into<SharedString>, selected: bool) -> Self {

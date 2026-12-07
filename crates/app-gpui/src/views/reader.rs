@@ -821,7 +821,12 @@ impl Render for ArticleView {
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(rgb(theme::ink()))
                                                                 .child(name),
-                                                        ),
+                                                        )
+                                                        .children(content::verified_for(
+                                                            &format!("comment-{ci}"),
+                                                            &ev.pubkey,
+                                                            profiles.get(&ev.pubkey),
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
@@ -833,6 +838,10 @@ impl Render for ArticleView {
                                                                 "comment-time-{ci}"
                                                             )),
                                                             time,
+                                                        ))
+                                                        .children(content::pow_for(
+                                                            &format!("comment-{ci}"),
+                                                            &ev,
                                                         ))
                                                         .child(super::post_menu::button(
                                                             &format!("comment-{ci}"),

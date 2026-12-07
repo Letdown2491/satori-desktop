@@ -35,6 +35,9 @@ use zeroize::Zeroizing;
 // The Core handle's methods, split by surface (review Nov 27 2026: one
 // 10k-line file was the slowest thing in the crate to review). Each
 // child holds one `impl Core` block; shared helpers stay here.
+mod details;
+pub use details::{EngagementDetails, Reaction, Zap};
+pub use lists::BookmarkSet;
 mod drafts;
 pub use drafts::PrivateRelayList;
 mod feed;
@@ -1092,6 +1095,7 @@ impl Core {
             .enable_all()
             .build()
             .expect("tokio runtime");
+        crate::nip05::init(rt.handle().clone());
         // (D122: the "legacy" media-cache purge that ran here deleted the
         // LIVE cache: both paths were data_dir/media-cache, so every launch
         // wiped every avatar and image. Removed.)
@@ -1882,6 +1886,11 @@ fn lightning_field(content: &str) -> Option<String> {
 /// maps `"names": { "<name>": "<hex pubkey>" }`. The local part is
 /// spec-lowercased alphanumerics/`-`/`_` (`_` = the domain root), so it is
 /// URL-safe as-is. Hostile/malformed answers read as unproven, not `false`.
+/// One NIP-05 check, for the header badges' cache (nip05.rs).
+pub(crate) async fn verify_nip05_address(nip05: &str, pubkey: &str) -> Option<bool> {
+    verify_nip05_inner(nip05, pubkey).await
+}
+
 async fn verify_nip05_inner(nip05: &str, pubkey: &str) -> Option<bool> {
     let nip05 = nip05.trim().to_lowercase();
     let (name, domain) = nip05.rsplit_once('@')?;

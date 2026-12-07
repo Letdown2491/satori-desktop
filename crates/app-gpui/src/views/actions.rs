@@ -1,4 +1,4 @@
-//! The action row: reply · like · zap · repost · quote · bookmark.
+//! The action row: reply · like · zap · repost (with Quote in its menu) · bookmark.
 //!
 //! TODO(port): src/render/actions.ts (and the GTK note_card's action row) —
 //! the timeline's row, extracted (#16) so the thread pane's notes wear the
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::a11y::A11y;
 use gpui::{
-    AnimationExt, Context, Div, Entity, EventEmitter, SharedString, div, prelude::*, px, rgb,
+    AnimationExt, Context, Div, Entity, SharedString, anchored, deferred, div, prelude::*, px, rgb,
 };
 use nostr::prelude::*;
 
@@ -70,9 +70,91 @@ mod zap_press {
     }
 }
 
+/// The row's open popup, by key: the repost menu (Repost or Undo repost,
+/// then Quote) or Add to List. Like the zap press it lives outside the
+/// rebuilt row, and one popup is open at a time.
+mod row_menu {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    /// How long after a press outside closed a popup a click on its own
+    /// button still counts as that same press.
+    const SAME_PRESS: Duration = Duration::from_millis(500);
+
+    thread_local! {
+        static OPEN: RefCell<Option<String>> = const { RefCell::new(None) };
+        /// The popup a press outside just closed, and when.
+        static CLOSED_OUTSIDE: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
+    }
+
+    pub fn is_open(key: &str) -> bool {
+        OPEN.with(|o| o.borrow().as_deref() == Some(key))
+    }
+
+    /// Open `key`'s menu, or close it if it is the one open. A click on
+    /// the button of a popup that the same press just closed (the press
+    /// lands outside the popup first) leaves it closed.
+    pub fn toggle(key: &str) {
+        let just_closed = CLOSED_OUTSIDE.with(|c| {
+            c.borrow_mut()
+                .take()
+                .is_some_and(|(k, at)| k == key && at.elapsed() < SAME_PRESS)
+        });
+        if just_closed {
+            return;
+        }
+        OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            *o = if o.as_deref() == Some(key) {
+                None
+            } else {
+                Some(key.to_string())
+            };
+        });
+    }
+
+    /// A press outside `key`'s open popup: close it, and remember that,
+    /// so the press's click on the popup's own button doesn't reopen it.
+    pub fn close_outside(key: &str) {
+        if is_open(key) {
+            CLOSED_OUTSIDE.with(|c| *c.borrow_mut() = Some((key.to_string(), Instant::now())));
+        }
+        close(key);
+    }
+
+    /// Close `key`'s menu if it is the one open.
+    pub fn close(key: &str) {
+        OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            if o.as_deref() == Some(key) {
+                *o = None;
+            }
+        });
+    }
+}
+
+/// One row of the repost menu.
+fn repost_menu_row(
+    id: String,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
+        .a11y_button(label)
+        .cursor_pointer()
+        .px(px(12.0))
+        .py(px(8.0))
+        .text_size(px(theme::T_UI))
+        .text_color(rgb(theme::ink()))
+        .hover(|s| s.bg(rgb(theme::hairline())))
+        .on_click(on_click)
+        .child(label)
+}
+
 /// What the row's toggles DO on their host. The host owns the optimistic
 /// mirrors and the core publishes; the row only calls.
-pub trait ActionHost: EventEmitter<Nav> + Sized + 'static {
+pub trait ActionHost: super::engagement::Host {
     fn toggle_like(&mut self, ev: &Event, cx: &mut Context<Self>);
     /// The heart's right-click: open/close the row's reaction quick-set.
     fn toggle_reaction_picker(&mut self, id: EventId, cx: &mut Context<Self>);
@@ -138,7 +220,11 @@ pub(crate) fn action_row<H: ActionHost>(
     let handle_quote = handle.clone();
     let handle_zap = handle.clone();
 
+    let details_open = super::details::view(&ev.id);
+    let ev_for_details = ev.clone();
+    let handle_details = handle.clone();
     let row = div()
+        .w_full()
         .flex()
         .gap_5()
         .items_center()
@@ -280,51 +366,186 @@ pub(crate) fn action_row<H: ActionHost>(
                 bolt.into_any_element()
             }
         })
-        .child(
-            div()
-                .id(SharedString::from(format!("repost-{key}")))
-                .a11y_toggle("Repost", st.reposted)
+        // Repost and Quote share one button, as on Android: a click opens
+        // a small menu with Repost (or Undo repost) and Quote.
+        .child({
+            let menu_key = format!("repost-{key}");
+            let open = row_menu::is_open(&menu_key);
+            let mut button = div()
+                .id(SharedString::from(menu_key.clone()))
+                .a11y_button(if st.reposted {
+                    "Reposted, more options"
+                } else {
+                    "Repost or quote"
+                })
                 .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    let ev = ev_for_repost.clone();
-                    handle_repost.update(cx, |host, cx| host.toggle_repost(&ev, cx));
+                .on_click({
+                    let menu_key = menu_key.clone();
+                    let handle = handle_repost.clone();
+                    move |_, _, cx| {
+                        row_menu::toggle(&menu_key);
+                        handle.update(cx, |_, cx| cx.notify());
+                    }
                 })
                 .hover(|s| s.bg(theme::hover_wash()))
                 .child(icons::repost_icon(if st.reposted {
                     theme::vermilion()
                 } else {
                     theme::muted()
-                })),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("quote-{key}")))
-                .a11y_button("Quote")
+                }));
+            if open {
+                let card = div()
+                    .occlude()
+                    .w(px(160.0))
+                    .rounded(px(theme::R_INPUT))
+                    .border_1()
+                    .border_color(rgb(theme::hairline()))
+                    .bg(rgb(theme::washi()))
+                    .shadow_md()
+                    .py(px(4.0))
+                    .on_mouse_down_out({
+                        let menu_key = menu_key.clone();
+                        let handle = handle_repost.clone();
+                        move |_, _, cx| {
+                            row_menu::close_outside(&menu_key);
+                            handle.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .child(repost_menu_row(
+                        format!("repost-do-{key}"),
+                        if st.reposted { "Undo repost" } else { "Repost" },
+                        {
+                            let menu_key = menu_key.clone();
+                            let handle = handle_repost.clone();
+                            move |_, _, cx| {
+                                row_menu::close(&menu_key);
+                                let ev = ev_for_repost.clone();
+                                handle.update(cx, |host, cx| host.toggle_repost(&ev, cx));
+                            }
+                        },
+                    ))
+                    .child(repost_menu_row(format!("repost-quote-{key}"), "Quote", {
+                        let menu_key = menu_key.clone();
+                        move |_, _, cx| {
+                            row_menu::close(&menu_key);
+                            let ev = ev_for_quote.clone();
+                            handle_quote.update(cx, |_, cx| {
+                                cx.emit(Nav::OpenQuote((*ev).clone()));
+                            });
+                        }
+                    }));
+                button = button.child(deferred(
+                    anchored()
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(div().mt(px(22.0)).child(card)),
+                ));
+            }
+            button
+        })
+        // Add to List (D148): Bookmarks, then your bookmark lists, each
+        // with a check, as Android's dialog has them.
+        .child({
+            let menu_key = format!("lists-{key}");
+            let open = row_menu::is_open(&menu_key);
+            let mut button = div()
+                .id(SharedString::from(menu_key.clone()))
+                .a11y_button("Add to list")
                 .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    let ev = ev_for_quote.clone();
-                    handle_quote.update(cx, |_, cx| {
-                        cx.emit(Nav::OpenQuote((*ev).clone()));
-                    });
-                })
-                .hover(|s| s.bg(theme::hover_wash()))
-                .child(icons::quote_icon(theme::muted())),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("bookmark-{key}")))
-                .a11y_toggle("Bookmark", st.bookmarked)
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
+                .on_click({
+                    let menu_key = menu_key.clone();
                     let ev = ev_for_bookmark.clone();
-                    handle_bookmark.update(cx, |host, cx| host.toggle_bookmark(&ev, cx));
+                    let handle = handle_bookmark.clone();
+                    move |_, _, cx| {
+                        row_menu::toggle(&menu_key);
+                        if row_menu::is_open(&menu_key) {
+                            let core = handle.read(cx).core().clone();
+                            super::list_picker::open(&ev, core, cx);
+                        } else {
+                            super::list_picker::close();
+                        }
+                        handle.update(cx, |_, cx| cx.notify());
+                    }
                 })
                 .hover(|s| s.bg(theme::hover_wash()))
                 .child(icons::bookmark_icon(if st.bookmarked {
                     theme::vermilion()
                 } else {
                     theme::muted()
-                })),
+                }));
+            if open {
+                let card = div()
+                    .occlude()
+                    .w(px(240.0))
+                    .rounded(px(theme::R_INPUT))
+                    .border_1()
+                    .border_color(rgb(theme::hairline()))
+                    .bg(rgb(theme::washi()))
+                    .shadow_md()
+                    .py(px(4.0))
+                    .on_mouse_down_out({
+                        let menu_key = menu_key.clone();
+                        let handle = handle_bookmark.clone();
+                        move |_, _, cx| {
+                            row_menu::close_outside(&menu_key);
+                            super::list_picker::close();
+                            handle.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .pt(px(6.0))
+                            .pb(px(2.0))
+                            .text_size(px(theme::T_SMALL))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(theme::muted()))
+                            .child("Add to list"),
+                    )
+                    .child(
+                        super::list_picker::check_row(
+                            SharedString::from(format!("lists-bookmarks-{key}")),
+                            "Bookmarks".to_string(),
+                            st.bookmarked,
+                            None,
+                        )
+                        .on_click({
+                            let ev = ev_for_bookmark.clone();
+                            let handle = handle_bookmark.clone();
+                            move |_, _, cx| {
+                                let ev = ev.clone();
+                                handle.update(cx, |host, cx| host.toggle_bookmark(&ev, cx));
+                            }
+                        }),
+                    )
+                    .children(super::list_picker::view(&ev.id));
+                button = button.child(deferred(
+                    anchored()
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(div().mt(px(22.0)).child(card)),
+                ));
+            }
+            button
+        })
+        // The chevron (D147): who reacted, zapped and reposted, opened
+        // beneath the row. Fetched on open, so feeds don't pay for it.
+        .child(div().flex_1())
+        .child(
+            div()
+                .id(SharedString::from(format!("details-{key}")))
+                .a11y_toggle("Reactions, zaps and reposts", details_open.is_some())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::hover_wash()))
+                .on_click(move |_, _, cx| {
+                    let core = handle_details.read(cx).core().clone();
+                    let to_profile = handle_details.clone();
+                    let open_profile: super::details::OpenProfile =
+                        std::rc::Rc::new(move |pk, cx| {
+                            to_profile.update(cx, |_, cx| cx.emit(Nav::OpenProfile(pk)));
+                        });
+                    super::details::toggle(&ev_for_details, core, open_profile, cx);
+                    handle_details.update(cx, |_, cx| cx.notify());
+                })
+                .child(icons::chevron_icon(details_open.is_some(), theme::muted())),
         );
     // The quick-set strip (the heart's right-click): pane-local, beneath
     // the row — no overlay sheet for a five-glyph choice. A pick closes
@@ -356,9 +577,20 @@ pub(crate) fn action_row<H: ActionHost>(
                     .child(*glyph),
             );
         }
-        div().w_full().flex().flex_col().child(row).child(strip)
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(row)
+            .child(strip)
+            .children(details_open)
     } else {
-        div().w_full().flex().flex_col().child(row)
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(row)
+            .children(details_open)
     }
 }
 
@@ -370,7 +602,7 @@ pub(crate) fn reduced_motion(cx: &mut gpui::App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ZAP_HOLD, zap_press};
+    use super::{ZAP_HOLD, row_menu, zap_press};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -389,6 +621,25 @@ mod tests {
             zap_press::end("zap-a", t0 + Duration::from_millis(90), ZAP_HOLD),
             None
         );
+    }
+
+    #[test]
+    fn clicking_an_open_popups_button_closes_it() {
+        row_menu::toggle("repost-a");
+        assert!(row_menu::is_open("repost-a"));
+        // The press lands outside the popup first and closes it; the
+        // click on the button that follows must not open it again.
+        row_menu::close_outside("repost-a");
+        row_menu::toggle("repost-a");
+        assert!(!row_menu::is_open("repost-a"));
+        // The next click opens it as usual.
+        row_menu::toggle("repost-a");
+        assert!(row_menu::is_open("repost-a"));
+        // A press outside that lands on another button opens that one.
+        row_menu::close_outside("repost-a");
+        row_menu::toggle("lists-a");
+        assert!(row_menu::is_open("lists-a"));
+        row_menu::close("lists-a");
     }
 
     #[test]

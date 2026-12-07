@@ -49,6 +49,7 @@ pub mod gifs;
 pub mod hints;
 pub mod manager;
 pub mod net_guard;
+pub mod nip05;
 pub mod nip11;
 pub mod nip40;
 pub mod nip45;

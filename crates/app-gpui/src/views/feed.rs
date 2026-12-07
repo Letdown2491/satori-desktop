@@ -1520,6 +1520,7 @@ fn note_card(
             media,
             &picture,
             name,
+            profile.map(|p| p.nip05.as_str()).unwrap_or(""),
             None,
             time,
             format!("note-{idx}"),
@@ -1999,6 +2000,7 @@ fn repost_card(
                     media,
                     &picture,
                     name.clone(),
+                    profiles.get(&key).map(|p| p.nip05.as_str()).unwrap_or(""),
                     Some(
                         div()
                             .text_size(px(theme::T_UI))
