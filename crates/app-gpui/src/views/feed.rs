@@ -96,6 +96,9 @@ pub(crate) enum FeedMode {
 /// `parents`/`parents_asked` maps used to grow for the process lifetime.
 /// 512 tracked parents is far past one sitting's scrolling.
 const PARENTS_CAP: usize = 512;
+/// Pinned cards' row index base: far past any real row, so their element
+/// ids (`note-{idx}`) never collide with the feed's own.
+const PINNED_IDX: usize = 1_000_000;
 /// How long the placeholder rows wait quietly before the band admits the
 /// relays are slow (D115).
 const FIRST_LOAD_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -231,6 +234,9 @@ pub struct Feed {
     /// scrolling coalesces into ONE core.set_viewport per settle).
     viewport_gen: usize,
     list: ListState,
+    /// A profile's pinned posts (D146), newest pin first: drawn above
+    /// the first row, so the list's rows stay one per note.
+    pinned: Arc<Vec<Event>>,
 }
 
 /// Which parts of the render snapshot are stale (`rest`: engagement,
@@ -315,7 +321,31 @@ impl Feed {
     /// so its rows ARE the timeline's rows (avatar, media, reactions) with
     /// the same endless scroll — scoped to the author's pubkey.
     pub fn author(core: Arc<Core>, who: PublicKey, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(core, FeedMode::Profile(who), cx)
+        let feed = Self::with_mode(core, FeedMode::Profile(who), cx);
+        feed.load_pinned(who, cx);
+        feed
+    }
+
+    /// The profile's pinned posts (D146), for the top of its Notes tab.
+    /// Row 0 grows to hold them, so it is re-measured when they land.
+    fn load_pinned(&self, who: PublicKey, cx: &mut Context<Self>) {
+        let mut rx = self.core.pinned_notes(who);
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                if let FeedEvent::Loaded(page) = ev {
+                    let _ = this.update(cx, |feed, cx| {
+                        for p in page.profiles {
+                            feed.profiles.insert(p.pubkey, p);
+                        }
+                        feed.pinned = Arc::new(page.notes);
+                        feed.list.remeasure();
+                        feed.touch();
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// The Bookmarks page (D38, D81 its own pane): the merged own bookmark
@@ -366,6 +396,7 @@ impl Feed {
             viewport_gen: 0,
             deep: false,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
+            pinned: Arc::new(Vec::new()),
         };
         // Endless scroll: the list's own scroll stream orders the next page
         // (the GTK app prefetched at 70% scroll — same idea). The handler
@@ -1476,7 +1507,8 @@ fn note_card(
     // §2.1 anatomy: py S4 (12px/side, not 16), and the head→body gap (S2,
     // 4px) is TIGHTER than body→actions (S3, 8px) — hierarchy via one
     // exception here, not per-call nudges.
-    div()
+    super::post_menu::on_right_click(div(), &ev, handle.clone())
+        .group(super::post_menu::group(&format!("note-{idx}")))
         .w_full()
         .flex()
         .flex_col()
@@ -1492,7 +1524,7 @@ fn note_card(
             time,
             format!("note-{idx}"),
             Some(ev.pubkey),
-            Some(satori_core::nip::nip19::uri(&ev)),
+            Some(&ev),
             handle.clone(),
         ))
         // The reply context (nip10.ts replyContext, option B): the parent's
@@ -1747,6 +1779,7 @@ impl Render for Feed {
                         // so snapshot the data into the item closure; only the click
                         // handlers touch the entity, later, legally. Arc clones.
                         let notes = snap.notes.clone();
+                        let pinned = self.pinned.clone();
                         let profiles = snap.profiles.clone();
                         let parents = snap.parents.clone();
                         let counts = snap.counts.clone();
@@ -1770,7 +1803,7 @@ impl Render for Feed {
                                     media::fetch(&core, url, handle.entity_id(), cx);
                                 }
                             }
-                            match notes.get(idx) {
+                            let row = match notes.get(idx) {
                                 Some(ev) if u16::from(ev.kind) == 6 => {
                                     // The stamp reads the current mode +
                                     // blocktime cache per frame; ensure
@@ -1815,7 +1848,51 @@ impl Render for Feed {
                                     .into_any_element()
                                 }
                                 None => end_cap(paging, has_more).into_any_element(),
+                            };
+                            if idx != 0 || pinned.is_empty() {
+                                return row;
                             }
+                            // A profile's pinned posts (D146) ride above row 0.
+                            let mut block = div().w_full().flex().flex_col().child(
+                                div()
+                                    .px_4()
+                                    .pt_3()
+                                    .text_size(px(theme::T_SMALL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::muted()))
+                                    .child("Pinned"),
+                            );
+                            for (i, ev) in pinned.iter().enumerate() {
+                                for url in card_media_urls(ev, &profiles) {
+                                    media::fetch(&core, url, handle.entity_id(), cx);
+                                }
+                                let secs = ev.created_at.as_secs();
+                                let time = crate::timefmt::stamp(secs, cx);
+                                crate::timefmt::ensure(secs, cx);
+                                block = block.child(note_card(
+                                    PINNED_IDX + i,
+                                    ev,
+                                    &profiles,
+                                    &parents,
+                                    &eng,
+                                    reduced_motion,
+                                    &media,
+                                    &quotes,
+                                    &cards,
+                                    time,
+                                    counts.get(&ev.id).copied().unwrap_or(0),
+                                    handle.clone(),
+                                ));
+                            }
+                            block
+                                .child(
+                                    div()
+                                        .mx_4()
+                                        .border_b_1()
+                                        .border_color(rgb(theme::hairline())),
+                                )
+                                .child(row)
+                                .into_any_element()
                         })
                         // list() has no intrinsic height — it must be told to fill
                         // its container or it lays out at 0px and paints nothing.
@@ -1907,7 +1984,8 @@ fn repost_card(
             let zapped = eng.zapped.contains(&inner_id);
             let zapping = eng.zap_pending.contains(&inner_id);
             let replies = counts.get(&inner_id).copied().unwrap_or(0);
-            div()
+            super::post_menu::on_right_click(div(), &note, handle.clone())
+                .group(super::post_menu::group(&format!("boost-{}", ev.id)))
                 .w_full()
                 .flex()
                 .flex_col()
@@ -1931,9 +2009,9 @@ fn repost_card(
                     time,
                     format!("boost-{}", ev.id),
                     None,
-                    // The seal copies the boosted note (the note on screen),
-                    // not the kind-6 envelope.
-                    Some(satori_core::nip::nip19::uri(&note)),
+                    // The menu acts on the boosted note (the note on
+                    // screen), not the kind-6 envelope.
+                    Some(&note),
                     handle.clone(),
                 ))
                 .child(
@@ -2055,7 +2133,7 @@ fn reply_whisper(
                         // words were hard to read); the serif italic
                         // still sets the quoted voice apart.
                         div()
-                            .font_family(theme::serif())
+                            .font_family(theme::sans())
                             .italic()
                             .text_size(px(theme::T_UI))
                             .text_color(rgb(theme::ink()))
@@ -2098,7 +2176,7 @@ fn end_cap(paging: bool, more: bool) -> Div {
             )
             .child(
                 div()
-                    .font_family(theme::serif())
+                    .font_family(theme::sans())
                     .text_size(px(theme::T_UI))
                     .line_height(relative(1.2))
                     .text_color(rgb(theme::muted()))

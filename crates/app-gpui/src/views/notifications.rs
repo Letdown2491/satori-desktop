@@ -947,7 +947,7 @@ fn notif_whisper<V: EventEmitter<Nav> + 'static>(
                         // serif at body size, not a faded aside — the
                         // whisper IS the subject of the row.
                         div()
-                            .font_family(theme::serif())
+                            .font_family(theme::sans())
                             .text_size(px(theme::T_UI + 2.0))
                             .text_color(rgb(theme::ink()))
                             .child(snippet)
@@ -1033,23 +1033,21 @@ fn notif_card(
             .into_any_element(),
     };
 
-    // The copy-id seal rides the timestamp and copies THE NOTE ON SCREEN,
-    // not the announcement: body rows (reply/mention/quote) carry the note
-    // itself, a repost row carries the boosted note. Rows with no note
-    // content (a bare reaction, a receipt) get none. (D80: the old comment
-    // claimed zaps were excluded too, but a zap row with a message shows
-    // it — the seal copying that note's id is consistent, so the code
-    // stays and the prose matches it.)
-    let seal =
+    // The post menu (D146) acts on THE NOTE ON SCREEN, not the
+    // announcement: body rows (reply/mention/quote, a zap with a message)
+    // carry the note itself, a repost row carries the boosted note. Rows
+    // with no note content (a bare reaction, a receipt) get none.
+    let boosted = (t == NotifType::Repost)
+        .then(|| content::repost_inner_cached(ev))
+        .flatten();
+    let seal: Option<&Event> =
         if !matches!(t, NotifType::Reaction | NotifType::Repost) && !ev.content.trim().is_empty() {
-            Some(satori_core::nip::nip19::uri(ev))
-        } else if t == NotifType::Repost {
-            content::repost_inner_cached(ev).map(|n| satori_core::nip::nip19::uri(&n))
+            Some(ev)
         } else {
-            None
+            boosted.as_deref()
         };
 
-    let mut row = div()
+    let row = div()
         .w_full()
         .flex()
         .flex_col()
@@ -1068,6 +1066,11 @@ fn notif_card(
             seal,
             handle.clone(),
         ));
+    let mut row = match seal {
+        Some(on_screen) => super::post_menu::on_right_click(row, on_screen, handle.clone())
+            .group(super::post_menu::group(&format!("notif-{idx}"))),
+        None => row,
+    };
     if let Some(pid) = &parent_id
         && let Some(w) = notif_whisper(idx, pid, parents, profiles, me, handle.clone())
     {
@@ -1362,7 +1365,7 @@ impl Render for NotificationsView {
                                     .px_4()
                                     .pt_3()
                                     .text_size(px(theme::T_SMALL))
-                                    .font_family(theme::serif())
+                                    .font_family(theme::sans())
                                     .text_color(rgb(theme::muted()))
                                     .child(text.to_string())
                                     .into_any_element(),

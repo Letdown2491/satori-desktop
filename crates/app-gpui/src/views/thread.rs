@@ -672,7 +672,8 @@ impl ThreadView {
                 handle.update(cx, |_, cx| cx.emit(Nav::OpenProfile(pk)))
             }
         };
-        div()
+        super::post_menu::on_right_click(div(), ev, handle.clone())
+            .group(super::post_menu::group(&format!("ancestor-{i}")))
             .w_full()
             .flex()
             .gap_2()
@@ -704,7 +705,7 @@ impl ThreadView {
                                 div()
                                     .id(SharedString::from(format!("ancestor-who-{i}")))
                                     .cursor_pointer()
-                                    .text_size(px(theme::T_UI))
+                                    .text_size(px(theme::T_NAME))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::ink()))
                                     .child(name)
@@ -715,7 +716,13 @@ impl ThreadView {
                                     .text_size(px(theme::T_SMALL))
                                     .text_color(rgb(theme::muted()))
                                     .child(crate::timefmt::stamp_text(ev.created_at.as_secs())),
-                            ),
+                            )
+                            .child(div().flex_1())
+                            .child(super::post_menu::button(
+                                &format!("ancestor-{i}"),
+                                ev,
+                                handle.clone(),
+                            )),
                     )
                     .child(
                         div()
@@ -904,7 +911,8 @@ fn reply_row(
         20.0 + 14.0 * (depth - 1) as f32
     };
 
-    div()
+    super::post_menu::on_right_click(div(), ev, handle.clone())
+        .group(super::post_menu::group(&format!("reply-{idx}")))
         .w_full()
         .flex()
         .flex_col()
@@ -942,7 +950,7 @@ fn reply_row(
                         .child(media::avatar(media, &picture, &name, 24.0))
                         .child(
                             div()
-                                .text_size(px(theme::T_UI))
+                                .text_size(px(theme::T_NAME))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::ink()))
                                 .child(name),
@@ -953,15 +961,16 @@ fn reply_row(
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(content::copy_seal(
-                            &format!("reply-{idx}"),
-                            satori_core::nip::nip19::uri(ev),
-                        ))
                         // The timestamp is the third mode toggle (timefmt.rs):
                         // tap cycles relative → date → block height.
                         .child(content::time_toggle(
                             SharedString::from(format!("reply-time-{idx}")),
                             time,
+                        ))
+                        .child(super::post_menu::button(
+                            &format!("reply-{idx}"),
+                            ev,
+                            handle.clone(),
                         )),
                 ),
         )
@@ -1290,7 +1299,8 @@ impl ThreadView {
             .child(match anchor {
                 Some(note) => {
                     let anchor_ev = std::sync::Arc::new(note.clone());
-                    div()
+                    super::post_menu::on_right_click(div(), note, handle.clone())
+                        .group(super::post_menu::group("thread-opened"))
                         .w_full()
                         .max_w(px(content::COL_W))
                         .flex()
@@ -1301,39 +1311,52 @@ impl ThreadView {
                         .pr_4()
                         .py_4()
                         .child(
-                            // The identity opens the profile (the
-                            // reply rows wear the same click): one
-                            // avatar+name target, the user report.
                             div()
-                                .id(SharedString::from("thread-who"))
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .on_click({
-                                    let handle = handle.clone();
-                                    let who = note.pubkey;
-                                    move |_, _, cx| {
-                                        handle.update(cx, |_, cx| cx.emit(Nav::OpenProfile(who)))
-                                    }
-                                })
-                                .child(media::avatar(
-                                    &media,
-                                    &self
-                                        .profiles
-                                        .get(&note.pubkey)
-                                        .map(|p| p.picture.clone())
-                                        .unwrap_or_default(),
-                                    &self.name_for(note),
-                                    28.0,
-                                ))
+                                .justify_between()
                                 .child(
+                                    // The identity opens the profile (the
+                                    // reply rows wear the same click): one
+                                    // avatar+name target, the user report.
                                     div()
-                                        .text_size(px(theme::T_UI))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::ink()))
-                                        .child(self.name_for(note)),
-                                ),
+                                        .id(SharedString::from("thread-who"))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .on_click({
+                                            let handle = handle.clone();
+                                            let who = note.pubkey;
+                                            move |_, _, cx| {
+                                                handle.update(cx, |_, cx| {
+                                                    cx.emit(Nav::OpenProfile(who))
+                                                })
+                                            }
+                                        })
+                                        .child(media::avatar(
+                                            &media,
+                                            &self
+                                                .profiles
+                                                .get(&note.pubkey)
+                                                .map(|p| p.picture.clone())
+                                                .unwrap_or_default(),
+                                            &self.name_for(note),
+                                            28.0,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::T_NAME))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::ink()))
+                                                .child(self.name_for(note)),
+                                        ),
+                                )
+                                .child(super::post_menu::button(
+                                    "thread-opened",
+                                    note,
+                                    handle.clone(),
+                                )),
                         )
                         .children(anchor_whisper.map(|w| {
                             div()

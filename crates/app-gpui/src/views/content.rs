@@ -23,7 +23,7 @@ use satori_core::manager::Profile;
 use satori_core::nip::{article, fields, imeta};
 
 use super::nav::Nav;
-use crate::{icons, media, theme};
+use crate::{media, theme};
 
 /// Timeline column width. Deliberately 640 — the webapp's was 720
 /// (styles.css:100 `#app { max-width: 720px }`); at 12–14px desktop type,
@@ -682,7 +682,7 @@ fn addr_label(bech: &str) -> String {
     label.to_string()
 }
 
-/// Serif text span (the word-flow baseline style).
+/// Body text span (the word-flow baseline style).
 fn word(text: String) -> Div {
     // Emoji runs ride theme::EMOJI as their primary font (see the note
     // there): through the SERIF face they paint as DejaVu/Adwaita
@@ -695,10 +695,11 @@ fn word(text: String) -> Div {
         return word_flow_glyph(core.to_string(), Some(punct.to_string()));
     }
     div()
-        .font_family(theme::serif())
-        .text_size(px(theme::t_reader()))
-        // P052's own line box is huge (URW vertical metrics); pin the pitch
-        // or every wrapped line reads double-spaced.
+        .font_family(theme::sans())
+        .text_size(px(flow_size()))
+        // Pin the line box: with the flow's 4px row gap, 15px text sits on
+        // a 22px pitch (docs/design.md, Type), whatever the face's own
+        // vertical metrics.
         .line_height(relative(1.2))
         .text_color(rgb(theme::ink()))
         .child(text)
@@ -710,7 +711,7 @@ fn word_flow_glyph(core: String, punct: Option<String>) -> Div {
     let flow = div().flex().items_baseline().child(
         div()
             .font_family(theme::EMOJI)
-            .text_size(px(theme::t_reader()))
+            .text_size(px(flow_size()))
             .line_height(relative(1.2))
             .text_color(rgb(theme::ink()))
             .child(core),
@@ -718,8 +719,8 @@ fn word_flow_glyph(core: String, punct: Option<String>) -> Div {
     match punct {
         Some(p) => flow.child(
             div()
-                .font_family(theme::serif())
-                .text_size(px(theme::t_reader()))
+                .font_family(theme::sans())
+                .text_size(px(flow_size()))
                 .line_height(relative(1.2))
                 .text_color(rgb(theme::ink()))
                 .child(p),
@@ -753,8 +754,8 @@ pub(crate) fn token_el<V: EventEmitter<Nav> + 'static>(
         div()
             .id(id)
             .cursor_pointer()
-            .font_family(theme::serif())
-            .text_size(px(theme::t_reader()))
+            .font_family(theme::sans())
+            .text_size(px(flow_size()))
             .line_height(relative(1.2))
             .text_color(rgb(theme::muted()))
             .underline()
@@ -1030,12 +1031,12 @@ pub fn article_data_cached(ev: &Event) -> Option<std::sync::Arc<article::Article
 /// reaction's emoji, or a stroke icon), avatar, name, optional verb (the
 /// caller styles it; zap sats ride in here emphasized), and the time,
 /// which is the third mode toggle (timefmt.rs) everywhere. The name opens
-/// the actor's profile when `open_profile` is given. `copy_id` (the
-/// note's NIP-21 URI) hangs the copy-the-id seal after the timestamp —
-/// the seal copies the note on screen, so a caller whose header announces
-/// an action on a DIFFERENT note than the body shown passes None (or the
-/// shown note's URI; notifications rows pass the body's note, the boosted
-/// note for a repost).
+/// the actor's profile when `open_profile` is given. `menu` (the note on
+/// screen) hangs the post menu's ⋮ after the timestamp (D146), so a caller
+/// whose header announces an action on a DIFFERENT note than the body
+/// shown passes the shown note (notifications rows pass the body's note,
+/// the boosted note for a repost) or None. The row should carry
+/// `post_menu::group(id_prefix)` so the ⋮ shows on hover.
 #[allow(clippy::too_many_arguments)]
 pub fn actor_header<V: EventEmitter<Nav> + 'static>(
     glyph: Option<AnyElement>,
@@ -1046,15 +1047,16 @@ pub fn actor_header<V: EventEmitter<Nav> + 'static>(
     time: String,
     id_prefix: String,
     open_profile: Option<PublicKey>,
-    copy_id: Option<String>,
+    menu: Option<&Event>,
     handle: Entity<V>,
 ) -> Div {
+    let menu_button = menu.map(|ev| super::post_menu::button(&id_prefix, ev, handle.clone()));
     // The name always carries an id (the click lives on it only when the
     // actor's profile is openable). The flex rides on whichever middle
     // element exists — verb when there is one, name otherwise — so the
     // time pins right in both shapes.
     let name_el = div()
-        .text_size(px(theme::T_UI))
+        .text_size(px(theme::T_NAME))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(theme::ink()))
         .id(SharedString::from(format!("{id_prefix}-author")));
@@ -1080,69 +1082,7 @@ pub fn actor_header<V: EventEmitter<Nav> + 'static>(
         None => head = head.child(name_el.flex_1()),
     }
     head.child(time_toggle(format!("{id_prefix}-time"), time))
-        .children(copy_id.map(|payload| copy_seal(&id_prefix, payload)))
-}
-
-/// The header copy seal's flash: which payload was just copied and when.
-/// A plain static (item closures have no cx to read an entity), keyed by
-/// the payload — two different notes never share one. The repaint rides
-/// timefmt::Signal, which every timestamp-bearing view already observes
-/// for the mode cycle: one wake shows the check, the expiry wake turns
-/// it back. profile.rs's flash_copy acknowledgment, generalized.
-static COPIED: parking_lot::Mutex<Option<(String, std::time::Instant)>> =
-    parking_lot::Mutex::new(None);
-
-const COPY_FLASH: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn copied_now(payload: &str) -> bool {
-    COPIED.lock().as_ref().is_some_and(|(p, _)| p == payload)
-}
-
-/// Copy `payload` (the note's NIP-21 URI) and flash the seal's glyph to a
-/// check for [`COPY_FLASH`].
-fn copy_id(payload: String, cx: &mut gpui::App) {
-    cx.write_to_clipboard(gpui::ClipboardItem::new_string(payload.clone()));
-    *COPIED.lock() = Some((payload.clone(), std::time::Instant::now()));
-    cx.set_global(crate::timefmt::Signal);
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(COPY_FLASH).await;
-        {
-            let mut held = COPIED.lock();
-            if held.as_ref().is_some_and(|(p, _)| *p == payload) {
-                *held = None;
-            }
-        }
-        // Wake the flash off even if a newer copy replaced it (that seal
-        // re-rendered anyway; the wake is one cheap repaint).
-        cx.update(|cx| cx.set_global(crate::timefmt::Signal));
-    })
-    .detach();
-}
-
-/// The seal after the timestamp: a quiet copy glyph that writes the
-/// note's NIP-21 URI (`nostr:nevent1…` / `nostr:naddr1…` — nip19.rs)
-/// and flashes a check while the flash lasts.
-pub(crate) fn copy_seal(id_prefix: &str, payload: String) -> impl IntoElement {
-    let flashed = copied_now(&payload);
-    div()
-        .id(SharedString::from(format!("{id_prefix}-copy")))
-        .cursor_pointer()
-        .a11y_button(if flashed {
-            "Copied note link"
-        } else {
-            "Copy note link"
-        })
-        .text_color(rgb(theme::muted()))
-        .hover(|s| s.text_color(rgb(theme::ink())))
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            copy_id(payload.clone(), cx);
-        })
-        .child(if flashed {
-            icons::check_icon(theme::muted()).into_any_element()
-        } else {
-            icons::copy_icon(theme::muted()).into_any_element()
-        })
+        .children(menu_button)
 }
 
 /// The timestamp tap target (timefmt.rs's third mode toggle: relative →
@@ -1235,9 +1175,44 @@ pub fn body<V: EventEmitter<Nav> + 'static>(ev: &Event, ctx: &Body, handle: Enti
     body_inner(ev, ctx, handle, false, true)
 }
 
-/// The whole note, however long.
+/// The whole note, however long, at the opened post's size: the note
+/// opened in a thread (docs/design.md, Type: 1.19 of body).
 pub fn body_full<V: EventEmitter<Nav> + 'static>(ev: &Event, ctx: &Body, handle: Entity<V>) -> Div {
+    let _opened = OpenedSize::set();
     body_inner(ev, ctx, handle, false, false)
+}
+
+thread_local! {
+    /// Set while `body_full` builds its elements: the word flow reads it
+    /// through [`flow_size`]. Elements take their size when built, so the
+    /// override covers exactly that one call.
+    static OPENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds the opened post's size for its lifetime, and clears it on drop.
+struct OpenedSize;
+
+impl OpenedSize {
+    fn set() -> Self {
+        OPENED.with(|o| o.set(true));
+        OpenedSize
+    }
+}
+
+impl Drop for OpenedSize {
+    fn drop(&mut self) {
+        OPENED.with(|o| o.set(false));
+    }
+}
+
+/// The word flow's text size: the opened post's inside `body_full`, the
+/// post body's everywhere else.
+fn flow_size() -> f32 {
+    if OPENED.with(|o| o.get()) {
+        theme::t_opened()
+    } else {
+        theme::t_reader()
+    }
 }
 
 /// The body with the first content line dropped (`skip_title_line`): a
@@ -1695,7 +1670,7 @@ fn video_tile(
             .flex_none()
             .relative()
             .overflow_hidden()
-            .rounded(px(theme::R_EMBED))
+            .rounded(px(theme::R_MEDIA))
             .border_1()
             .border_color(rgb(theme::hairline()))
             .bg(rgb(0x000000))
@@ -1807,7 +1782,7 @@ fn video_tile(
         .cursor_pointer()
         .flex_none()
         .overflow_hidden()
-        .rounded(px(theme::R_EMBED))
+        .rounded(px(theme::R_MEDIA))
         .border_1()
         .border_color(rgb(theme::hairline()))
         .bg(rgb(theme::panel()))
@@ -2247,7 +2222,7 @@ fn media_tile<V: EventEmitter<Nav> + 'static>(
         .cursor_pointer()
         .flex_none()
         .overflow_hidden()
-        .rounded(px(theme::R_EMBED))
+        .rounded(px(theme::R_MEDIA))
         .border_1()
         .border_color(rgb(theme::hairline()))
         .bg(rgb(theme::panel()))
@@ -2531,7 +2506,7 @@ fn embed_card<V: EventEmitter<Nav> + 'static>(
             // The quoted note's words in ink: they are content, not
             // chrome (muted read as disabled; owner, Nov 27 2026).
             div()
-                .font_family(theme::serif())
+                .font_family(theme::sans())
                 .text_size(px(theme::t_body()))
                 .text_color(rgb(theme::ink()))
                 .child(text),
@@ -2570,8 +2545,10 @@ pub(crate) fn compact_card<V: EventEmitter<Nav> + 'static>(
         profiles,
         emoji: body_parse(ev).emoji.clone(),
     };
+    let prefix = format!("{tag}-{idx}");
 
-    div()
+    super::post_menu::on_right_click(div(), ev, handle.clone())
+        .group(super::post_menu::group(&prefix))
         .w_full()
         .flex()
         .flex_col()
@@ -2589,7 +2566,7 @@ pub(crate) fn compact_card<V: EventEmitter<Nav> + 'static>(
                         .id(SharedString::from(format!("{tag}-author-{idx}")))
                         .cursor_pointer()
                         .flex_1()
-                        .text_size(px(theme::T_UI))
+                        .text_size(px(theme::T_NAME))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::ink()))
                         .on_click(move |_, _, cx| {
@@ -2603,16 +2580,13 @@ pub(crate) fn compact_card<V: EventEmitter<Nav> + 'static>(
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(copy_seal(
-                            &format!("{tag}-{idx}"),
-                            satori_core::nip::nip19::uri(ev),
-                        ))
                         // The timestamp is the third mode toggle (timefmt.rs):
                         // tap cycles relative → date → block height.
                         .child(time_toggle(
                             SharedString::from(format!("{tag}-time-{idx}")),
                             time,
-                        )),
+                        ))
+                        .child(super::post_menu::button(&prefix, ev, handle.clone())),
                 ),
         )
         .child(

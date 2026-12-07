@@ -1160,47 +1160,147 @@ impl Core {
         self.feed_task(move |active| {
             Box::pin(async move {
                 let want: Vec<EventId> = this.own_bookmarked.lock().iter().copied().collect();
-                let mut events: Vec<Event> = Vec::new();
-                for id in &want {
-                    if let Some(ev) = active.pool.store.event_by_id(*id).await.ok().flatten()
-                        && !nip40::is_expired(&ev)
-                        && !deletions::is_deleted(&ev)
-                    {
-                        events.push(ev);
-                    }
-                }
-                let have: HashSet<EventId> = events.iter().map(|e| e.id).collect();
-                let missing: Vec<EventId> = want
-                    .iter()
-                    .filter(|id| !have.contains(id))
-                    .cloned()
-                    .collect();
-                if !missing.is_empty() {
-                    // feeds.ts fetchEventsByIds: a TARGETED query on the
-                    // indexers (a bookmarked note's author may be outside
-                    // the follows — seen-on can't narrow this one). Split
-                    // at the REQ ceiling (WS1: OutboxRouter.kt
-                    // MAX_ETAGS_PER_FILTER).
-                    let fallback: Vec<String> = crate::pool::indexers();
-                    for id_shard in outbox::chunk(&missing, outbox::MAX_ETAGS_PER_FILTER) {
-                        let n = id_shard.len();
-                        let filter = Filter::new().ids(id_shard).limit(n);
-                        let fetched: Vec<Event> = active
-                            .pool
-                            .get_from(&fallback, &filter)
-                            .await
-                            .into_iter()
-                            .collect();
-                        // Explicit saves (v1.2): the SDK's saves are async and
-                        // once raced a reader — a fetched bookmark should BE
-                        // in the store before this task ends.
-                        for ev in &fetched {
-                            let _ = active.pool.store.save(ev).await;
-                        }
-                        events.extend(fetched.into_iter().filter(|ev| !deletions::is_deleted(ev)));
-                    }
-                }
+                let mut events = Self::notes_by_ids(active, &want).await;
                 events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                let profiles = Self::profiles_for(active, &events).await;
+                Ok(FeedEvent::Loaded(FeedPage {
+                    notes: events,
+                    profiles,
+                }))
+            })
+        })
+    }
+
+    /// Notes by id, for a finite list (bookmarks, pinned posts): the store
+    /// first, then a targeted ids query on the indexers for the rest (a
+    /// listed note's author may be outside the follows), saved before
+    /// returning. Expired (NIP-40) and deleted (NIP-09) notes are dropped.
+    /// The order is the store's, then the fetched; callers sort.
+    async fn notes_by_ids(active: &Active, want: &[EventId]) -> Vec<Event> {
+        let mut events: Vec<Event> = Vec::new();
+        for id in want {
+            if let Some(ev) = active.pool.store.event_by_id(*id).await.ok().flatten()
+                && !nip40::is_expired(&ev)
+                && !deletions::is_deleted(&ev)
+            {
+                events.push(ev);
+            }
+        }
+        let have: HashSet<EventId> = events.iter().map(|e| e.id).collect();
+        let missing: Vec<EventId> = want
+            .iter()
+            .filter(|id| !have.contains(id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            // feeds.ts fetchEventsByIds: a TARGETED query on the
+            // indexers (a bookmarked note's author may be outside
+            // the follows — seen-on can't narrow this one). Split
+            // at the REQ ceiling (WS1: OutboxRouter.kt
+            // MAX_ETAGS_PER_FILTER).
+            let fallback: Vec<String> = crate::pool::indexers();
+            for id_shard in outbox::chunk(&missing, outbox::MAX_ETAGS_PER_FILTER) {
+                let n = id_shard.len();
+                let filter = Filter::new().ids(id_shard).limit(n);
+                let fetched: Vec<Event> = active
+                    .pool
+                    .get_from(&fallback, &filter)
+                    .await
+                    .into_iter()
+                    .collect();
+                // Explicit saves (v1.2): the SDK's saves are async and
+                // once raced a reader — a fetched bookmark should BE
+                // in the store before this task ends.
+                for ev in &fetched {
+                    let _ = active.pool.store.save(ev).await;
+                }
+                events.extend(fetched.into_iter().filter(|ev| !deletions::is_deleted(ev)));
+            }
+        }
+        events
+    }
+
+    /// Pin or unpin a post on your profile (NIP-51 kind 10001, public e
+    /// tags in list order; a new pin goes last). The same store RMW as the
+    /// public bookmarks list: the newest known list's other tags ride
+    /// through. The mirror updates at once and rolls back on failure.
+    pub fn set_pinned(self: &Arc<Self>, target: &Event, pin: bool) -> PublishRx {
+        let id = target.id;
+        let prev = self.own_pinned.lock().clone();
+        {
+            let mut p = self.own_pinned.lock();
+            p.retain(|x| *x != id);
+            if pin {
+                p.push(id);
+            }
+        }
+        let core = Arc::clone(self);
+        self.publish_task(move |active, tx| {
+            Box::pin(async move {
+                let res: Result<()> = async {
+                    let me = active.me();
+                    let stored =
+                        Self::latest_list_event(active, me, Kind::Custom(10001), None).await;
+                    let mut raw: Vec<Tag> = stored
+                        .map(|ev| ev.tags.clone().to_vec())
+                        .unwrap_or_default();
+                    let hex = id.to_hex();
+                    raw.retain(|t| !(t.kind() == "e" && t.content() == Some(hex.as_str())));
+                    if pin {
+                        raw.push(Tag::event(id));
+                    }
+                    let unsigned =
+                        UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(10001), raw, "");
+                    let signed = active.sign_report(unsigned).await?;
+                    Self::commit(active, &signed, tx).await?;
+                    let ids = super::pinned_ids(&signed);
+                    let _ = core.with_session(active, |_| *core.own_pinned.lock() = ids);
+                    Ok(())
+                }
+                .await;
+                if res.is_err() {
+                    let _ = core.with_session(active, |_| *core.own_pinned.lock() = prev);
+                }
+                res
+            })
+        })
+    }
+
+    /// Someone's pinned posts (NIP-51 kind 10001), newest pin first, for
+    /// the top of their profile. Your own come from the mirror; anyone
+    /// else's list is read from the store, then from the relays they write
+    /// to. One shot: has no more pages.
+    pub fn pinned_notes(self: &Arc<Self>, who: PublicKey) -> FeedRx {
+        let this = Arc::clone(self);
+        self.feed_task(move |active| {
+            Box::pin(async move {
+                let want: Vec<EventId> = if who == active.me() {
+                    this.own_pinned.lock().clone()
+                } else {
+                    let _ = active
+                        .pool
+                        .get_routed(vec![Kind::Custom(10001)], &[who], None, None, 1)
+                        .await;
+                    match active
+                        .pool
+                        .store
+                        .latest_by_kind(who, Kind::Custom(10001))
+                        .await
+                    {
+                        Ok(Some(ev)) => super::pinned_ids(&ev),
+                        _ => Vec::new(),
+                    }
+                };
+                // A pinned list is the author's own posts: never show a
+                // note someone else wrote, whatever the list says.
+                let mut events: Vec<Event> = Self::notes_by_ids(active, &want)
+                    .await
+                    .into_iter()
+                    .filter(|ev| ev.pubkey == who)
+                    .collect();
+                let rank: HashMap<EventId, usize> =
+                    want.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+                events.sort_by_key(|e| std::cmp::Reverse(rank.get(&e.id).copied().unwrap_or(0)));
                 let profiles = Self::profiles_for(active, &events).await;
                 Ok(FeedEvent::Loaded(FeedPage {
                     notes: events,
@@ -1597,15 +1697,20 @@ impl Core {
         let (letter, value) = match rule {
             MuteRule::Word => ("word", crate::filter::normalize_word(&value)),
             MuteRule::Hashtag => ("t", crate::filter::normalize_hashtag(&value)),
+            MuteRule::Thread => ("e", crate::filter::normalize_thread(&value)),
         };
         // Optimistic: the rule bites (or lets go) before the publish lands;
         // a failed publish puts the previous set back.
-        let (mut words, mut tags) = (crate::filter::words(), crate::filter::hashtags());
-        let prev = (words.clone(), tags.clone());
-        let list = if letter == "word" {
-            &mut words
-        } else {
-            &mut tags
+        let (mut words, mut tags, mut threads) = (
+            crate::filter::words(),
+            crate::filter::hashtags(),
+            crate::filter::threads(),
+        );
+        let prev = (words.clone(), tags.clone(), threads.clone());
+        let list = match letter {
+            "word" => &mut words,
+            "t" => &mut tags,
+            _ => &mut threads,
         };
         if add {
             if !list.contains(&value) {
@@ -1614,7 +1719,7 @@ impl Core {
         } else {
             list.retain(|v| v != &value);
         }
-        crate::filter::set_list_rules(words, tags);
+        crate::filter::set_list_rules(words, tags, threads);
         let core = Arc::clone(self);
         self.publish_task(move |active, tx| {
             Box::pin(async move {
@@ -1649,7 +1754,8 @@ impl Core {
                 }
                 let mirror: Vec<String> = core.with_session(active, |_| match letter {
                     "word" => crate::filter::words(),
-                    _ => crate::filter::hashtags(),
+                    "t" => crate::filter::hashtags(),
+                    _ => crate::filter::threads(),
                 })?;
                 let entries = list_rmw(entries, letter, mirror, &value, add);
                 if !add {
@@ -1661,16 +1767,16 @@ impl Core {
                     UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(10000), tags, content);
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await?;
-                let (words, hashtags) = mute_list_rules(&entries, &signed);
+                let (words, hashtags, threads) = mute_list_rules(&entries, &signed);
                 let _ = core.with_session(active, |_| {
-                    crate::filter::set_list_rules(words, hashtags);
+                    crate::filter::set_list_rules(words, hashtags, threads);
                 });
                 Ok(())
                 }
                 .await;
                 if res.is_err() {
                     let _ = core.with_session(active, |_| {
-                        crate::filter::set_list_rules(prev.0, prev.1);
+                        crate::filter::set_list_rules(prev.0, prev.1, prev.2);
                     });
                 }
                 res

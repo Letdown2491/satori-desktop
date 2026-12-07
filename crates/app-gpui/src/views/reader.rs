@@ -207,7 +207,7 @@ pub(crate) fn render_block<V: EventEmitter<Nav> + 'static>(
 ) -> AnyElement {
     match block {
         markdown::Block::Para(text) => block_item(
-            md_flow(&text, theme::t_reader(), false, ctx, handle),
+            md_flow(&text, theme::t_article(), false, ctx, handle),
             theme::S4,
         )
         .into_any_element(),
@@ -220,8 +220,8 @@ pub(crate) fn render_block<V: EventEmitter<Nav> + 'static>(
             let size = [
                 18.0,
                 16.0,
-                theme::t_reader(),
-                theme::t_reader(),
+                theme::t_article(),
+                theme::t_article(),
                 theme::t_body(),
                 theme::t_body(),
             ][(level - 1).clamp(0, 5)];
@@ -236,7 +236,7 @@ pub(crate) fn render_block<V: EventEmitter<Nav> + 'static>(
             let head = div()
                 .w_full()
                 .pt(px(top))
-                .font_family(theme::serif())
+                .font_family(theme::sans())
                 .text_size(px(size))
                 .line_height(relative(1.2))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -280,18 +280,18 @@ pub(crate) fn render_block<V: EventEmitter<Nav> + 'static>(
                     )
                 } else if ordered {
                     div()
-                        .font_family(theme::serif())
-                        .text_size(px(theme::t_reader()))
+                        .font_family(theme::sans())
+                        .text_size(px(theme::t_article()))
                         .text_color(rgb(theme::muted()))
                         .child(format!("{}.", n + 1))
                 } else {
                     div()
-                        .font_family(theme::serif())
-                        .text_size(px(theme::t_reader()))
+                        .font_family(theme::sans())
+                        .text_size(px(theme::t_article()))
                         .text_color(rgb(theme::muted()))
                         .child("·")
                 };
-                let body = md_flow(&li.text, theme::t_reader(), false, ctx, handle);
+                let body = md_flow(&li.text, theme::t_article(), false, ctx, handle);
                 let body = if li.task == Some(true) {
                     // A checked task reads quiet — it's done.
                     div().opacity(0.65).child(body)
@@ -427,7 +427,7 @@ pub(crate) fn md_flow<V: EventEmitter<Nav> + 'static>(
                 .font_family(if span.code {
                     gpui::SharedString::new_static(theme::MONO)
                 } else {
-                    theme::serif()
+                    theme::sans()
                 })
                 .text_size(px(if span.code { size * 0.88 } else { size }))
                 .line_height(relative(1.35))
@@ -695,7 +695,7 @@ impl Render for ArticleView {
                             0 => block_item(
                                 div()
                                     .w_full()
-                                    .font_family(theme::serif())
+                                    .font_family(theme::title_serif())
                                     // Display serif for the h1 (spec
                                     // §1.3: 17–20; top of the ladder).
                                     .text_size(px(20.0))
@@ -796,7 +796,8 @@ impl Render for ArticleView {
                                 let (name, picture, time) = comment_rows[ci].clone();
                                 let ev = comments[ci].clone();
                                 block_item(
-                                    div()
+                                    super::post_menu::on_right_click(div(), &ev, handle.clone())
+                                        .group(super::post_menu::group(&format!("comment-{ci}")))
                                         .w_full()
                                         .flex()
                                         .flex_col()
@@ -816,7 +817,7 @@ impl Render for ArticleView {
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_size(px(theme::T_SMALL))
+                                                                .text_size(px(theme::T_NAME))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(rgb(theme::ink()))
                                                                 .child(name),
@@ -827,15 +828,16 @@ impl Render for ArticleView {
                                                         .flex()
                                                         .items_center()
                                                         .gap_1()
-                                                        .child(content::copy_seal(
-                                                            &format!("comment-{ci}"),
-                                                            satori_core::nip::nip19::uri(&ev),
-                                                        ))
                                                         .child(content::time_toggle(
                                                             SharedString::from(format!(
                                                                 "comment-time-{ci}"
                                                             )),
                                                             time,
+                                                        ))
+                                                        .child(super::post_menu::button(
+                                                            &format!("comment-{ci}"),
+                                                            &ev,
+                                                            handle.clone(),
                                                         )),
                                                 ),
                                         )

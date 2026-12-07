@@ -331,7 +331,8 @@ fn wire_card(
         .get(&key)
         .map(|p| p.picture.clone())
         .unwrap_or_default();
-    let mut row = div()
+    let mut row = super::post_menu::on_right_click(div(), ev, handle.clone())
+        .group(super::post_menu::group(&format!("wire-{idx}")))
         .w_full()
         .flex()
         .flex_col()
@@ -347,7 +348,7 @@ fn wire_card(
             time,
             format!("wire-{idx}"),
             Some(ev.pubkey),
-            Some(satori_core::nip::nip19::uri(ev)),
+            Some(ev),
             handle.clone(),
         ));
     let id_hex = ev.id.to_string();
@@ -382,7 +383,7 @@ fn wire_card(
                     })
                     .child(
                         div()
-                            .font_family(theme::serif())
+                            .font_family(theme::title_serif())
                             .text_size(px(theme::T_UI + 3.0))
                             .text_color(rgb(theme::ink()))
                             .child(title),

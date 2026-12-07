@@ -448,13 +448,18 @@ impl Core {
         // client-level read each, newest only; the SDK persists what it
         // receives, so the store reads see it. Relay misses degrade to
         // the cached copies.
-        let _ = futures_util::future::join(
+        let _ = futures_util::future::join3(
             active
                 .pool
                 .get(Filter::new().kind(Kind::Custom(10000)).author(me).limit(1)),
             active
                 .pool
                 .get(Filter::new().kind(Kind::Custom(10003)).author(me).limit(1)),
+            // Pinned posts (10001) are public, so no signer round trip;
+            // they ride along so the post menu knows what is pinned.
+            active
+                .pool
+                .get(Filter::new().kind(Kind::Custom(10001)).author(me).limit(1)),
         )
         .await;
         if let Ok(Some(ev)) = active
@@ -490,6 +495,17 @@ impl Core {
             let _ = self.with_session(active, |_| self.own_bookmarked.lock().extend(ids));
         }
 
+        // Pinned posts (NIP-51 kind 10001): public e tags, in list order.
+        if let Ok(Some(ev)) = active
+            .pool
+            .store
+            .latest_by_kind(me, Kind::Custom(10001))
+            .await
+        {
+            let ids = pinned_ids(&ev);
+            let _ = self.with_session(active, |_| *self.own_pinned.lock() = ids);
+        }
+
         if let Ok(Some(ev)) = active
             .pool
             .store
@@ -517,7 +533,7 @@ impl Core {
             let mut muted: Vec<PublicKey> = ev.tags.public_keys().collect();
             muted
                 .extend(list_values(&decrypted, "p").filter_map(|pk| PublicKey::from_hex(pk).ok()));
-            let (words, hashtags) = mute_list_rules(&decrypted, &ev);
+            let (words, hashtags, threads) = mute_list_rules(&decrypted, &ev);
             let _ = self.with_session(active, |_| {
                 self.muted.lock().extend(muted);
                 // The WoT graph consults mutes at qualification time
@@ -526,8 +542,8 @@ impl Core {
                 // The list's muted words and hashtags (NIP-51 `word` /
                 // `t`, private or public; any client's) drive the content
                 // filter (D110). They were parsed and carried through the
-                // RMW, but never acted on.
-                crate::filter::set_list_rules(words, hashtags);
+                // RMW, but never acted on. `e` entries are muted threads.
+                crate::filter::set_list_rules(words, hashtags, threads);
             });
         }
 

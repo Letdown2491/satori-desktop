@@ -378,6 +378,8 @@ fn main() {
             }
         })
         .detach();
+        // Inter and Source Serif 4 (theme.rs), before the first window.
+        crate::theme::register_fonts(cx);
         bind_input_keys(cx);
         bind_composer_keys(cx);
         // Shared decoded-image cache (media.rs) — avatars, tiles and the
@@ -488,6 +490,7 @@ impl Render for SchemaRefusal {
 
 fn schema_refusal(version: u32) {
     Application::with_platform(gpui_linux::current_platform(false)).run(move |cx: &mut App| {
+        crate::theme::register_fonts(cx);
         let bounds = Bounds::centered(None, size(px(480.), px(180.)), cx);
         cx.open_window(
             WindowOptions {

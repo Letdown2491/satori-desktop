@@ -443,11 +443,14 @@ impl SettingsView {
         let input = match rule {
             MuteRule::Word => &self.add_word,
             MuteRule::Hashtag => &self.add_tag,
+            // Threads are muted from a post's menu, never typed in.
+            MuteRule::Thread => return,
         };
         let raw = input.read(cx).content.trim().to_string();
         let value = match rule {
             MuteRule::Word => satori_core::filter::normalize_word(&raw),
             MuteRule::Hashtag => satori_core::filter::normalize_hashtag(&raw),
+            MuteRule::Thread => satori_core::filter::normalize_thread(&raw),
         };
         if value.is_empty() {
             return;
@@ -1297,7 +1300,7 @@ impl SettingsView {
         let label = current
             .as_ref()
             .map(|f| f.to_string())
-            .unwrap_or_else(|| format!("Default ({})", theme::SERIF));
+            .unwrap_or_else(|| format!("Default ({})", theme::SANS));
         let mut g = group(
             "Text",
             "The font is used across the app. The size applies to notes, replies and articles; menus and labels keep theirs.",
@@ -1380,7 +1383,7 @@ impl SettingsView {
                         .child(
                             row(
                                 "text-font-default".into(),
-                                format!("Default ({})", theme::SERIF),
+                                format!("Default ({})", theme::SANS),
                                 shown.is_none(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1440,7 +1443,7 @@ impl SettingsView {
                     shown
                         .clone()
                         .map(SharedString::from)
-                        .unwrap_or(SharedString::new_static(theme::SERIF)),
+                        .unwrap_or(SharedString::new_static(theme::SANS)),
                 )
                 .text_size(px(theme::t_body()))
                 .line_height(gpui::relative(1.35))

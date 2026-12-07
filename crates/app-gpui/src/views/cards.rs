@@ -317,7 +317,7 @@ fn kicker(text: &str) -> Div {
 fn serif_title(text: &str, size: f32) -> Div {
     div()
         .w_full()
-        .font_family(theme::serif())
+        .font_family(theme::sans())
         .text_size(px(size))
         .text_color(rgb(theme::ink()))
         .child(text.to_string())
@@ -597,7 +597,7 @@ fn article_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>, _st: &CardState) ->
         div()
             .id(SharedString::from(format!("read-{}", ev.id)))
             .cursor_pointer()
-            .font_family(theme::serif())
+            .font_family(theme::sans())
             .text_size(px(theme::t_body()))
             .text_color(rgb(theme::muted()))
             .underline()
@@ -632,7 +632,7 @@ fn classified_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>, _st: &CardState)
     if let Some(price) = &data.price {
         card = card.child(
             div()
-                .font_family(theme::serif())
+                .font_family(theme::sans())
                 .text_size(px(theme::t_reader()))
                 .text_color(rgb(theme::vermilion()))
                 .child(price.clone()),
@@ -761,7 +761,7 @@ fn wiki_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
             card = card.child(
                 div()
                     .w_full()
-                    .font_family(theme::serif())
+                    .font_family(theme::sans())
                     .text_size(px(theme::t_reader()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::ink()))
@@ -776,7 +776,7 @@ fn wiki_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
             }
             row = row.child(
                 div()
-                    .font_family(theme::serif())
+                    .font_family(theme::sans())
                     .text_size(px(theme::t_body()))
                     .line_height(relative(1.2))
                     .text_color(rgb(theme::ink()))
@@ -901,7 +901,7 @@ fn highlight_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>, _st: &CardState) 
             .border_l_2()
             .border_color(rgb(theme::vermilion()))
             .pl_3()
-            .font_family(theme::serif())
+            .font_family(theme::sans())
             .text_size(px(theme::t_body()))
             .text_color(rgb(theme::ink()))
             .child(text)

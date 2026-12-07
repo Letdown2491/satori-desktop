@@ -410,7 +410,7 @@ impl Render for SearchView {
                     .gap_2()
                     .child(
                         div()
-                            .font_family(theme::serif())
+                            .font_family(theme::sans())
                             .text_size(px(theme::t_reader()))
                             .text_color(rgb(theme::muted()))
                             .child("Search the notes your relays hold."),
@@ -563,7 +563,7 @@ impl Render for SearchView {
                     .gap_2()
                     .child(
                         div()
-                            .font_family(theme::serif())
+                            .font_family(theme::sans())
                             .text_size(px(theme::t_reader()))
                             .text_color(rgb(theme::muted()))
                             .child(format!("Nothing found for “{}”.", self.query)),

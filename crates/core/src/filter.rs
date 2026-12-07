@@ -77,6 +77,8 @@ pub enum Reason {
     Muted,
     Word(String),
     Hashtag(String),
+    /// A muted thread (a mute list `e` entry naming the thread's root).
+    Thread,
     Pattern(String),
     Lookalike,
     Template,
@@ -89,6 +91,7 @@ impl Reason {
             Reason::Muted => MUTED_LABEL.to_string(),
             Reason::Word(w) => format!("{USER_RULE_PREFIX}word: {w}"),
             Reason::Hashtag(t) => format!("{USER_RULE_PREFIX}hashtag: #{t}"),
+            Reason::Thread => MUTED_THREAD_LABEL.to_string(),
             Reason::Pattern(p) => format!("{USER_RULE_PREFIX}pattern: {p}"),
             Reason::Lookalike => "Lookalike characters".to_string(),
             Reason::Template => "Same message from many accounts".to_string(),
@@ -98,6 +101,7 @@ impl Reason {
 
 const USER_RULE_PREFIX: &str = "Filtered ";
 const MUTED_LABEL: &str = "Muted account";
+const MUTED_THREAD_LABEL: &str = "Muted thread";
 
 /// Is this receipt reason one of the spam signals?
 pub fn is_spam_label(label: &str) -> bool {
@@ -114,7 +118,7 @@ pub fn spam_signals_on() -> bool {
 /// ledger's "once receipted, still receipted" rule (D48) must NOT hold
 /// these: removing a rule has to bring its notes back.
 pub fn is_user_rule_label(label: &str) -> bool {
-    label.starts_with(USER_RULE_PREFIX) || label == MUTED_LABEL
+    label.starts_with(USER_RULE_PREFIX) || label == MUTED_LABEL || label == MUTED_THREAD_LABEL
 }
 
 static MUTED: LazyLock<Mutex<HashSet<PublicKey>>> = LazyLock::new(Default::default);
@@ -136,6 +140,8 @@ struct Rules {
     words: Vec<(String, String)>,
     /// Lowercased, no leading '#'.
     hashtags: Vec<String>,
+    /// Muted threads: the root event ids, lowercase hex.
+    threads: HashSet<String>,
     /// Valid pattern sources, in prefs order.
     patterns: Vec<String>,
     set: Option<RegexSet>,
@@ -158,11 +164,12 @@ fn bump() {
     GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The mute list's word and hashtag entries (login, and after every
-/// local edit publishes). Replaces the previous set.
+/// The mute list's word, hashtag and thread entries (login, and after
+/// every local edit publishes). Replaces the previous set.
 pub fn set_list_rules(
     words: impl IntoIterator<Item = String>,
     hashtags: impl IntoIterator<Item = String>,
+    threads: impl IntoIterator<Item = String>,
 ) {
     let mut seen = HashSet::new();
     let words: Vec<(String, String)> = words
@@ -180,11 +187,45 @@ pub fn set_list_rules(
         .map(|t| normalize_hashtag(&t))
         .filter(|t| !t.is_empty() && seen.insert(t.clone()))
         .collect();
+    let threads: HashSet<String> = threads
+        .into_iter()
+        .map(|t| normalize_thread(&t))
+        .filter(|t| EventId::from_hex(t).is_ok())
+        .collect();
     let mut r = RULES.lock();
     r.words = words;
     r.hashtags = hashtags;
+    r.threads = threads;
     drop(r);
     bump();
+}
+
+/// The canonical stored form of a thread entry: the root id, lowercase hex.
+pub fn normalize_thread(id: &str) -> String {
+    id.trim().to_lowercase()
+}
+
+/// The thread a note belongs to, as a mute entry names it: its root's id
+/// (NIP-10, or NIP-22's `E` for comments), or its own id when it is the
+/// root. Muting from any post in a thread mutes the whole thread.
+pub fn thread_key(ev: &Event) -> String {
+    crate::nip::nip10::reply_root(ev)
+        .map(|(id, _)| normalize_thread(&id))
+        .unwrap_or_else(|| ev.id.to_hex())
+}
+
+/// Is this note's thread muted?
+pub fn is_thread_muted(ev: &Event) -> bool {
+    thread_in(ev, &RULES.lock().threads)
+}
+
+fn thread_in(ev: &Event, threads: &HashSet<String>) -> bool {
+    !threads.is_empty() && threads.contains(&thread_key(ev))
+}
+
+/// The current thread entries (root ids, lowercase hex).
+pub fn threads() -> Vec<String> {
+    RULES.lock().threads.iter().cloned().collect()
 }
 
 /// The canonical stored form of a word entry (NIP-51: lowercase).
@@ -673,6 +714,9 @@ pub fn judge(ev: &Event) -> Option<Reason> {
     if is_muted(&ev.pubkey) {
         return Some(Reason::Muted);
     }
+    if is_thread_muted(ev) {
+        return Some(Reason::Thread);
+    }
     refresh_prefs(false);
     let epoch = GEN.load(Ordering::Relaxed);
     let cached = CACHE
@@ -823,6 +867,49 @@ mod tests {
         assert!(hit(&ev("новости #Россия!", Vec::new())));
         assert!(hit(&ev("", vec![Tag::custom("t", ["Россия"])])));
         assert!(!hit(&ev("#другое", Vec::new())));
+    }
+
+    /// A muted thread holds its root and every reply in it, marked or
+    /// positional, and nothing else.
+    #[test]
+    fn muted_thread_covers_root_and_replies() {
+        let keys = Keys::generate();
+        let ev = |content: &str, tags: Vec<Tag>| {
+            keys.sign_event(UnsignedEvent::new(
+                keys.public_key(),
+                Timestamp::from(1),
+                Kind::TextNote,
+                tags,
+                content,
+            ))
+            .unwrap()
+        };
+        let root = ev("root", Vec::new());
+        let rid = root.id.to_hex();
+        let marked = ev("reply", vec![Tag::custom("e", [rid.as_str(), "", "root"])]);
+        let deeper = ev(
+            "deeper",
+            vec![
+                Tag::custom("e", [rid.as_str(), "", "root"]),
+                Tag::custom("e", [marked.id.to_hex().as_str(), "", "reply"]),
+            ],
+        );
+        let positional = ev("old style", vec![Tag::custom("e", [rid.as_str()])]);
+        let other = ev("elsewhere", Vec::new());
+        assert_eq!(thread_key(&root), rid);
+        assert_eq!(thread_key(&deeper), rid);
+        // Muting from a reply names the same thread as muting the root.
+        let threads: HashSet<String> = [thread_key(&marked).to_uppercase()]
+            .iter()
+            .map(|t| normalize_thread(t))
+            .collect();
+        for held in [&root, &marked, &deeper, &positional] {
+            assert!(thread_in(held, &threads), "{}", held.content);
+        }
+        assert!(!thread_in(&other, &threads));
+        assert!(!thread_in(&root, &HashSet::new()));
+        assert_eq!(Reason::Thread.label(), "Muted thread");
+        assert!(is_user_rule_label(&Reason::Thread.label()));
     }
 
     #[test]

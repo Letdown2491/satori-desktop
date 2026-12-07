@@ -57,6 +57,9 @@ pub enum Nav {
     PaneDeep,
     /// The active pane closes itself (composer after commit/undo).
     Pop,
+    /// The post menu (D146): the ⋮ button or a right-click on a post. The
+    /// shell draws it at the window position and carries out the pick.
+    OpenPostMenu(Box<Event>, gpui::Point<gpui::Pixels>),
 }
 
 /// The deep-scroll threshold, in visible-list items: the whisper appears

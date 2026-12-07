@@ -3338,7 +3338,7 @@ impl Composer {
                     )
                     .child(block_item(
                         div()
-                            .font_family(theme::serif())
+                            .font_family(theme::title_serif())
                             .text_size(px(20.0))
                             .line_height(relative(1.25))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -3373,7 +3373,7 @@ impl Composer {
                     .when(!summary.is_empty(), |d| {
                         d.child(block_item(
                             div()
-                                .font_family(theme::serif())
+                                .font_family(theme::sans())
                                 .italic()
                                 .text_size(px(theme::t_reader()))
                                 .line_height(relative(1.35))

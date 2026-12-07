@@ -342,7 +342,7 @@ impl Render for LoginView {
                                     .into_any_element()
                             },
                             div()
-                                .font_family(theme::serif())
+                                .font_family(theme::sans())
                                 .text_size(px(16.0))
                                 .child(status)
                                 .into_any_element(),
@@ -406,7 +406,7 @@ impl Render for LoginView {
                         // The form: two doors (login.rs form page).
                         vec![
                             div()
-                                .font_family(theme::serif())
+                                .font_family(theme::sans())
                                 .text_size(px(28.0))
                                 .child("Satori")
                                 .into_any_element(),
@@ -518,7 +518,7 @@ impl Render for LoginView {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .font_family(theme::serif())
+                                        .font_family(theme::sans())
                                         .text_size(px(theme::t_reader()))
                                         .child("Scan with your signer"),
                                 )

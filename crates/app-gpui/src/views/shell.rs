@@ -12,8 +12,8 @@ use std::sync::Arc;
 use crate::a11y::A11y;
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, Div, DragMoveEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, KeyDownEvent, ObjectFit, Render, ScrollHandle, SharedString, Stateful,
-    Window, div, img, prelude::*, px, rgb,
+    FocusHandle, Focusable, KeyDownEvent, ObjectFit, Pixels, Point, Render, ScrollHandle,
+    SharedString, Stateful, Window, anchored, deferred, div, img, prelude::*, px, rgb,
 };
 use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, Profile, PublishEvent};
@@ -28,6 +28,7 @@ use super::{
     nav::Nav,
     network::NetworkView,
     notifications::NotificationsView,
+    post_menu,
     profile::ProfileView,
     reader::ArticleView,
     search::SearchView,
@@ -271,6 +272,17 @@ pub enum ShellEvent {
     SignedOut,
 }
 
+/// The open post menu (D146): the post, where it opened, and whether
+/// Delete has been clicked once (it asks, the way Sign out does).
+struct PostMenu {
+    ev: Event,
+    at: Point<Pixels>,
+    delete_armed: bool,
+}
+
+/// How long a menu action's confirmation stays up.
+const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// State of the shell's undo toast: the held token + its deadline, or the
 /// terminal whisper (undone) / sticky error.
 struct HoldToast {
@@ -307,6 +319,11 @@ pub struct Shell {
     /// composer pops on Held, so the countdown lives HERE, over any pane.
     /// Undone flashes briefly; a Failed error sticks until the next try.
     hold: Option<HoldToast>,
+    /// The post menu (D146), when open.
+    post_menu: Option<PostMenu>,
+    /// A post menu action's one-line confirmation ("Copied link"), with
+    /// when it appeared; it clears after [`NOTICE_FOR`].
+    notice: Option<(String, std::time::Instant)>,
     /// Bell dot: anything newer than the read-state high-water? Polled every
     /// 90s like the GTK shell (poll_notif); cleared when the pane opens.
     notif_unread: bool,
@@ -378,6 +395,8 @@ impl Shell {
             zap_overlay: None,
             reply_overlay: None,
             hold: None,
+            post_menu: None,
+            notice: None,
             notif_unread: false,
             outbox_pending: 0,
             signer_down: false,
@@ -519,6 +538,14 @@ impl Shell {
             Nav::PaneDeep => cx.notify(), // whisper re-reads the pane at render
             Nav::Pop => this.back(cx),
             Nav::SetTheme(dark) => this.set_theme(*dark, cx),
+            Nav::OpenPostMenu(ev, at) => {
+                this.post_menu = Some(PostMenu {
+                    ev: (**ev).clone(),
+                    at: *at,
+                    delete_armed: false,
+                });
+                cx.notify();
+            }
         })
         .detach();
     }
@@ -1523,6 +1550,11 @@ impl Shell {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
+        // The post menu is the topmost layer: Esc closes it first.
+        if self.post_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         // An overlay owns the back door while it's up: the reply and zap
         // sheets close first (their Nav::Pop and the Esc key both land
         // here), the pane underneath never notices.
@@ -2286,6 +2318,10 @@ impl Render for Shell {
             .when_some(self.reply_overlay.clone(), |d, sheet| {
                 d.child(card_overlay("reply", sheet, 560., Some(560.), cx))
             })
+            .when(self.notice.is_some(), |d| d.child(self.notice_toast()))
+            .when(self.post_menu.is_some(), |d| {
+                d.child(self.post_menu_layer(cx))
+            })
     }
 }
 
@@ -2848,6 +2884,224 @@ impl Shell {
 
     /// One me-menu row: text only (the + menu carries the icon duty; the
     /// user's own surfaces need no second glyph language).
+    /// The post menu (D146): a catcher that closes it on any outside
+    /// click, and the card at the click, kept inside the window.
+    fn post_menu_layer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = self.post_menu.as_ref() else {
+            return div().into_any_element();
+        };
+        let own = self.me == Some(menu.ev.pubkey);
+        let actions = post_menu::items(
+            own,
+            satori_core::filter::is_thread_muted(&menu.ev),
+            self.core.is_pinned(&menu.ev.id),
+        );
+        let catcher = div()
+            .id("post-menu-catcher")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|shell, _, _, cx| {
+                    shell.post_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(|shell, _, _, cx| {
+                shell.post_menu = None;
+                cx.notify();
+            }));
+        let mut card = div()
+            .occlude()
+            .w(px(200.0))
+            .rounded(px(theme::R_INPUT))
+            .border_1()
+            .border_color(rgb(theme::hairline()))
+            .bg(rgb(theme::washi()))
+            .shadow_md()
+            .py(px(4.0));
+        for action in actions {
+            if action.destructive() {
+                card = card.child(
+                    div()
+                        .mt(px(4.0))
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(rgb(theme::hairline())),
+                );
+            }
+            let label = if action == post_menu::Action::Delete && menu.delete_armed {
+                "Really delete?"
+            } else {
+                action.label()
+            };
+            let color = if action.destructive() {
+                theme::vermilion()
+            } else {
+                theme::ink()
+            };
+            card = card.child(Self::me_row(
+                label,
+                action.label(),
+                color,
+                cx.listener(move |shell, _, _, cx| shell.post_menu_pick(action, cx)),
+            ));
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .child(catcher)
+            .child(deferred(
+                anchored()
+                    .position(menu.at)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(card),
+            ))
+            .into_any_element()
+    }
+
+    /// Carry out a post menu pick. Copies are instant; mutes, pins and
+    /// deletes publish, and say so if they fail.
+    fn post_menu_pick(&mut self, action: post_menu::Action, cx: &mut Context<Self>) {
+        use post_menu::Action;
+        let Some(menu) = self.post_menu.as_mut() else {
+            return;
+        };
+        if action == Action::Delete && !menu.delete_armed {
+            menu.delete_armed = true;
+            cx.notify();
+            return;
+        }
+        let ev = menu.ev.clone();
+        self.post_menu = None;
+        let copy = |text: String, cx: &mut Context<Self>| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        };
+        let rx = match action {
+            Action::CopyText => {
+                copy(ev.content.clone(), cx);
+                self.show_notice("Copied text", cx);
+                None
+            }
+            Action::CopyId => {
+                copy(satori_core::nip::nip19::entity(&ev), cx);
+                self.show_notice("Copied post ID", cx);
+                None
+            }
+            Action::CopyLink => {
+                copy(satori_core::nip::nip19::uri(&ev), cx);
+                self.show_notice("Copied link", cx);
+                None
+            }
+            Action::CopyJson => {
+                copy(ev.as_json(), cx);
+                self.show_notice("Copied JSON", cx);
+                None
+            }
+            Action::MuteThread | Action::UnmuteThread => {
+                let mute = action == Action::MuteThread;
+                self.show_notice(
+                    if mute {
+                        "Thread muted. Its posts are hidden."
+                    } else {
+                        "Thread unmuted."
+                    },
+                    cx,
+                );
+                Some(self.core.set_mute_rule(
+                    satori_core::manager::MuteRule::Thread,
+                    satori_core::filter::thread_key(&ev),
+                    mute,
+                ))
+            }
+            Action::MuteAuthor => {
+                self.show_notice("Author muted. Unmute them from their profile.", cx);
+                Some(self.core.set_muted(ev.pubkey, true))
+            }
+            Action::Pin | Action::Unpin => {
+                let pin = action == Action::Pin;
+                self.show_notice(
+                    if pin {
+                        "Pinned to your profile."
+                    } else {
+                        "Unpinned from your profile."
+                    },
+                    cx,
+                );
+                Some(self.core.set_pinned(&ev, pin))
+            }
+            Action::Delete => {
+                self.show_notice("Post deleted. Your relays were asked to remove it.", cx);
+                Some(self.core.delete(&ev))
+            }
+        };
+        // A mute or delete changes which rows show and how tall they are.
+        cx.set_global(theme::TextSignal);
+        cx.notify();
+        let Some(mut rx) = rx else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Some(pv) = rx.recv().await {
+                if let PublishEvent::Failed { error, .. } = pv {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.show_notice(&format!("That didn't go through: {error}"), cx);
+                        cx.set_global(theme::TextSignal);
+                    });
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Show a one-line confirmation for [`NOTICE_FOR`].
+    fn show_notice(&mut self, text: &str, cx: &mut Context<Self>) {
+        let at = std::time::Instant::now();
+        self.notice = Some((text.to_string(), at));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_FOR).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.notice.as_ref().is_some_and(|(_, t)| *t == at) {
+                    shell.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The confirmation line, bottom-center like the undo toast (which
+    /// takes the spot while it's up).
+    fn notice_toast(&self) -> impl IntoElement {
+        let text = self
+            .notice
+            .as_ref()
+            .map(|(t, _)| t.clone())
+            .unwrap_or_default();
+        div()
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(if self.hold.is_some() { 60. } else { 16. }))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .rounded(px(theme::R_EMBED))
+                    .border_1()
+                    .border_color(rgb(theme::hairline()))
+                    .bg(rgb(theme::panel()))
+                    .px_4()
+                    .py_2()
+                    .text_size(px(theme::T_UI))
+                    .text_color(rgb(theme::ink()))
+                    .child(text),
+            )
+    }
+
     fn me_row(
         label: &'static str,
         id: &'static str,

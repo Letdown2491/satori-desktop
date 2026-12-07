@@ -36,7 +36,7 @@ pub fn empty(line: &str, whisper: Option<&str>) -> AnyElement {
         .child(div().text_size(px(theme::T_UI)).child(line.to_string()))
         .children(whisper.map(|w| {
             div()
-                .font_family(theme::serif())
+                .font_family(theme::sans())
                 .text_size(px(17.0))
                 .mt_2()
                 .child(w.to_string())

@@ -557,6 +557,8 @@ pub enum MuteRule {
     Word,
     /// A `t` entry: a hashtag.
     Hashtag,
+    /// An `e` entry: a thread, by its root event's id (filter::thread_key).
+    Thread,
 }
 
 /// What the write path reports back.
@@ -1001,6 +1003,9 @@ pub struct Core {
     /// Own reposts (NIP-18 kind 6/16) — same shape as own_liked.
     own_reposted: Mutex<HashSet<EventId>>,
     own_bookmarked: Mutex<HashSet<EventId>>,
+    /// Own pinned posts (NIP-51 kind 10001), in list order: oldest pin
+    /// first, as the list keeps them.
+    own_pinned: Mutex<Vec<EventId>>,
     /// The signed-in account's drafts, mirrored to disk (D127).
     own_drafts: Mutex<drafts::DraftStash>,
     /// One draft sync at a time (D125), so a slow signer can't reorder
@@ -1125,6 +1130,7 @@ impl Core {
             own_liked: Mutex::new(HashSet::new()),
             own_reposted: Mutex::new(HashSet::new()),
             own_bookmarked: Mutex::new(HashSet::new()),
+            own_pinned: Mutex::new(Vec::new()),
             own_drafts: Mutex::new(drafts::DraftStash::default()),
             draft_sync: tokio::sync::Mutex::new(()),
             draft_disk: Mutex::new(()),
@@ -1180,8 +1186,10 @@ impl Core {
                 if let Some(p) = pool {
                     // The own bookmark set survives the sweep — the
                     // Bookmarks tab renders exactly these notes (v1.2).
-                    let protect: std::collections::HashSet<EventId> =
+                    let mut protect: std::collections::HashSet<EventId> =
                         this.own_bookmarked.lock().clone();
+                    // Pinned posts show on the profile: keep them too.
+                    protect.extend(this.own_pinned.lock().iter().copied());
                     match p.store.prune(&protect).await {
                         Ok(0) => {}
                         Ok(n) => eprintln!("[core] store prune: {n} event(s) past retention"),
@@ -1380,6 +1388,7 @@ impl Core {
         self.own_liked.lock().clear();
         self.own_reposted.lock().clear();
         self.own_bookmarked.lock().clear();
+        self.own_pinned.lock().clear();
         // Drafts no relay has yet must be on disk before they're forgotten.
         self.flush_drafts();
         self.own_drafts.lock().reset();
@@ -1753,6 +1762,11 @@ impl Core {
         self.own_bookmarked.lock().contains(event_id)
     }
 
+    /// Is this one of your pinned posts (NIP-51 kind 10001)?
+    pub fn is_pinned(&self, event_id: &EventId) -> bool {
+        self.own_pinned.lock().contains(event_id)
+    }
+
     /// Fetch a JSON document (oEmbed previews) through the guarded pipeline.
     pub fn fetch_json(
         self: &Arc<Self>,
@@ -1935,7 +1949,8 @@ fn parse_list_entries(plain: &str) -> Vec<Vec<String>> {
 
 /// A kind:10000's muted words and hashtags: the private (decrypted)
 /// entries plus the public tags, in that order (D110).
-fn mute_list_rules(private: &[Vec<String>], ev: &Event) -> (Vec<String>, Vec<String>) {
+/// The mute list's content rules: (words, hashtags, threads).
+fn mute_list_rules(private: &[Vec<String>], ev: &Event) -> (Vec<String>, Vec<String>, Vec<String>) {
     let public = |letter: &str| -> Vec<String> {
         ev.tags
             .iter()
@@ -1947,7 +1962,15 @@ fn mute_list_rules(private: &[Vec<String>], ev: &Event) -> (Vec<String>, Vec<Str
     words.extend(public("word"));
     let mut hashtags: Vec<String> = list_values(private, "t").map(str::to_string).collect();
     hashtags.extend(public("t"));
-    (words, hashtags)
+    let mut threads: Vec<String> = list_values(private, "e").map(str::to_string).collect();
+    threads.extend(public("e"));
+    (words, hashtags, threads)
+}
+
+/// A pinned list's (kind 10001) post ids, in list order, without repeats.
+fn pinned_ids(ev: &Event) -> Vec<EventId> {
+    let mut seen = HashSet::new();
+    ev.tags.event_ids().filter(|id| seen.insert(*id)).collect()
 }
 
 /// The values of one entry kind (`"p"` keys, `"e"` ids).
@@ -3191,6 +3214,33 @@ mod tests {
             vec!["aa", "bb"]
         );
         assert!(parse_list_entries("not json").is_empty());
+    }
+
+    /// A pinned list reads in list order, repeats dropped, other tags
+    /// ignored.
+    #[test]
+    fn pinned_ids_keep_list_order() {
+        let keys = Keys::generate();
+        let ids: Vec<EventId> = (0..3)
+            .map(|i| EventId::from_byte_array([i as u8 + 1; 32]))
+            .collect();
+        let tags = vec![
+            Tag::event(ids[2]),
+            Tag::custom("t", ["pins"]),
+            Tag::event(ids[0]),
+            Tag::event(ids[2]),
+            Tag::event(ids[1]),
+        ];
+        let ev = keys
+            .sign_event(UnsignedEvent::new(
+                keys.public_key(),
+                Timestamp::from(1),
+                Kind::Custom(10001),
+                tags,
+                "",
+            ))
+            .unwrap();
+        assert_eq!(pinned_ids(&ev), vec![ids[2], ids[0], ids[1]]);
     }
 
     #[test]

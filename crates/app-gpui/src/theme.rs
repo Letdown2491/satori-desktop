@@ -29,11 +29,11 @@ pub const DARK: Palette = Palette {
     panel: 0x1e1c16,
     hairline: 0x322e25,
     ink: 0xe9e3d6,
-    muted: 0x8b8275,
+    muted: 0x8c8376,
     vermilion: 0xdf6a4f,
     ok: 0x8a9a7b,
     warn: 0xcfa14e,
-    err: 0xd9543a,
+    err: 0xdc5c43,
     live: 0x4caf6a,
 };
 
@@ -43,7 +43,7 @@ pub const LIGHT: Palette = Palette {
     panel: 0xd9cfb5,
     hairline: 0xc9bd9f,
     ink: 0x191714,
-    muted: 0x6e695f,
+    muted: 0x5c574e,
     vermilion: 0xb23a26,
     ok: 0x6f7d5e,
     warn: 0x9a7320,
@@ -149,11 +149,13 @@ pub const S7: f32 = 32.0;
 pub const T_BODY: f32 = 14.0; // note bodies
 pub const T_UI: f32 = 13.0; // timestamps, meta rows, list secondary
 pub const T_SMALL: f32 = 12.0; // whispers, glyph labels, badges
-#[allow(dead_code)]
-pub const T_READER: f32 = 15.0; // reader/article body ONLY (spec rollout step 5)
+pub const T_READER: f32 = 15.0; // post bodies (the word flow), replies, the composer
+pub const T_OPENED: f32 = 18.0; // the post opened in a thread (docs/design.md, Type: 1.19 of body)
+pub const T_ARTICLE: f32 = 16.0; // article bodies (docs/design.md, Type: 1.06 of body)
+pub const T_NAME: f32 = 14.0; // author names, SemiBold (docs/design.md, Type: 0.94 of body)
 
 // §text — the text face and size are user prefs (D123: Settings,
-// General, Text). A chosen face applies everywhere (`serif()` and
+// General, Text). A chosen face applies everywhere (`title_serif()` and
 // `sans()`). The size applies to the reading text only: note bodies,
 // replies, articles, the composer (T_BODY, T_READER). UI chrome sizes
 // (T_UI, T_SMALL) stay fixed, so the layout's fixed-height rows never
@@ -164,7 +166,7 @@ static TEXT_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// The text size choices, in percent of the default (the pill row's order).
 pub const TEXT_SCALES: [u32; 5] = [90, 100, 110, 125, 150];
 
-/// Set the reading face (`None` = the default serif, [`SERIF`]).
+/// Set the text face (`None` = the bundled defaults, [`SANS`] and [`SERIF`]).
 pub fn set_text_font(family: Option<String>) {
     if let Ok(mut g) = TEXT_FONT.write() {
         *g = family.filter(|f| !f.trim().is_empty()).map(Into::into);
@@ -180,18 +182,14 @@ pub fn text_scale() -> u32 {
     TEXT_SCALE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The reading face: the user's choice, else the default serif.
-pub fn serif() -> gpui::SharedString {
-    TEXT_FONT
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or(gpui::SharedString::new_static(SERIF))
+/// The article title face: the user's chosen font, else Source Serif 4.
+/// Only article titles use it; everything else is [`sans`].
+pub fn title_serif() -> gpui::SharedString {
+    text_font().unwrap_or(gpui::SharedString::new_static(SERIF))
 }
 
-/// The interface face: the user's chosen font, else the default sans.
-/// The default is a pairing (C059 to read, Adwaita Sans around it); a
-/// chosen font replaces both (D123).
+/// The face for everything but article titles: the user's chosen font,
+/// else Inter. A chosen font replaces both faces (D123).
 pub fn sans() -> gpui::SharedString {
     text_font().unwrap_or(gpui::SharedString::new_static(SANS))
 }
@@ -210,9 +208,19 @@ pub fn t_body() -> f32 {
     scaled(T_BODY)
 }
 
-/// Article body size, after the user's text scale.
+/// Post body size, after the user's text scale.
 pub fn t_reader() -> f32 {
     scaled(T_READER)
+}
+
+/// The opened post's size, after the user's text scale.
+pub fn t_opened() -> f32 {
+    scaled(T_OPENED)
+}
+
+/// Article body size, after the user's text scale.
+pub fn t_article() -> f32 {
+    scaled(T_ARTICLE)
 }
 
 // §1.4 — the radii ladder (DESIGN.md §5.1, reconciled for the no-card-box
@@ -221,8 +229,7 @@ pub fn t_reader() -> f32 {
 pub const R_EMBED: f32 = 6.0; // quote embeds, code chips
 #[allow(dead_code)]
 pub const R_INPUT: f32 = 8.0; // text inputs, buttons, suggestion popovers
-#[allow(dead_code)]
-pub const R_MEDIA: f32 = 10.0; // images, video tiles, lightbox thumbs
+pub const R_MEDIA: f32 = 12.0; // images, video tiles, lightbox thumbs (docs/design.md: media corners 12 in both apps)
 
 /// The gpui-global that carries a theme change to every observing view —
 /// `select` is the source of truth (helpers without a `cx` read it
@@ -254,19 +261,15 @@ pub fn watch<V: 'static>(cx: &mut gpui::Context<V>) {
         .detach();
 }
 
-// §fonts — host fontconfig fallbacks until the bundled OFL serif (D9) is
-// embedded and registered via `cx.text_system().add_fonts`. A missing family
-// fails silently to a default — check rendering after font changes.
-// Crispness pass (owner report: text reads soft): gpui's Linux rasterizer
-// (cosmic-text/swash) is unhinted grayscale-only — softer than the
-// hinting + subpixel AA GTK apps get — so the faces have to carry the
-// sharpness. Adwaita Sans: the GNOME UI face, Inter-derived, sturdier than
-// Cantarell at scale-1.0 sizes. C059: the Century Schoolbook clone — thick
-// hairlines and a big x-height, made for legibility (P052's Palatino
-// hairlines were what grayscale AA ate first; Nimbus Roman before that read
-// cramped at body sizes).
-pub const SANS: &str = "Adwaita Sans";
-pub const SERIF: &str = "C059";
+// §fonts — Inter for everything, and Source Serif 4 for article titles
+// (docs/design.md, Type; D138). Both are bundled (assets/fonts, SIL OFL
+// 1.1) and registered at startup by `register_fonts`, so text never
+// depends on what the host has installed. gpui's Linux rasterizer is
+// unhinted grayscale-only, and Inter was drawn for screens at UI sizes,
+// which is why it holds up there. A missing family fails silently to a
+// default, so check rendering after font changes.
+pub const SANS: &str = "Inter";
+pub const SERIF: &str = "Source Serif 4";
 pub const MONO: &str = "Noto Sans Mono";
 
 /// The color emoji face, set as the PRIMARY font on emoji runs (not as a
@@ -280,3 +283,28 @@ pub const MONO: &str = "Noto Sans Mono";
 /// `NotoColorEmoji`, the winner of fontdb's identical-family tie) and paints
 /// through gpui's color sprite path.
 pub const EMOJI: &str = "Noto Color Emoji";
+
+/// The bundled faces (assets/fonts). Compiled in, so every package format
+/// (Flatpak, deb, rpm, AppImage, a local install) has them with no
+/// install step.
+const BUNDLED_FONTS: [&[u8]; 6] = [
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Italic.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Inter-Bold.ttf"),
+    include_bytes!("../assets/fonts/SourceSerif4-Semibold.ttf"),
+];
+
+/// Register the bundled faces with gpui's text system. Call once at
+/// startup, before the first window. A failure is logged and the app
+/// carries on with the host's fonts.
+pub fn register_fonts(cx: &gpui::App) {
+    let fonts = BUNDLED_FONTS
+        .iter()
+        .map(|b| std::borrow::Cow::Borrowed(*b))
+        .collect();
+    if let Err(e) = cx.text_system().add_fonts(fonts) {
+        eprintln!("[satori-gpui] bundled fonts failed to register: {e}");
+    }
+}

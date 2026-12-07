@@ -13,6 +13,7 @@ pub mod nav;
 pub mod network;
 pub mod notifications;
 pub mod payto;
+pub mod post_menu;
 pub mod profile;
 pub mod quotes;
 pub mod reader;

@@ -55,7 +55,7 @@ Sizes are set as a body size per platform, with every role a fixed ratio of it. 
 - **Large text:** Android adds 2sp to every role. Desktop's text size setting scales the reading roles (body, opened post, quotes, articles) and leaves interface sizes fixed, so fixed-height rows never clip. Both are kept.
 - **The serif accent:** desktop sets the parent's line in a reply, and a few quiet labels, in serif italic. Android uses Inter there. Both use Inter italic, since one serif face is enough.
 
-**Changes.** Desktop: bundle Inter and Source Serif 4 and make them the defaults (replacing Adwaita Sans and C059), body 14 to 15, reader 15 to 16, opened post and author sizes as above, the reply line in Inter italic. Android: 11sp labels to 12sp.
+**Changes.** Desktop: bundle Inter and Source Serif 4 and make them the defaults (replacing Adwaita Sans and C059), post bodies stay at 15 (they already were), article bodies 15 to 16, the opened post 18, author names 13 to 14, the reply line in Inter italic. Android: 11sp labels to 12sp.
 
 ## Words
 
@@ -104,8 +104,8 @@ Feeds show a long post up to about 12 lines, then fade into a "Show more" button
 
 Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set or a relay) with a source picker, and its **type** (All, Notes, Articles, Photos, Videos, Polls) with a filter. The types are desktop's Browse pages, so on desktop the filter and Browse lead to the same feeds, and #95 decides whether Browse stays.
 
-- **Android:** the header holds the side menu button, the type filter, the source picker and the network count, as today.
-- **Desktop:** the source picker's button is in the sidebar, at the top above Home, showing the current source's name. The type filter sits in the column's header. Every column has its own source and type. #95 is reworked around this.
+- **Android:** the header holds your avatar (D143), the type filter, the source picker and the network count.
+- **Desktop:** the source picker's button is in the sidebar, at the top above Home, showing the current source's name. The type filter sits in the column's header. Every column has its own source and type. This ships with #95 in 0.23, not in 0.17 (D145): desktop's feeds can't yet use Extended, a list or a hashtag set as a source, or filter any source by type, so it is feed work rather than a visual change.
 
 ### New posts
 
@@ -119,21 +119,24 @@ After scrolling a few screens down, an up-arrow button appears at the bottom rig
 
 Where both apps have an item, it has the same name, icon and place in the order.
 
+**Your menu** (D143): your avatar opens one menu with everything about you, in the same place in both apps, at the top left. It holds Profile, Bookmarks, Lists, Drafts, Wallet, Relays and Settings, with Settings last after a separator. Android adds Switch account. Search stays next to Home, because it finds things rather than being about you.
+
 | Item | Desktop | Android |
 |---|---|---|
-| Source picker | Sidebar, top | Home header |
+| Source picker | Sidebar, top (with #95) | Home header |
 | Home | Sidebar | Tab 1 |
 | Search | Sidebar | Tab 2 |
 | New post | Sidebar, bottom, vermilion | Tab 3, vermilion |
 | Notifications | Sidebar | Tab 4 |
 | Messages | Not in desktop (D138) | Tab 5 |
-| Browse (Articles, Photos, Videos, Polls) | Sidebar (hidden in columns mode, D131) | Side menu |
-| Profile, Bookmarks, Lists, Drafts, Wallet, Relays | Settings and menus | Side menu |
-| Settings | Sidebar, bottom | Side menu |
+| Browse (Articles, Photos, Videos, Polls) | Sidebar (hidden in columns mode, D131) | Side menu, until #95 decides |
+| Your menu (your avatar) | Sidebar, top | Home header, left, in place of the side menu button |
+| Profile, Bookmarks, Lists, Drafts, Wallet, Relays, Settings | Your menu | Your menu |
+| Switch account | Not in desktop (D138) | Your menu |
 
 Desktop's settings sections follow the side menu's groups and names: **Account** (profile, keys, signer), **Feed** (content, filters, muted), **Relays**, **Wallet**, **Appearance** (theme, text), **Privacy**, **About**. Each app leaves out the groups it has no features for.
 
-**Changes.** Desktop: source picker in the sidebar, New post at the bottom, settings regrouped. Android: none.
+**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar replaces the side menu button in the Home header and opens your menu. The source picker in desktop's sidebar comes later, with #95 (D145).
 
 ## Threads
 
