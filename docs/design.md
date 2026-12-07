@@ -6,6 +6,25 @@ Neither app is the reference. Each decision below comes from how both apps look,
 
 Each section ends with what changes. Desktop changes ship in 0.17 (#127) unless another issue is named, and Android's in 1.6.0 (satori-android#61).
 
+## Releases
+
+Desktop and Android release in pairs until both apps look, feel and work much the same (D154). Each pair shares a theme and ships the same shared changes, ideally within about a week. Platform-only work rides along with whichever pair fits and never holds the other app back. Android may ship a change early when it is catching up to this design; when both apps change, the pair ships it together. Each app keeps its own version numbers, and each milestone names its partner.
+
+| Theme | Desktop | Android |
+|---|---|---|
+| Keep your place | 0.18 | 1.7.0 |
+| Conversations | 0.19 | 1.8.0 |
+| Photos and video | 0.20 | 1.9.0 |
+| Reliable relays | 0.21 | 1.10.0 |
+| Relay controls and people search | 0.22 | 1.11.0 |
+| Choose what you see | 0.23 | 1.12.0 |
+| Recipes and Apps | 0.24 | 1.13.0 |
+| New user setup | 0.25 | 1.14.0 |
+| Ready for 1.0 | 0.26 | 1.15.0 |
+| Release candidate | 1.0 | Decided later |
+
+**Shared:** everything both apps have works and reads the same. **Platform-only, on purpose:** Android's direct messages, group chats, several accounts, anonymous mode, Tor, live streams and proof of work mining (D126, D138, D149); desktop's columns (D131), and Browse until #95 decides whether Android gets it.
+
 ## Colors
 
 Both apps use the sumi-e palette: ink on washi paper, with vermilion for moments that matter (a like, a zap, a destructive action). Desktop's tokens are in `crates/app-gpui/src/theme.rs`, Android's in `ui/theme/SatoriPalette.kt`.
@@ -138,7 +157,7 @@ Where both apps have an item, it has the same name, icon and place in the order.
 
 Desktop's settings sections follow the side menu's groups and names: **Account** (profile, keys, signer), **Feed** (content, filters, muted), **Relays**, **Wallet**, **Appearance** (theme, text), **Privacy**, **About**. Each app leaves out the groups it has no features for.
 
-**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Logout. Android's other settings moved to a Settings screen grouped as above. The source picker in desktop's sidebar comes in 0.18 (D152).
+**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Sign out. Android's other settings moved to a Settings screen grouped as above. The source picker in desktop's sidebar comes in 0.18 (D152).
 
 ## Threads
 
