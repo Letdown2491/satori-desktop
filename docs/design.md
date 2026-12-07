@@ -131,14 +131,14 @@ Where both apps have an item, it has the same name, icon and place in the order.
 | New post | Sidebar, bottom, vermilion | Tab 3, vermilion |
 | Notifications | Sidebar | Tab 4 |
 | Messages | Not in desktop (D138) | Tab 5 |
-| Browse (Articles, Photos, Videos, Polls) | Sidebar (hidden in columns mode, D131) | Side menu, until #95 decides |
+| Browse (Articles, Photos, Videos, Polls) | Sidebar (hidden in columns mode, D131) | Not in Android yet; #95 decides whether it comes |
 | Your menu (your avatar) | Sidebar, top | Home header, left, in place of the side menu button |
 | Profile, Bookmarks, Lists, Drafts, Wallet, Relays, Settings | Your menu | Your menu |
 | Switch account | Not in desktop (D138) | Your menu |
 
 Desktop's settings sections follow the side menu's groups and names: **Account** (profile, keys, signer), **Feed** (content, filters, muted), **Relays**, **Wallet**, **Appearance** (theme, text), **Privacy**, **About**. Each app leaves out the groups it has no features for.
 
-**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar replaces the side menu button in the Home header and opens your menu. The source picker in desktop's sidebar comes later, with #95 (D145).
+**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Logout. Android's other settings moved to a Settings screen grouped as above. The source picker in desktop's sidebar comes later, with #95 (D145).
 
 ## Threads
 
