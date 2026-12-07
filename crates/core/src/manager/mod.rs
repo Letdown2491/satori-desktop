@@ -682,6 +682,26 @@ impl Active {
     }
 }
 
+/// One of your reactions: what it says and its id (D151).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnReaction {
+    pub content: String,
+    pub id: EventId,
+}
+
+/// A reaction's post: its last `e` tag (NIP-25).
+pub(crate) fn reaction_target(reaction: &Event) -> Option<EventId> {
+    reaction.tags.event_ids().last()
+}
+
+/// A reaction's content as Satori compares it: an empty one is a like.
+pub fn reaction_content(content: &str) -> String {
+    match content.trim() {
+        "" => "+".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// A rendered-ready feed page: notes plus resolved profiles.
 #[derive(Debug, Clone)]
 pub struct FeedPage {
@@ -1003,6 +1023,9 @@ pub struct Core {
     preopen: Mutex<Option<crate::store::Store>>,
     /// Own reactions: target event id (hex) → engaged.
     own_liked: Mutex<HashSet<EventId>>,
+    /// Which reactions you sent to each post, and their ids (D151), so
+    /// the button shows your emoji and a reaction can be taken back.
+    own_reactions: Mutex<HashMap<EventId, Vec<OwnReaction>>>,
     /// Own reposts (NIP-18 kind 6/16) — same shape as own_liked.
     own_reposted: Mutex<HashSet<EventId>>,
     own_bookmarked: Mutex<HashSet<EventId>>,
@@ -1132,6 +1155,7 @@ impl Core {
             pool: Mutex::new(None),
             preopen: Mutex::new(None),
             own_liked: Mutex::new(HashSet::new()),
+            own_reactions: Mutex::new(HashMap::new()),
             own_reposted: Mutex::new(HashSet::new()),
             own_bookmarked: Mutex::new(HashSet::new()),
             own_pinned: Mutex::new(Vec::new()),
@@ -1390,6 +1414,7 @@ impl Core {
         let w = Arc::clone(&self.wallet);
         self.rt.spawn(async move { w.disconnect().await });
         self.own_liked.lock().clear();
+        self.own_reactions.lock().clear();
         self.own_reposted.lock().clear();
         self.own_bookmarked.lock().clear();
         self.own_pinned.lock().clear();
@@ -1752,6 +1777,31 @@ impl Core {
     /// glyphs still read engaged).
     pub fn liked_set(&self) -> HashSet<EventId> {
         self.own_liked.lock().clone()
+    }
+
+    /// The reactions you sent, by post: `+` for a plain like (D151).
+    pub fn my_reactions(&self) -> HashMap<EventId, Vec<String>> {
+        self.own_reactions
+            .lock()
+            .iter()
+            .map(|(id, rs)| (*id, rs.iter().map(|r| r.content.clone()).collect()))
+            .collect()
+    }
+
+    /// Remember one of your reactions (its post, emoji and id).
+    pub(crate) fn note_own_reaction(&self, reaction: &Event) {
+        let Some(target) = reaction_target(reaction) else {
+            return;
+        };
+        self.own_liked.lock().insert(target);
+        let mut all = self.own_reactions.lock();
+        let list = all.entry(target).or_default();
+        if !list.iter().any(|r| r.id == reaction.id) {
+            list.push(OwnReaction {
+                content: reaction_content(&reaction.content),
+                id: reaction.id,
+            });
+        }
     }
 
     pub fn bookmarked_set(&self) -> HashSet<EventId> {
@@ -3710,5 +3760,24 @@ mod tests {
             crate::relay_latency::is_read_dead(&url),
             "a real refusal was not stamped read-dead — the routing waste guard is broken"
         );
+    }
+}
+
+#[cfg(test)]
+mod reaction_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_reaction_is_a_like_and_the_target_is_the_last_e() {
+        assert_eq!(reaction_content(""), "+");
+        assert_eq!(reaction_content(" 🚀 "), "🚀");
+        let keys = Keys::generate();
+        let root = EventId::from_byte_array([1; 32]);
+        let post = EventId::from_byte_array([2; 32]);
+        let reaction = EventBuilder::new(Kind::Reaction, "+")
+            .tags([Tag::event(root), Tag::event(post)])
+            .finalize(&keys)
+            .expect("signs");
+        assert_eq!(reaction_target(&reaction), Some(post));
     }
 }

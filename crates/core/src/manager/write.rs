@@ -963,11 +963,10 @@ impl Core {
         });
     }
 
-    /// Like (NIP-25). No undo window on reactions.
-    /// React to `target` (NIP-25 kind:7). `content` is the reaction body:
-    /// `"+"` (the heart) or one of the row picker's positive unicode
-    /// glyphs. Negative reactions stay unsent, unshown, unnotified —
-    /// the house posture, deliberately kept.
+    /// React to `target` (NIP-25 kind:7). No undo window on reactions.
+    /// `content` is the reaction body: `"+"` for a like, or one of the
+    /// popup's emoji, which since D151 are Android's set, 👎 included.
+    /// A bare `-` dislike is still never sent.
     pub fn react(self: &Arc<Self>, target: &Event, content: &str) -> PublishRx {
         let core = Arc::clone(self);
         let target = target.clone();
@@ -986,7 +985,65 @@ impl Core {
                 );
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await?;
-                let _ = core.with_session(active, |_| core.own_liked.lock().insert(target.id));
+                let _ = core.with_session(active, |_| core.note_own_reaction(&signed));
+                Ok(())
+            })
+        })
+    }
+
+    /// Take back your `content` reaction to `target` (D151): one NIP-09
+    /// deletion naming each of your reactions with that content, as
+    /// Android does. Fails if you have none.
+    pub fn unreact(self: &Arc<Self>, target: EventId, content: &str) -> PublishRx {
+        let core = Arc::clone(self);
+        let content = reaction_content(content);
+        self.publish_task(move |active, tx| {
+            Box::pin(async move {
+                let ids: Vec<EventId> = core
+                    .own_reactions
+                    .lock()
+                    .get(&target)
+                    .map(|rs| {
+                        rs.iter()
+                            .filter(|r| r.content == content)
+                            .map(|r| r.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    return Err(crate::error::LoginError::Other(
+                        "There's no reaction of yours to take back.".into(),
+                    ));
+                }
+                let mut tags: Vec<Tag> = ids.iter().map(|id| Tag::event(*id)).collect();
+                tags.push(Tag::custom("k", ["7"]));
+                let unsigned = UnsignedEvent::new(
+                    active.me(),
+                    Timestamp::now(),
+                    Kind::EventDeletion,
+                    tags,
+                    "",
+                );
+                let signed = active.sign_report(unsigned).await?;
+                Self::commit(active, &signed, tx).await?;
+                deletions::record(&signed, true);
+                for id in &ids {
+                    let _ = active.pool.store.delete_event(*id).await;
+                }
+                let _ = core.with_session(active, |_| {
+                    let mut all = core.own_reactions.lock();
+                    let empty = match all.get_mut(&target) {
+                        Some(rs) => {
+                            rs.retain(|r| !ids.contains(&r.id));
+                            rs.is_empty()
+                        }
+                        None => true,
+                    };
+                    if empty {
+                        all.remove(&target);
+                        core.own_liked.lock().remove(&target);
+                    }
+                });
                 Ok(())
             })
         })

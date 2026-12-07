@@ -194,11 +194,7 @@ impl Core {
                                         ;
                                     if let Some(target) = target {
                                         match u16::from(event.kind) {
-                                            7 => {
-                                                this.own_liked
-                                                    .lock()
-                                                    .insert(target);
-                                            }
+                                            7 => this.note_own_reaction(&event),
                                             6 | 16 => {
                                                 this.own_reposted
                                                     .lock()

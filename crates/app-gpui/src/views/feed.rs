@@ -1391,14 +1391,8 @@ impl quotes::Host for Feed {
 }
 
 impl actions::ActionHost for Feed {
-    fn toggle_like(&mut self, ev: &Event, cx: &mut Context<Self>) {
-        engagement::toggle_like(self, ev, cx)
-    }
-    fn toggle_reaction_picker(&mut self, id: EventId, cx: &mut Context<Self>) {
-        engagement::toggle_reaction_picker(self, id, cx)
-    }
-    fn react_with(&mut self, ev: &Event, content: &str, cx: &mut Context<Self>) {
-        engagement::react_with(self, ev, content, cx)
+    fn toggle_reaction(&mut self, ev: &Event, content: &str, cx: &mut Context<Self>) {
+        engagement::toggle_reaction(self, ev, content, cx)
     }
     fn toggle_repost(&mut self, ev: &Event, cx: &mut Context<Self>) {
         engagement::toggle_repost(self, ev, cx)
@@ -1570,7 +1564,7 @@ fn note_card(
                 zapped,
                 zapping,
                 wallet_ready: eng.wallet_ready,
-                picker_open: eng.reaction_picker == Some(id),
+                mine: eng.mine(&id),
                 replies,
                 reduced_motion,
             },
@@ -2048,7 +2042,7 @@ fn repost_card(
                         zapped,
                         zapping,
                         wallet_ready: eng.wallet_ready,
-                        picker_open: eng.reaction_picker == Some(inner_id),
+                        mine: eng.mine(&inner_id),
                         replies,
                         reduced_motion,
                     },

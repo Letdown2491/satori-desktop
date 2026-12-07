@@ -83,7 +83,8 @@ Avatar, name, NIP-05 or short key, and time, then a ⋮ button at the end. The m
 
 Five buttons in this order: **reply, react, zap, repost, add to list**. Repost opens a small menu with Repost (or Undo repost) and Quote. Only the reply count shows next to its button (satori-android#38). Other counts are behind the chevron at the end, which opens the reactions, zaps and reposts list.
 
-- **Desktop** keeps its shortcuts: hold or right-click zap for the amount sheet, right-click react for the quick reactions.
+- **React** works the same in both apps: a click or tap opens the reactions (the same 17 by default), and picking yours again takes it back. A long-press on Android, or a right-click on desktop, likes straight away. The button shows the reaction you sent.
+- **Desktop** keeps its zap shortcut: hold or right-click zap for the amount sheet.
 - **Android** keeps long-press for the same things.
 
 **Changes.** Desktop: merge repost and quote into one button with a menu, hide counts other than replies, add the chevron (D147), and turn the bookmark into Add to list (D148). Android: none beyond the menu wording.

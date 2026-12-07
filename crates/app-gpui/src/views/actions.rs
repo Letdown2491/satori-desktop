@@ -1,4 +1,4 @@
-//! The action row: reply · like · zap · repost (with Quote in its menu) · bookmark.
+//! The action row: reply · react · zap · repost (with Quote in its menu) · bookmark.
 //!
 //! TODO(port): src/render/actions.ts (and the GTK note_card's action row) —
 //! the timeline's row, extracted (#16) so the thread pane's notes wear the
@@ -155,19 +155,16 @@ fn repost_menu_row(
 /// What the row's toggles DO on their host. The host owns the optimistic
 /// mirrors and the core publishes; the row only calls.
 pub trait ActionHost: super::engagement::Host {
-    fn toggle_like(&mut self, ev: &Event, cx: &mut Context<Self>);
-    /// The heart's right-click: open/close the row's reaction quick-set.
-    fn toggle_reaction_picker(&mut self, id: EventId, cx: &mut Context<Self>);
-    /// A picked quick-set reaction (positive unicode glyphs; the heart
-    /// stays the plain click).
-    fn react_with(&mut self, ev: &Event, content: &str, cx: &mut Context<Self>);
+    /// React with `content` (`+` is a like), or take it back if you
+    /// already sent it (D151).
+    fn toggle_reaction(&mut self, ev: &Event, content: &str, cx: &mut Context<Self>);
     fn toggle_repost(&mut self, ev: &Event, cx: &mut Context<Self>);
     fn toggle_bookmark(&mut self, ev: &Event, cx: &mut Context<Self>);
     fn zap_tap(&mut self, ev: &Event, cx: &mut Context<Self>);
 }
 
 /// The glyph states at paint time (the host's mirrors, snapshotted per row).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ActionState {
     pub liked: bool,
     pub reposted: bool,
@@ -179,24 +176,44 @@ pub struct ActionState {
     pub wallet_ready: bool,
     /// Comment/reply count for the bubble (0 = bare glyph).
     pub replies: usize,
-    /// The reaction quick-set is open on this row (the heart's
-    /// right-click).
-    pub picker_open: bool,
+    /// Your reactions to this post, oldest first (`+` for a like).
+    pub mine: Vec<String>,
     pub reduced_motion: bool,
 }
 
-/// The reaction quick-set (the heart's right-click): fixed, positive —
-/// the house posture never sends a negative reaction, and the heart
-/// itself stays the plain click's default. Content `"+"` = the heart
-/// (NIP-25's like marker, what every compatible client already counts);
-/// the rest ride as their unicode body.
-const QUICKSET: &[(&str, &str)] = &[
+/// The reaction popup's choices: Android's default set, in its order
+/// (D151), so both apps offer the same. A label for screen readers each.
+pub(crate) const REACTIONS: &[(&str, &str)] = &[
+    ("🧡", "orange heart"),
     ("👍", "thumbs up"),
-    ("❤️", "heart"),
-    ("😂", "laugh"),
-    ("😮", "wow"),
-    ("😢", "sad"),
+    ("👎", "thumbs down"),
+    ("🤙", "call me"),
+    ("🚀", "rocket"),
+    ("🤗", "hug"),
+    ("😂", "laughing"),
+    ("😢", "crying"),
+    ("👨‍💻", "technologist"),
+    ("👀", "eyes"),
+    ("✅", "check mark"),
+    ("🤡", "clown"),
+    ("🐸", "frog"),
+    ("💀", "skull"),
+    ("⚡", "lightning"),
+    ("🙏", "folded hands"),
+    ("🍆", "eggplant"),
 ];
+
+/// A like as Android draws it: the heart, not an emoji.
+fn is_heart(content: &str) -> bool {
+    matches!(content, "+" | "❤" | "❤️")
+}
+
+/// What the react button shows: your first reaction's emoji, or `None`
+/// for the heart (no reaction, a like, or a custom emoji not drawn here).
+fn shown_reaction(mine: &[String]) -> Option<&str> {
+    let first = mine.first()?;
+    (!is_heart(first) && !first.starts_with(':')).then_some(first.as_str())
+}
 
 /// The row: body→actions at S3 (8px), glyph buttons with the hover wash.
 /// `key` seeds the element ids (the note id hex — unique per subtree).
@@ -214,7 +231,6 @@ pub(crate) fn action_row<H: ActionHost>(
     let ev_for_zap = ev.clone();
     let handle_reply = handle.clone();
     let handle_like = handle.clone();
-    let handle_picker = handle.clone();
     let handle_bookmark = handle.clone();
     let handle_repost = handle.clone();
     let handle_quote = handle.clone();
@@ -260,36 +276,117 @@ pub(crate) fn action_row<H: ActionHost>(
                         .child(st.replies.to_string())
                 })),
         )
-        .child(
-            div()
-                .id(SharedString::from(format!("like-{key}")))
-                .a11y_toggle("Like", st.liked)
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    let ev = ev_for_like.clone();
-                    handle_like.update(cx, |host, cx| host.toggle_like(&ev, cx));
-                })
-                // Right-click = the reaction quick-set (more than just the
-                // heart): the bolt's pattern, one pane-local strip.
-                .on_mouse_down(gpui::MouseButton::Right, {
-                    let id = ev.id;
-                    let handle_picker = handle_picker.clone();
-                    move |_, _, cx| {
-                        handle_picker.update(cx, |host, cx| host.toggle_reaction_picker(id, cx));
-                    }
-                })
-                .hover(|s| s.bg(theme::hover_wash()))
-                // The heart doubles as the quick-set's door; the click alone
-                // doesn't say so.
-                .tooltip(super::shell::tip(
-                    "React: click to like, right-click for more",
-                ))
-                .child(icons::heart_icon(if st.liked {
+        // React (D151, Android's model): a click opens the reactions,
+        // a right-click likes or takes the like back. The button shows
+        // your reaction.
+        .child({
+            let menu_key = format!("react-{key}");
+            let open = row_menu::is_open(&menu_key);
+            let liked = st.liked || !st.mine.is_empty();
+            let glyph = match shown_reaction(&st.mine) {
+                Some(emoji) => div()
+                    .text_size(px(15.0))
+                    .line_height(px(16.0))
+                    .font_family(theme::EMOJI)
+                    .child(emoji.to_string())
+                    .into_any_element(),
+                None => icons::heart_icon(if liked {
                     theme::vermilion()
                 } else {
                     theme::muted()
-                })),
-        )
+                })
+                .into_any_element(),
+            };
+            let mut button = div()
+                .id(SharedString::from(menu_key.clone()))
+                .a11y_button(if liked {
+                    "Reacted, change reaction"
+                } else {
+                    "React"
+                })
+                .cursor_pointer()
+                .on_click({
+                    let menu_key = menu_key.clone();
+                    let handle = handle_like.clone();
+                    move |_, _, cx| {
+                        row_menu::toggle(&menu_key);
+                        handle.update(cx, |_, cx| cx.notify());
+                    }
+                })
+                // Right-click likes, as Android's long-press does. It
+                // stops here, so the post's own menu doesn't open too.
+                .on_mouse_down(gpui::MouseButton::Right, {
+                    let ev = ev_for_like.clone();
+                    let handle = handle_like.clone();
+                    move |_, _, cx| {
+                        cx.stop_propagation();
+                        let ev = ev.clone();
+                        handle.update(cx, |host, cx| host.toggle_reaction(&ev, "+", cx));
+                    }
+                })
+                .hover(|s| s.bg(theme::hover_wash()))
+                .tooltip(super::shell::tip("React · right-click to like"))
+                .child(glyph);
+            if open {
+                let mut grid = div().w(px(6.0 * 36.0)).flex().flex_wrap();
+                for (emoji, label) in REACTIONS {
+                    let chosen = st.mine.iter().any(|m| m == emoji);
+                    let ev = ev.clone();
+                    let handle = handle.clone();
+                    let menu_key = menu_key.clone();
+                    grid = grid.child(
+                        div()
+                            .id(SharedString::from(format!("react-{key}-{label}")))
+                            .a11y_toggle(*label, chosen)
+                            .cursor_pointer()
+                            .size(px(36.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(theme::R_INPUT))
+                            .when(chosen, |d| d.bg(theme::hover_wash()))
+                            .hover(|s| s.bg(rgb(theme::hairline())))
+                            .on_click(move |_, _, cx| {
+                                row_menu::close(&menu_key);
+                                let ev = ev.clone();
+                                handle.update(cx, |host, cx| host.toggle_reaction(&ev, emoji, cx));
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(20.0))
+                                    // The color emoji face as the run's
+                                    // primary font (theme::EMOJI): through
+                                    // the UI face these paint monochrome.
+                                    .font_family(theme::EMOJI)
+                                    .child(*emoji),
+                            ),
+                    );
+                }
+                let card = div()
+                    .occlude()
+                    .rounded(px(theme::R_INPUT))
+                    .border_1()
+                    .border_color(rgb(theme::hairline()))
+                    .bg(rgb(theme::washi()))
+                    .shadow_md()
+                    .p(px(4.0))
+                    .on_mouse_down_out({
+                        let menu_key = menu_key.clone();
+                        let handle = handle_like.clone();
+                        move |_, _, cx| {
+                            row_menu::close_outside(&menu_key);
+                            handle.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .child(grid);
+                button = button.child(deferred(
+                    anchored()
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(div().mt(px(22.0)).child(card)),
+                ));
+            }
+            button
+        })
         // The bolt (NIP-57, D20): tap = 21 sats, no dialog; hold (~500ms)
         // or right-click = the amount sheet. States: dim (no wallet) /
         // muted (idle) / amber breathing (in flight) / vermilion (settled).
@@ -314,6 +411,8 @@ pub(crate) fn action_row<H: ActionHost>(
                     let ev = ev_for_zap.clone();
                     let handle = handle_zap.clone();
                     move |_, _, cx| {
+                        // Stops here, so the post's menu doesn't open too.
+                        cx.stop_propagation();
                         handle.update(cx, |_, cx| {
                             cx.emit(Nav::OpenZapSheet((*ev).clone()));
                         });
@@ -547,51 +646,12 @@ pub(crate) fn action_row<H: ActionHost>(
                 })
                 .child(icons::chevron_icon(details_open.is_some(), theme::muted())),
         );
-    // The quick-set strip (the heart's right-click): pane-local, beneath
-    // the row — no overlay sheet for a five-glyph choice. A pick closes
-    // it (react_with); a second right-click toggles it.
-    if st.picker_open {
-        let mut strip = div().flex().gap_3().items_center().mt_1();
-        for (glyph, label) in QUICKSET {
-            let ev = ev.clone();
-            let handle = handle.clone();
-            strip = strip.child(
-                div()
-                    .id(SharedString::from(format!("react-{key}-{label}")))
-                    .a11y_button(*label)
-                    .cursor_pointer()
-                    .px_1()
-                    .rounded(px(theme::R_EMBED))
-                    .hover(|s| s.bg(theme::hover_wash()))
-                    .on_click(move |_, _, cx| {
-                        let ev = ev.clone();
-                        let content = (*glyph).to_string();
-                        handle.update(cx, |host, cx| host.react_with(&ev, &content, cx));
-                    })
-                    .text_size(px(theme::t_body()))
-                    // The color emoji face as the run's primary font (see
-                    // theme::EMOJI): through the UI face these five paint
-                    // as DejaVu/Adwaita monochrome outlines.
-                    .font_family(theme::EMOJI)
-                    .tooltip(super::shell::tip(label))
-                    .child(*glyph),
-            );
-        }
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(row)
-            .child(strip)
-            .children(details_open)
-    } else {
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(row)
-            .children(details_open)
-    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(row)
+        .children(details_open)
 }
 
 /// The paint-time reduced-motion pref (desktop.rs's portal read; the same
@@ -602,7 +662,18 @@ pub(crate) fn reduced_motion(cx: &mut gpui::App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ZAP_HOLD, row_menu, zap_press};
+    use super::{ZAP_HOLD, row_menu, shown_reaction, zap_press};
+
+    #[test]
+    fn the_button_shows_your_emoji_but_a_heart_for_a_like() {
+        let mine = |rs: &[&str]| rs.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert_eq!(shown_reaction(&mine(&[])), None);
+        assert_eq!(shown_reaction(&mine(&["+"])), None);
+        assert_eq!(shown_reaction(&mine(&["❤️"])), None);
+        assert_eq!(shown_reaction(&mine(&["🚀", "+"])), Some("🚀"));
+        // A custom emoji's picture isn't drawn on the button: the heart.
+        assert_eq!(shown_reaction(&mine(&[":soapbox:"])), None);
+    }
     use std::time::{Duration, Instant};
 
     #[test]

@@ -6,6 +6,24 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## 0.17.0 - 2026-12-06
+
+One Satori. Desktop now looks and works like Satori for Android, so moving between the two feels like one app. Text is set in Inter, bundled with Satori, with Source Serif 4 for article titles. Articles read at 16, an opened post at 18, and names at 14. Muted text is darker in light mode, so it's easier to read, and photos and videos have rounder corners. If you chose a font in Settings, Satori keeps it. Pick Default to see the new one.
+
+Every post has a ⋮ menu in its header, shown when you hover over the post, and the same menu opens when you right-click anywhere on it. It holds Copy text, Copy post ID, Copy link and Copy JSON, then Mute thread, then Mute author on other people's posts, or Pin to profile and Delete on yours. It replaces the copy icon. Mute thread hides a whole conversation, whichever post you mute it from, and Satori for Android hides it too. Pinned posts show under a Pinned label at the top of your profile, and other people's pins show on theirs.
+
+The buttons under posts match Android. Repost and Quote share one button, which opens a small menu. The chevron at the end lists who reacted, zapped and reposted, with each reaction and zap amount. The bookmark button is now Add to list: it opens Bookmarks and your bookmark lists, each with a check, including lists you made on Android.
+
+A tick after a name shows that the person's NIP-05 address checks out. Posts made with proof of work can show a "PoW" chip after the time. It's off by default; turn it on in Settings, Appearance.
+
+Replies say who they answer: "Replying to Alice and 2 others" above the text. Click the name for their profile, or the line for the post they replied to. In threads, a rail beside each nested reply shows where it belongs, dashed where a new branch starts. Notifications say "On your post", with that post's words beneath.
+
+Reactions work as on Android. Click the heart to pick a reaction from the same 17 Android offers, or right-click it to like a post straight away. The button shows the reaction you sent, and picking it again takes it back. Before, a click could only like, the other reactions hid behind a right-click, and a reaction couldn't be undone.
+
+Your avatar's menu now holds everything about you: Profile, Bookmarks, Lists, Drafts, Wallet, Relays, Network and Settings, then Sign out. Settings has left the sidebar, and its tabs are now Feed, Posting, Relays, Wallet, Appearance and Data. Satori says "post" and "reposted" everywhere, and its messages are full sentences.
+
+Fixes: the image viewer used only the top half of the window. Pictures now fill it, and a click on the dark area around one closes the viewer. Right-clicking the heart or the zap button no longer opens the post's menu as well.
+
 ## 0.16.0 - 2026-12-02
 
 Nothing skipped or cut off. The timeline no longer leaves gaps after a refresh, at startup or after a long scroll. Before, posts between the newest ones and the ones already shown could be left out, and scrolling down never brought them back. A refresh now loads everything down to the posts you were reading. If too many arrived to show at once, the timeline starts again from the newest and fills in as you scroll. Posts published while your computer slept, or while Satori was offline, also load when you refresh. Before, new posts arriving first could make the refresh skip everything in between.

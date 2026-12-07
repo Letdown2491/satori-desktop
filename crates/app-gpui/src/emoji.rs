@@ -456,10 +456,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn emoji_runs_match_the_quickset_and_everyday_glyphs() {
-        // The quick-set (actions.rs QUICKSET) — every button must take the
-        // color face.
-        for glyph in ["👍", "❤️", "😂", "😮", "😢"] {
+    fn emoji_runs_match_the_reactions_and_everyday_glyphs() {
+        // The reaction popup (actions.rs REACTIONS): every button must
+        // take the color face.
+        for (glyph, _) in crate::views::actions::REACTIONS {
             assert!(is_emoji_run(glyph), "{glyph} must be an emoji run");
         }
         // Sequences: skin tone, ZWJ chain, flag.

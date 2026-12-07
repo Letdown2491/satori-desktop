@@ -101,14 +101,8 @@ impl EventEmitter<Nav> for ThreadView {}
 /// behavior itself lives in engagement.rs (the extracted engine); the
 /// thread has no deltas, so its Host impl is just the plumbing.
 impl actions::ActionHost for ThreadView {
-    fn toggle_like(&mut self, ev: &Event, cx: &mut Context<Self>) {
-        engagement::toggle_like(self, ev, cx)
-    }
-    fn toggle_reaction_picker(&mut self, id: EventId, cx: &mut Context<Self>) {
-        engagement::toggle_reaction_picker(self, id, cx)
-    }
-    fn react_with(&mut self, ev: &Event, content: &str, cx: &mut Context<Self>) {
-        engagement::react_with(self, ev, content, cx)
+    fn toggle_reaction(&mut self, ev: &Event, content: &str, cx: &mut Context<Self>) {
+        engagement::toggle_reaction(self, ev, content, cx)
     }
     fn toggle_repost(&mut self, ev: &Event, cx: &mut Context<Self>) {
         engagement::toggle_repost(self, ev, cx)

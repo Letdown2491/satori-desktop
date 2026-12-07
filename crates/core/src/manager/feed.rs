@@ -418,8 +418,11 @@ impl Core {
     pub(super) async fn load_own_sets(&self, active: &Active) {
         let me = active.me();
         if let Ok(reactions) = active.pool.store.own_reactions(me).await {
-            let targets = reactions.iter().filter_map(|ev| ev.tags.event_ids().next());
-            let _ = self.with_session(active, |_| self.own_liked.lock().extend(targets));
+            let _ = self.with_session(active, |_| {
+                for ev in reactions.iter().filter(|ev| !deletions::is_deleted(ev)) {
+                    self.note_own_reaction(ev);
+                }
+            });
         }
 
         // Own reposts (kind 6 and its generic cousin 16): the e-tag IS the

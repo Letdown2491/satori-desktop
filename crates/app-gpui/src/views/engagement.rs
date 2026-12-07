@@ -9,12 +9,12 @@
 //! glyph flips vermilion now), reconcile against core's publish events
 //! later; core enforces the money rules (one zap per note, §1.2).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{Context, Entity, EventEmitter};
 use nostr::prelude::*;
-use satori_core::manager::{Core, PublishEvent};
+use satori_core::manager::{Core, PublishEvent, reaction_content};
 use satori_core::wallet::{Status, WalletEvent};
 
 use super::nav::Nav;
@@ -33,9 +33,9 @@ pub struct Engagement {
     pub zap_pending: HashSet<EventId>,
     /// Whether the NWC wallet answers (the dim-bolt affordance).
     pub wallet_ready: bool,
-    /// The row (note id) whose reaction quick-set is open, if any — one
-    /// at a time; a pick or a second right-click closes it.
-    pub reaction_picker: Option<EventId>,
+    /// Which reactions you sent, by post (`+` for a like), so the button
+    /// shows yours and the popup marks them (D151).
+    pub reactions: HashMap<EventId, Vec<String>>,
 }
 
 impl Engagement {
@@ -47,7 +47,40 @@ impl Engagement {
             zapped: core.zapped_set(),
             zap_pending: HashSet::new(),
             wallet_ready: core.wallet().is_ready(),
-            reaction_picker: None,
+            reactions: core.my_reactions(),
+        }
+    }
+
+    /// Your reactions to `id`, oldest first.
+    pub fn mine(&self, id: &EventId) -> Vec<String> {
+        self.reactions.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn has_reaction(&self, id: &EventId, content: &str) -> bool {
+        self.reactions
+            .get(id)
+            .is_some_and(|rs| rs.iter().any(|r| r == content))
+    }
+
+    pub fn add_reaction(&mut self, id: EventId, content: &str) {
+        let list = self.reactions.entry(id).or_default();
+        if !list.iter().any(|r| r == content) {
+            list.push(content.to_string());
+        }
+        self.liked.insert(id);
+    }
+
+    pub fn drop_reaction(&mut self, id: EventId, content: &str) {
+        let empty = match self.reactions.get_mut(&id) {
+            Some(rs) => {
+                rs.retain(|r| r != content);
+                rs.is_empty()
+            }
+            None => true,
+        };
+        if empty {
+            self.reactions.remove(&id);
+            self.liked.remove(&id);
         }
     }
 
@@ -71,7 +104,7 @@ impl Engagement {
             zapped: self.zapped.contains(id),
             zapping: self.zap_pending.contains(id),
             wallet_ready: self.wallet_ready,
-            picker_open: self.reaction_picker.as_ref() == Some(id),
+            mine: self.mine(id),
             replies,
             reduced_motion,
         }
@@ -102,12 +135,18 @@ pub trait Host: EventEmitter<Nav> + Sized + 'static {
 /// own-engagement mirrors (they are the glyphs' render state) and let the
 /// host invalidate. Only feed subscribes today.
 pub fn reseed<H: Host>(host: &mut H) {
-    let (liked, reposted, zapped) = {
+    let (liked, reactions, reposted, zapped) = {
         let core = host.core();
-        (core.liked_set(), core.reposted_set(), core.zapped_set())
+        (
+            core.liked_set(),
+            core.my_reactions(),
+            core.reposted_set(),
+            core.zapped_set(),
+        )
     };
     let e = host.engagement();
     e.liked = liked;
+    e.reactions = reactions;
     e.reposted = reposted;
     e.zapped = zapped;
     host.touched();
@@ -185,42 +224,50 @@ pub fn pump_wallet<H: Host>(core: &Arc<Core>, entity: &Entity<H>, cx: &mut Conte
     .detach();
 }
 
-/// Optimistic like, per §1.2: mutate state first (glyph flips vermilion
-/// now), reconcile against core's publish events later.
-pub fn toggle_like<H: Host>(host: &mut H, ev: &Event, cx: &mut Context<H>) {
-    if !host.engagement().liked.insert(ev.id) {
-        return;
+/// React to `ev` with `content`, or take that reaction back if you
+/// already sent it (D151, Android's toggleReaction). Optimistic, per
+/// §1.2: the button changes now, and a failed publish puts it back.
+pub fn toggle_reaction<H: Host>(host: &mut H, ev: &Event, content: &str, cx: &mut Context<H>) {
+    let id = ev.id;
+    let content = reaction_content(content);
+    let taking_back = host.engagement().has_reaction(&id, &content);
+    {
+        let e = host.engagement();
+        if taking_back {
+            e.drop_reaction(id, &content);
+        } else {
+            e.add_reaction(id, &content);
+        }
     }
     host.touched();
-    let mut rx = host.core().react(ev, "+");
-    cx.spawn(async move |_, _| while rx.recv().await.is_some() {})
-        .detach();
-    cx.notify();
-}
-
-/// The row's reaction quick-set toggle (the heart's right-click): one
-/// picker open at a time; a second right-click closes it.
-pub fn toggle_reaction_picker<H: Host>(host: &mut H, id: EventId, cx: &mut Context<H>) {
-    let e = host.engagement();
-    e.reaction_picker = if e.reaction_picker == Some(id) {
-        None
+    let mut rx = if taking_back {
+        host.core().unreact(id, &content)
     } else {
-        Some(id)
+        host.core().react(ev, &content)
     };
-    host.touched();
-    cx.notify();
-}
-
-/// A picked reaction (the quick-set): optimistic like the heart is — any
-/// own reaction lights the glyph — then publish with that content. The
-/// picker closes behind it.
-pub fn react_with<H: Host>(host: &mut H, ev: &Event, content: &str, cx: &mut Context<H>) {
-    host.engagement().liked.insert(ev.id);
-    host.engagement().reaction_picker = None;
-    host.touched();
-    let mut rx = host.core().react(ev, content);
-    cx.spawn(async move |_, _| while rx.recv().await.is_some() {})
-        .detach();
+    cx.spawn(async move |this, cx| {
+        while let Some(pv) = rx.recv().await {
+            if let PublishEvent::Failed { .. } = pv {
+                let _ = this.update(cx, |host, cx| {
+                    let e = host.engagement();
+                    if taking_back {
+                        e.add_reaction(id, &content);
+                    } else {
+                        e.drop_reaction(id, &content);
+                    }
+                    host.whisper(if taking_back {
+                        "That reaction couldn't be taken back. Try again.".into()
+                    } else {
+                        "That reaction didn't go through. Try again.".into()
+                    });
+                    host.touched();
+                    cx.notify();
+                });
+                return;
+            }
+        }
+    })
+    .detach();
     cx.notify();
 }
 
@@ -335,4 +382,37 @@ pub fn zap_tap<H: Host>(host: &mut H, ev: &Event, cx: &mut Context<H>) {
         satori_core::wallet::ZapPrivacy::Attributed,
     );
     cx.notify();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> Engagement {
+        Engagement {
+            liked: HashSet::new(),
+            reposted: HashSet::new(),
+            bookmarked: HashSet::new(),
+            zapped: HashSet::new(),
+            zap_pending: HashSet::new(),
+            wallet_ready: false,
+            reactions: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn reactions_add_once_and_the_last_one_out_unlikes() {
+        let id = EventId::from_byte_array([3; 32]);
+        let mut e = empty();
+        e.add_reaction(id, "🚀");
+        e.add_reaction(id, "🚀");
+        e.add_reaction(id, "+");
+        assert_eq!(e.mine(&id), vec!["🚀".to_string(), "+".to_string()]);
+        assert!(e.liked.contains(&id));
+        e.drop_reaction(id, "🚀");
+        assert!(e.has_reaction(&id, "+") && e.liked.contains(&id));
+        e.drop_reaction(id, "+");
+        assert!(e.mine(&id).is_empty());
+        assert!(!e.liked.contains(&id));
+    }
 }
