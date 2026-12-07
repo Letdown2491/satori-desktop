@@ -107,15 +107,15 @@ Feeds show a long post up to about 12 lines, then fade into a "Show more" button
 Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set or a relay) with a source picker, and its **type** (All, Notes, Articles, Photos, Videos, Polls) with a filter. The types are desktop's Browse pages, so on desktop the filter and Browse lead to the same feeds, and #95 decides whether Browse stays.
 
 - **Android:** the header holds your avatar (D143), the type filter, the source picker and the network count.
-- **Desktop:** the source picker's button is in the sidebar, at the top above Home, showing the current source's name. The type filter sits in the column's header. Every column has its own source and type. This ships with #95 in 0.23, not in 0.17 (D145): desktop's feeds can't yet use Extended, a list or a hashtag set as a source, or filter any source by type, so it is feed work rather than a visual change.
+- **Desktop:** the source picker's button is in the sidebar, at the top above Home, showing the current source's name. The type filter sits in the column's header. Every column has its own source and type. The picker and filter ship in 0.18 with Follows, relays and single hashtags (#129, D152). Lists, Extended and hashtag sets follow with #95 in 0.23.
 
 ### New posts
 
-New posts never move what the reader is looking at. A pill at the top says "3 new posts", with the newest authors' avatars. Clicking it scrolls to the top and shows them. Scrolling up to them does the same. Android's "Hide until restart" and "Hide forever" menu stays, and desktop adds it on right-click. #94 implements this on desktop.
+New posts never move what the reader is looking at: they load above, and scrolling up reaches them. While the reader isn't at the top, a pill at the top center says "↑ 3 new posts". Clicking it jumps to the newest post and clears the count, and reaching the top clears it too. Android's long-press menu, "Hide until restart" and "Hide forever", is a right-click on desktop. #94 implements this on desktop (D152).
 
 ### Back to top
 
-After scrolling a few screens down, an up-arrow button appears at the bottom right of the feed, thread or column. It scrolls to the top and hides. #101 adds it to threads, profiles and columns.
+Threads, articles and profiles show Android's "Back to top" pill at the top center while the reader scrolls up and isn't at the top. Clicking it scrolls to the top and hides it. Feeds have no pill, since the new posts pill sits there: re-tapping Android's Home tab, or clicking Home in desktop's sidebar while Home is showing, scrolls to the top, as clicking a column's header does. #101 implements this on desktop (D152).
 
 ## Navigation
 
@@ -125,7 +125,7 @@ Where both apps have an item, it has the same name, icon and place in the order.
 
 | Item | Desktop | Android |
 |---|---|---|
-| Source picker | Sidebar, top (with #95) | Home header |
+| Source picker | Sidebar, top (0.18, #129) | Home header |
 | Home | Sidebar | Tab 1 |
 | Search | Sidebar | Tab 2 |
 | New post | Sidebar, bottom, vermilion | Tab 3, vermilion |
@@ -138,7 +138,7 @@ Where both apps have an item, it has the same name, icon and place in the order.
 
 Desktop's settings sections follow the side menu's groups and names: **Account** (profile, keys, signer), **Feed** (content, filters, muted), **Relays**, **Wallet**, **Appearance** (theme, text), **Privacy**, **About**. Each app leaves out the groups it has no features for.
 
-**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Logout. Android's other settings moved to a Settings screen grouped as above. The source picker in desktop's sidebar comes later, with #95 (D145).
+**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Logout. Android's other settings moved to a Settings screen grouped as above. The source picker in desktop's sidebar comes in 0.18 (D152).
 
 ## Threads
 
@@ -163,7 +163,7 @@ Android already has blocked relays, search relays and their screens. Desktop's (
 
 ## Onboarding
 
-Desktop mirrors Android's flow (D138): relays, profile, topics, suggested accounts, then a first post. Accounts are created in a signer app, never in Satori (D17), so desktop starts with signing in. The project chooses the suggested accounts (#109). Android also suggests people who posted in the last 20 minutes, and desktop filters them for spam before showing them. #119 and #96 build this in 0.25.
+Desktop mirrors Android's flow (D138): relays, profile, topics, suggested accounts, then a first post. Accounts are created in a signer app, never in Satori (D17), so desktop starts with signing in. The project chooses the suggested accounts (#109): the maintainer reviews the list each release, and anyone listed can ask to be removed by opening an issue. Android also suggests people who posted in the last 20 minutes, and desktop filters them for spam before showing them. Both apps ask before publishing a relay list during onboarding, and neither requires a minimum number of follows (D152); Android changes to match. Desktop's content step becomes Android's topics step: pick hashtags to follow, saved as a hashtag set (#96). #119 and #96 build this in 0.25.
 
 ## States, dialogs and messages
 
