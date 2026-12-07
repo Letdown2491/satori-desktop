@@ -135,13 +135,13 @@ pub fn on_wallet<H: Host>(host: &mut H, ev: WalletEvent, cx: &mut Context<H>) {
             if let Ok(note) = EventId::from_hex(&note) {
                 host.engagement().zap_pending.remove(&note);
             }
-            host.whisper("zap state unknown, check your wallet before retrying".into());
+            host.whisper("We couldn't tell whether the zap went through. Check your wallet before trying again.".into());
         }
         WalletEvent::ZapFailed { note, reason } => {
             if let Ok(note) = EventId::from_hex(&note) {
                 host.engagement().zap_pending.remove(&note);
             }
-            host.whisper(format!("zap didn't go through: {reason}"));
+            host.whisper(format!("That zap didn't go through: {reason}"));
         }
         WalletEvent::ZapReceipt { note, .. } => {
             if let Ok(note) = EventId::from_hex(&note) {
@@ -240,7 +240,7 @@ pub fn toggle_repost<H: Host>(host: &mut H, ev: &Event, cx: &mut Context<H>) {
                 PublishEvent::Failed { .. } | PublishEvent::Undone { .. } => {
                     let _ = this.update(cx, |host, cx| {
                         host.engagement().reposted.remove(&id);
-                        host.whisper("repost didn't go through, try again".into());
+                        host.whisper("That repost didn't go through. Try again.".into());
                         host.touched();
                         cx.notify();
                     });
@@ -287,7 +287,7 @@ pub fn toggle_bookmark<H: Host>(host: &mut H, ev: &Event, cx: &mut Context<H>) {
                         } else {
                             e.bookmarked.insert(id);
                         }
-                        host.whisper("bookmark didn't go through, try again".into());
+                        host.whisper("That bookmark didn't go through. Try again.".into());
                         host.touched();
                         cx.notify();
                     });

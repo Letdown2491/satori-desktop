@@ -289,10 +289,6 @@ pub fn pen_icon(color: u32) -> impl IntoElement {
     icon(pen, color, 20.0)
 }
 
-pub fn gear_icon(color: u32) -> impl IntoElement {
-    icon(gear, color, 20.0)
-}
-
 pub fn article_icon(color: u32) -> impl IntoElement {
     icon(article, color, 20.0)
 }
@@ -440,28 +436,6 @@ fn pen(b: &mut PathBuilder, g: &Grid) {
     b.line_to(g.p(5.0, 19.0));
     b.move_to(g.p(15.4, 6.2));
     b.line_to(g.p(18.3, 9.1));
-}
-
-// Settings: a proper cog — toothed silhouette (alternating radii) around a
-// hub circle. The sunburst experiment didn't read as "settings".
-fn gear(b: &mut PathBuilder, g: &Grid) {
-    let n = 8;
-    for i in 0..n {
-        let a0 = (i as f32) * std::f32::consts::FRAC_PI_4;
-        // valley -> tip -> tip -> valley per tooth; consecutive teeth's
-        // valleys connect as the cog's outer valleys.
-        for (da, r) in [(-0.16, 6.6), (-0.09, 8.6), (0.09, 8.6), (0.16, 6.6)] {
-            let a = a0 + da;
-            let pt = g.p(12.0 + r * a.cos(), 12.0 + r * a.sin());
-            if i == 0 && da == -0.16 {
-                b.move_to(pt);
-            } else {
-                b.line_to(pt);
-            }
-        }
-    }
-    b.close();
-    circle(b, g, 12.0, 12.0, 3.4);
 }
 
 // The articles mark: a page outline carrying text lines.

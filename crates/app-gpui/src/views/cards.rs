@@ -974,7 +974,7 @@ fn highlight_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>, _st: &CardState) 
                             cx.stop_propagation();
                             let _ = feed.update(cx, |_, cx| cx.emit(Nav::OpenThread(id)));
                         })
-                        .child("↗ quoted note"),
+                        .child("↗ quoted post"),
                 );
             } else {
                 card = card.child(content::link_row(&format!("https://njump.me/nostr:{raw}")));
@@ -1117,7 +1117,7 @@ fn generic_card(ev: &Event) -> Div {
         .w_full()
         .text_size(px(theme::T_SMALL))
         .text_color(rgb(theme::muted()))
-        .child(format!("unrendered kind {}", u16::from(ev.kind)))
+        .child(format!("Satori can't show kind {} yet", u16::from(ev.kind)))
 }
 
 /// First 8 chars + ellipsis. Char cut, not byte cut: the highlight's

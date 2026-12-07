@@ -139,8 +139,8 @@ impl EditProfileView {
             let Ok(bytes) = std::fs::read(&path) else {
                 let _ = this.update(cx, |this, cx| {
                     match which {
-                        "picture" => this.pic_status = "couldn't read that file".into(),
-                        _ => this.banner_status = "couldn't read that file".into(),
+                        "picture" => this.pic_status = "Couldn't read that file.".into(),
+                        _ => this.banner_status = "Couldn't read that file.".into(),
                     }
                     cx.notify();
                 });
@@ -148,8 +148,8 @@ impl EditProfileView {
             };
             let _ = this.update(cx, |this, cx| {
                 match which {
-                    "picture" => this.pic_status = "uploading…".into(),
-                    _ => this.banner_status = "uploading…".into(),
+                    "picture" => this.pic_status = "Uploading…".into(),
+                    _ => this.banner_status = "Uploading…".into(),
                 }
                 cx.notify();
             });
@@ -194,7 +194,7 @@ impl EditProfileView {
             return;
         }
         self.saving = true;
-        self.status = "saving…".into();
+        self.status = "Saving…".into();
         let patch = ProfileEdit {
             name: Some(self.name.read(cx).content.trim().to_string()),
             display_name: Some(self.display_name.read(cx).content.trim().to_string()),
@@ -341,7 +341,7 @@ impl EditProfileView {
                     .hover(|s| s.border_color(rgb(theme::muted())))
                     .text_size(px(theme::T_SMALL))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_image(which, cx)))
-                    .child("choose image…"),
+                    .child("Choose image…"),
             )
             .when(!status.is_empty(), |d| {
                 d.child(
@@ -473,7 +473,7 @@ impl Render for EditProfileView {
                                     .text_size(px(theme::T_SMALL))
                                     .text_color(rgb(theme::muted()))
                                     .child(format!(
-                                        "signs as {}…, saves go out through the outbox",
+                                        "Signs as {}…. Saves go out through the outbox.",
                                         &self.me.to_string()[..8]
                                     )),
                             ),

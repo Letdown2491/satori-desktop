@@ -106,12 +106,12 @@ impl ZapSheet {
         // replaces it.
         let instant_sats = prefs::zap_instant_sats();
         let hero = cx.new(|cx| {
-            let mut i = Input::single_line("custom, sats", cx);
+            let mut i = Input::single_line("Custom amount, in sats", cx);
             i.seed(&instant_sats.to_string(), cx);
             i
         });
         let message = cx.new(|cx| {
-            let mut i = Input::single_line("say thanks (optional)", cx);
+            let mut i = Input::single_line("Say thanks (optional)", cx);
             // D17 tripwire: no reason a private key ever lands here.
             i.tripwire = true;
             i
@@ -184,14 +184,14 @@ impl ZapSheet {
     /// Save the current hero + message as a preset (same sats replaces).
     fn save_preset(&mut self, cx: &mut Context<Self>) {
         let Some(sats) = self.chosen_msat(cx).map(|m| m / 1000) else {
-            self.set_status("how many sats?", true, cx);
+            self.set_status("How many sats?", true, cx);
             return;
         };
         let message = self.message.read(cx).content.trim().to_string();
         if message.chars().count() > satori_core::wallet::MESSAGE_CAP {
             self.set_status(
                 &format!(
-                    "message is {} characters max",
+                    "A message can be up to {} characters.",
                     satori_core::wallet::MESSAGE_CAP
                 ),
                 true,
@@ -203,27 +203,27 @@ impl ZapSheet {
         self.presets.insert(0, prefs::ZapPreset { sats, message });
         self.presets.truncate(PRESET_CAP);
         prefs::save_zap_presets(&self.presets);
-        self.set_status("preset saved", false, cx);
+        self.set_status("Preset saved.", false, cx);
     }
 
     fn delete_preset(&mut self, sats: u64, cx: &mut Context<Self>) {
         self.presets.retain(|p| p.sats != sats);
         prefs::save_zap_presets(&self.presets);
-        self.set_status("preset removed", false, cx);
+        self.set_status("Preset removed.", false, cx);
     }
 
     /// Start the zap with the hero's amount and pop. Outcome flows on
     /// the wallet broadcast (the feed's bolt + status whisper own it).
     fn zap(&mut self, cx: &mut Context<Self>) {
         let Some(msat) = self.chosen_msat(cx) else {
-            self.set_status("how many sats?", true, cx);
+            self.set_status("How many sats?", true, cx);
             return;
         };
         let message = self.message.read(cx).content.trim().to_string();
         if message.chars().count() > satori_core::wallet::MESSAGE_CAP {
             self.set_status(
                 &format!(
-                    "message is {} characters max",
+                    "A message can be up to {} characters.",
                     satori_core::wallet::MESSAGE_CAP
                 ),
                 true,
@@ -233,7 +233,7 @@ impl ZapSheet {
         }
         if !self.core.wallet().is_ready() {
             // No dead end (D93): the targets row below IS the answer.
-            self.set_status("no wallet connected", true, cx);
+            self.set_status("No wallet connected.", true, cx);
             return;
         }
         match &self.target {
@@ -242,7 +242,7 @@ impl ZapSheet {
             }
             ZapTarget::Profile { who, lud } => {
                 let Some(lud) = lud.clone() else {
-                    self.set_status("no lightning address on the profile", true, cx);
+                    self.set_status("This profile has no lightning address.", true, cx);
                     return;
                 };
                 self.core
@@ -343,7 +343,7 @@ impl Render for ZapSheet {
                         div()
                             .text_size(px(theme::T_SMALL))
                             .text_color(rgb(theme::muted()))
-                            .child("no amount is attached — the app you open names it. Right-click copies the address."),
+                            .child("No amount is attached, so the app you open asks for one. Right-click copies the address."),
                     ),
             )
         };
@@ -453,9 +453,9 @@ impl Render for ZapSheet {
                 "zap-anon-toggle",
                 "Anonymous zap",
                 if anon {
-                    "the receipt carries no name"
+                    "The receipt carries no name."
                 } else {
-                    "the receipt shows your name"
+                    "The receipt shows your name."
                 },
                 anon,
                 cx.listener(move |this, _, _, cx| {

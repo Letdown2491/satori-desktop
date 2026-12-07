@@ -164,7 +164,7 @@ fn action_parts(t: NotifType, ev: &Event) -> (&'static str, Option<String>) {
         NotifType::Mention => ("mentioned you", None),
         NotifType::Reaction => ("reacted", None),
         NotifType::Repost => ("reposted", None),
-        NotifType::Quote => ("quoted your note", None),
+        NotifType::Quote => ("quoted your post", None),
         NotifType::PollVote => ("voted in your poll", None),
         NotifType::Zap => {
             let info = zap_info(ev);
@@ -888,9 +888,9 @@ impl engagement::Host for NotificationsView {
     }
 }
 
-/// The parent reference, the timeline whisper's voice aimed at YOUR
-/// things: "↳ on your note" / "↳ on {name}'s note", the parent's words
-/// in serif italic beneath, clickable into the parent's thread.
+/// The parent reference, aimed at YOUR things: "On your post" / "On
+/// Alice's post" in muted text, the parent's words beneath (they say which
+/// post the news is about), clickable into the parent's thread.
 /// Unresolved parents whisper nothing — the pump fills them in.
 fn notif_whisper<V: EventEmitter<Nav> + 'static>(
     idx: usize,
@@ -902,10 +902,10 @@ fn notif_whisper<V: EventEmitter<Nav> + 'static>(
 ) -> Option<gpui::AnyElement> {
     let parent = parents.get(parent_id)?;
     let label = if Some(parent.author) == me {
-        "\u{21b3} on your note".to_string()
+        "On your post".to_string()
     } else {
         let name = content::display_name(profiles.get(&parent.author), &parent.author);
-        format!("\u{21b3} on {name}'s note")
+        format!("On {name}'s post")
     };
     let snippet = (!parent.snippet.is_empty()).then(|| parent.snippet.clone());
     let id = parent_id.to_string();
@@ -936,8 +936,7 @@ fn notif_whisper<V: EventEmitter<Nav> + 'static>(
                 let mut kids = vec![
                     div()
                         .text_size(px(theme::T_SMALL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::ink()))
+                        .text_color(rgb(theme::muted()))
                         .child(label)
                         .into_any_element(),
                 ];
@@ -1496,7 +1495,7 @@ impl Render for NotificationsView {
                                         .id(SharedString::from(format!("receipt-show-{i}")))
                                         .cursor_pointer()
                                         .text_size(px(theme::T_SMALL))
-                                        .child(theme::pressable(div().child("show anyway")))
+                                        .child(theme::pressable(div().child("Show anyway")))
                                         .on_click({
                                             let handle = handle.clone();
                                             move |_, _, cx| {

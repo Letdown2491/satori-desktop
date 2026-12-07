@@ -745,7 +745,11 @@ impl Shell {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| SettingsView::new(self.core.clone(), cx));
+        self.open_settings_at(super::settings::SettingsTab::Feed, cx);
+    }
+
+    fn open_settings_at(&mut self, tab: super::settings::SettingsTab, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| SettingsView::at(self.core.clone(), tab, cx));
         self.subscribe_nav(&view, cx);
         self.push_drill(Pane::Settings(view), cx);
     }
@@ -1141,7 +1145,7 @@ impl Shell {
         }
         if !satori_core::net_guard::is_relay_url(&url) || !url.starts_with("wss://") {
             self.relay_input.update(cx, |input, _| {
-                input.set_placeholder("needs wss://");
+                input.set_placeholder("Starts with wss://");
             });
             return;
         }
@@ -1961,17 +1965,7 @@ impl Shell {
                 },
             )
             // Compose speaks (it broadcasts) — the pen wears vermilion.
-            .child(self.rail_button(
-                "rail-settings",
-                "Settings",
-                icons::gear_icon(ink(active == Some(Spot::Settings))),
-                active == Some(Spot::Settings),
-                cx.listener(move |shell, _, _, cx| {
-                    if shell.active_spot(cx) != Some(Spot::Settings) {
-                        shell.open_settings(cx);
-                    }
-                }),
-            ))
+            // Settings lives in your menu now (D143).
             .child(self.rail_button(
                 "rail-compose",
                 "Compose",
@@ -2307,7 +2301,7 @@ impl Render for Shell {
             .child(content)
             .when(self.hold.is_some(), |d| d.child(self.hold_toast(cx)))
             .when_some(self.lightbox.clone(), |d, (urls, idx)| {
-                d.child(lightbox_overlay(&urls, idx, cx))
+                d.child(lightbox_overlay(&urls, idx, window.viewport_size(), cx))
             })
             .when_some(self.video_overlay.clone(), |d, (url, _mime)| {
                 d.child(video_overlay(&url, cx))
@@ -2355,7 +2349,7 @@ impl Shell {
             .when(self.outbox_pending > 0, |d| {
                 let n = self.outbox_pending;
                 d.child(states::offline_pill(&format!(
-                    "{n} note{} queued for delivery",
+                    "{n} post{} waiting to be sent",
                     if n == 1 { "" } else { "s" }
                 )))
             })
@@ -2609,7 +2603,7 @@ impl Shell {
             .when(self.outbox_pending > 0, |d| {
                 let n = self.outbox_pending;
                 d.child(states::offline_pill(&format!(
-                    "{n} note{} queued for delivery",
+                    "{n} post{} waiting to be sent",
                     if n == 1 { "" } else { "s" }
                 )))
             })
@@ -2731,38 +2725,26 @@ impl Shell {
             .border_color(rgb(theme::hairline()))
             .bg(rgb(theme::washi()))
             .py(px(4.0));
+        // Your menu (D143): everything about you, in Android's order.
+        // Settings comes last after a separator, then Sign out.
         card = card.child(Self::me_row(
-            "View profile",
+            "Profile",
             "me-view-profile",
             theme::ink(),
             cx.listener(move |shell, _, _, cx| {
-                shell.me_menu = false;
-                shell.me_signout_armed = false;
+                shell.close_me_menu();
                 if let Some(me) = shell.me {
                     shell.open_profile(me, cx);
                 }
             }),
         ));
-        // D81: three separate pages — each row its own pane, the Library
-        // container retired (the me menu was its only entry point).
         card = card.child(Self::me_row(
             "Bookmarks",
             "me-bookmarks",
             theme::ink(),
             cx.listener(move |shell, _, _, cx| {
-                shell.me_menu = false;
-                shell.me_signout_armed = false;
+                shell.close_me_menu();
                 shell.open_bookmarks(cx);
-            }),
-        ));
-        card = card.child(Self::me_row(
-            "Drafts",
-            "me-drafts",
-            theme::ink(),
-            cx.listener(move |shell, _, _, cx| {
-                shell.me_menu = false;
-                shell.me_signout_armed = false;
-                shell.open_drafts(cx);
             }),
         ));
         card = card.child(Self::me_row(
@@ -2770,19 +2752,63 @@ impl Shell {
             "me-lists",
             theme::ink(),
             cx.listener(move |shell, _, _, cx| {
-                shell.me_menu = false;
-                shell.me_signout_armed = false;
+                shell.close_me_menu();
                 shell.open_lists(cx);
             }),
         ));
+        card = card.child(Self::me_row(
+            "Drafts",
+            "me-drafts",
+            theme::ink(),
+            cx.listener(move |shell, _, _, cx| {
+                shell.close_me_menu();
+                shell.open_drafts(cx);
+            }),
+        ));
+        card = card.child(Self::me_row(
+            "Wallet",
+            "me-wallet",
+            theme::ink(),
+            cx.listener(move |shell, _, _, cx| {
+                shell.close_me_menu();
+                shell.open_wallet(cx);
+            }),
+        ));
+        card = card.child(Self::me_row(
+            "Relays",
+            "me-relays",
+            theme::ink(),
+            cx.listener(move |shell, _, _, cx| {
+                shell.close_me_menu();
+                shell.open_settings_at(super::settings::SettingsTab::Relays, cx);
+            }),
+        ));
+        // Who you follow and who you've muted (D83), desktop's own page.
         card = card.child(Self::me_row(
             "Network",
             "me-network",
             theme::ink(),
             cx.listener(move |shell, _, _, cx| {
-                shell.me_menu = false;
-                shell.me_signout_armed = false;
+                shell.close_me_menu();
                 shell.open_network(cx);
+            }),
+        ));
+        card = card.child(
+            div()
+                .mt(px(4.0))
+                .pt(px(4.0))
+                .border_t_1()
+                .border_color(rgb(theme::hairline())),
+        );
+        card = card.child(Self::me_row(
+            "Settings",
+            "me-settings",
+            theme::ink(),
+            cx.listener(move |shell, _, _, cx| {
+                shell.close_me_menu();
+                if shell.active_spot(cx) != Some(Spot::Settings) {
+                    shell.open_settings(cx);
+                }
             }),
         ));
         // Sign out (D101): the account verb, moved out of Settings'
@@ -3211,7 +3237,7 @@ impl Shell {
     fn hold_toast(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let held = self.hold.as_ref().unwrap();
         let text = if let Some(e) = &held.err {
-            format!("failed: {e}")
+            format!("That failed: {e}")
         } else if held.undone {
             "undone, nothing was sent".to_string()
         } else {
@@ -3343,13 +3369,107 @@ fn card_overlay<V: gpui::Render>(
         )
 }
 
-/// The lightbox overlay (lightbox.rs): dark full-screen viewer, fit-to-screen
-/// image, ‹ › pager zones, Esc/arrow keys, click-to-advance on the picture.
-fn lightbox_overlay(urls: &[String], idx: usize, cx: &mut Context<Shell>) -> impl IntoElement {
+/// The lightbox's top bar height and side pager width, and the margin kept
+/// around the picture (lightbox_fit).
+const LB_BAR: f32 = 40.0;
+const LB_PAGER: f32 = 64.0;
+const LB_MARGIN: f32 = 16.0;
+
+/// The picture's size in the lightbox: as large as fits the window below
+/// the top bar and between the pagers, never past its own size, aspect
+/// kept. None for a picture with no known size.
+fn lightbox_fit(window: (f32, f32), picture: (u32, u32)) -> Option<(f32, f32)> {
+    let (pw, ph) = (picture.0 as f32, picture.1 as f32);
+    if pw <= 0.0 || ph <= 0.0 {
+        return None;
+    }
+    let room_w = (window.0 - 2.0 * LB_PAGER - 2.0 * LB_MARGIN).max(1.0);
+    let room_h = (window.1 - LB_BAR - 2.0 * LB_MARGIN).max(1.0);
+    let scale = (room_w / pw).min(room_h / ph).min(1.0);
+    Some((pw * scale, ph * scale))
+}
+
+/// The lightbox's close click (✕ and the dark area).
+fn lightbox_close(
+    cx: &mut Context<Shell>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(|shell, _, _, cx| {
+        shell.lightbox = None;
+        cx.notify();
+    })
+}
+
+/// A lightbox pager: the ‹ or › strip beside the picture.
+fn lightbox_pager(
+    id: &'static str,
+    glyph: &'static str,
+    step: isize,
+    cx: &mut Context<Shell>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .a11y_button(if step < 0 {
+            "Previous picture"
+        } else {
+            "Next picture"
+        })
+        .cursor_pointer()
+        .w(px(LB_PAGER))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(move |shell, _, _, cx| shell.lightbox_nav(step, cx)))
+        .child(
+            div()
+                .text_size(px(22.0))
+                .text_color(rgb(0xb8b2a6))
+                .child(glyph),
+        )
+}
+
+/// The image lightbox (D144): the picture as large as the window allows,
+/// with the pagers beside it. A click on the dark area around the picture
+/// closes it, as do Esc and ✕.
+fn lightbox_overlay(
+    urls: &[String],
+    idx: usize,
+    viewport: gpui::Size<Pixels>,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement {
     let snap = media::Snapshot::new(cx);
     let n = urls.len();
-    let png = urls.get(idx).and_then(|u| snap.png(u));
+    let url = urls.get(idx);
+    let png = url.and_then(|u| snap.png(u));
+    let fit = url.and_then(|u| snap.size(u)).and_then(|size| {
+        lightbox_fit(
+            (f32::from(viewport.width), f32::from(viewport.height)),
+            size,
+        )
+    });
     let caption = format!("{} / {}", idx + 1, n);
+    let close = lightbox_close;
+    let pager = lightbox_pager;
+    let picture = match (png, fit) {
+        // Sized to fit, so the dark area around it is the backdrop. A
+        // click on the picture itself does nothing.
+        (Some(p), Some((w, h))) => div()
+            .id("lb-picture")
+            .w(px(w))
+            .h(px(h))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(img(p).size_full().object_fit(ObjectFit::Contain))
+            .into_any_element(),
+        (Some(p), None) => img(p)
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        (None, _) => div()
+            .text_size(px(theme::T_SMALL))
+            .text_color(rgb(0xb8b2a6))
+            .child("Loading…")
+            .into_any_element(),
+    };
 
     div()
         .absolute()
@@ -3362,11 +3482,12 @@ fn lightbox_overlay(urls: &[String], idx: usize, cx: &mut Context<Shell>) -> imp
         // Top bar: index + close.
         .child(
             div()
+                .h(px(LB_BAR))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_between()
                 .px_4()
-                .py_2()
                 .child(
                     div()
                         .text_size(px(theme::T_SMALL))
@@ -3376,86 +3497,38 @@ fn lightbox_overlay(urls: &[String], idx: usize, cx: &mut Context<Shell>) -> imp
                 .child(
                     div()
                         .id("lb-close")
+                        .a11y_button("Close")
                         .cursor_pointer()
                         .px_2()
                         .text_size(px(theme::T_UI))
                         .text_color(rgb(0xb8b2a6))
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            shell.lightbox = None;
-                            cx.notify();
-                        }))
+                        .on_click(close(cx))
                         .child("✕"),
                 ),
         )
-        // Middle: pager zones flanking the fit-to-screen image.
+        // The rest of the window: pagers flanking the picture. The middle
+        // is the backdrop, so a click beside the picture closes.
         .child(
             div()
                 .flex_1()
                 .min_h_0()
                 .flex()
+                .child(pager("lb-prev", "‹", -1, cx))
                 .child(
                     div()
-                        .id("lb-prev")
-                        .cursor_pointer()
-                        .w(px(64.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|shell, _, _, cx| shell.lightbox_nav(-1, cx)))
-                        .child(
-                            div()
-                                .text_size(px(22.0))
-                                .text_color(rgb(0xb8b2a6))
-                                .child("‹"),
-                        ),
-                )
-                .child(
-                    div()
+                        .id("lb-backdrop")
                         .flex_1()
                         .min_w_0()
+                        .h_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .p_2()
-                        .child(match png {
-                            Some(p) => img(p)
-                                .size_full()
-                                .object_fit(ObjectFit::Contain)
-                                .into_any_element(),
-                            None => div()
-                                .text_size(px(theme::T_SMALL))
-                                .text_color(rgb(0xb8b2a6))
-                                .child("…")
-                                .into_any_element(),
-                        }),
-                )
-                .child(
-                    div()
-                        .id("lb-next")
+                        .p(px(LB_MARGIN))
                         .cursor_pointer()
-                        .w(px(64.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|shell, _, _, cx| shell.lightbox_nav(1, cx)))
-                        .child(
-                            div()
-                                .text_size(px(22.0))
-                                .text_color(rgb(0xb8b2a6))
-                                .child("›"),
-                        ),
-                ),
-        )
-        .child(
-            // Clicking anywhere else in the dark closes (lightbox.rs Esc).
-            div()
-                .id("lb-backdrop")
-                .flex_1()
-                .cursor_pointer()
-                .on_click(cx.listener(|shell, _, _, cx| {
-                    shell.lightbox = None;
-                    cx.notify();
-                })),
+                        .on_click(close(cx))
+                        .child(picture),
+                )
+                .child(pager("lb-next", "›", 1, cx)),
         )
 }
 
@@ -3570,4 +3643,25 @@ fn video_overlay(url: &str, cx: &mut Context<Shell>) -> impl IntoElement {
                 .cursor_pointer()
                 .on_click(cx.listener(|shell, _, _, cx| shell.close_video(cx))),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_lightbox_fills_the_window_without_upscaling() {
+        // A wide picture on a 1920x1080 window: width-bound, between the
+        // pagers and margins.
+        let (w, h) = super::lightbox_fit((1920.0, 1080.0), (4000, 2000)).expect("sized");
+        assert!((w - (1920.0 - 128.0 - 32.0)).abs() < 0.5);
+        assert!((h - w / 2.0).abs() < 0.5);
+        // A tall one: height-bound, below the bar.
+        let (_, h) = super::lightbox_fit((1920.0, 1080.0), (1000, 3000)).expect("sized");
+        assert!((h - (1080.0 - 40.0 - 32.0)).abs() < 0.5);
+        // A small one keeps its own size.
+        assert_eq!(
+            super::lightbox_fit((1920.0, 1080.0), (300, 200)),
+            Some((300.0, 200.0))
+        );
+        assert_eq!(super::lightbox_fit((1920.0, 1080.0), (0, 200)), None);
+    }
 }

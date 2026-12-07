@@ -126,7 +126,7 @@ impl WalletView {
     fn connect(&mut self, cx: &mut Context<Self>) {
         let uri = self.uri.read(cx).content.trim().to_string();
         if uri.is_empty() {
-            self.err = Some("paste the URI your wallet app shows".into());
+            self.err = Some("Paste the connection string your wallet app shows.".into());
             cx.notify();
             return;
         }
@@ -138,13 +138,13 @@ impl WalletView {
     /// honest absence of one.
     fn status_line(&self) -> Div {
         let (text, color) = match &self.status {
-            Status::Disconnected => ("no wallet connected".to_string(), theme::muted()),
-            Status::Connecting => ("reaching the wallet…".to_string(), theme::muted()),
+            Status::Disconnected => ("No wallet connected".to_string(), theme::muted()),
+            Status::Connecting => ("Reaching the wallet…".to_string(), theme::muted()),
             Status::Ready(info) => {
                 let mut line = if info.alias.is_empty() {
-                    "connected".to_string()
+                    "Connected".to_string()
                 } else {
-                    format!("connected, {}", info.alias)
+                    format!("Connected · {}", info.alias)
                 };
                 if let Some(msat) = info.balance_msat {
                     line.push_str(&format!(" · {} sats", msat / 1000));
@@ -269,7 +269,7 @@ impl Render for WalletView {
                     div()
                         .text_size(px(theme::T_SMALL))
                         .text_color(rgb(theme::muted()))
-                        .child("approving in your wallet app…"),
+                        .child("Approve in your wallet app…"),
                 )
             })
             .when(ready, |d| {

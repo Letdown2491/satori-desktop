@@ -197,7 +197,7 @@ impl ThreadView {
             expanded: HashSet::new(),
             profiles: HashMap::new(),
             quotes: HashMap::new(),
-            status: "loading the thread…".into(),
+            status: "Loading the thread…".into(),
             error: None,
             anchor_id,
             addr,
@@ -330,7 +330,9 @@ impl ThreadView {
                 self.want_names(std::slice::from_ref(&note), cx);
                 self.want_parents(std::slice::from_ref(&note), cx);
             }
-            FeedEvent::One(None, _) => self.status = "this note is gone or unreachable".into(),
+            FeedEvent::One(None, _) => {
+                self.status = "This post is gone, or no relay we asked has it.".into()
+            }
             FeedEvent::Replies(replies, profiles) => {
                 for note in &replies {
                     self.want_media(note, cx);
@@ -750,22 +752,103 @@ impl ThreadView {
             .into_any_element()
     }
 
-    /// The whisper text for an unloaded parent: the generic line until the
-    /// lazy fetch lands, then author + a one-line snippet (T_SMALL quiet,
-    /// muted, context, not content).
+    /// The line over a reply whose parent isn't in the thread (the rail
+    /// can't reach it): "Replying to Alice" once the parent loads, a
+    /// plain line until then. No snippet: the reply's own text is the
+    /// focus (docs/design.md, Reply context).
     fn parent_whisper(&self, pid: &str) -> String {
         match self.parents.get(pid) {
             Some(p) => {
                 let name = content::display_name(self.profiles.get(&p.author), &p.author);
-                if p.snippet.is_empty() {
-                    format!("↩ in reply to {name}'s earlier note")
-                } else {
-                    format!("↩ in reply to {name}: {}", p.snippet)
-                }
+                format!("Replying to {name}")
             }
-            None => "↩ in reply to an earlier note…".to_string(),
+            None => "Replying to an earlier post".to_string(),
         }
     }
+}
+
+/// Which replies' rails start dashed (docs/design.md, Reply context, as
+/// Android draws it): a nested reply whose row above sits at another
+/// depth, so its rail would otherwise start in mid-air. Rows folded away
+/// (`shown` false) don't count as the row above.
+fn dashed_tops(depths: &[usize], shown: &[bool]) -> Vec<bool> {
+    let mut above: Option<usize> = None;
+    depths
+        .iter()
+        .zip(shown)
+        .map(|(&depth, &shown)| {
+            if !shown {
+                return false;
+            }
+            let dashed = depth > 0 && above != Some(depth);
+            above = Some(depth);
+            dashed
+        })
+        .collect()
+}
+
+/// The rail beside a nested reply: a hairline down the left that curves
+/// into the row's bottom edge, its top dashed when `dashed_top`. Android's
+/// threadConnector, in GPUI boxes.
+fn reply_rail(indent: f32, dashed_top: bool) -> Vec<gpui::AnyElement> {
+    const R: f32 = 8.0;
+    const DASHED: f32 = 14.0;
+    let x = (indent - R + 1.0).max(0.0);
+    let color = rgb(theme::hairline());
+    let mut parts: Vec<gpui::AnyElement> = Vec::new();
+    let solid_from = if dashed_top {
+        let mut dashes = div()
+            .absolute()
+            .left(px(x))
+            .top_0()
+            .w(px(1.0))
+            .h(px(DASHED))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .overflow_hidden();
+        for _ in 0..3 {
+            dashes = dashes.child(div().w(px(1.0)).h(px(3.0)).flex_none().bg(color));
+        }
+        parts.push(dashes.into_any_element());
+        DASHED
+    } else {
+        0.0
+    };
+    parts.push(
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(solid_from))
+            .bottom(px(R))
+            .w(px(1.0))
+            .bg(color)
+            .into_any_element(),
+    );
+    parts.push(
+        div()
+            .absolute()
+            .left(px(x))
+            .bottom_0()
+            .w(px(R))
+            .h(px(R))
+            .border_l_1()
+            .border_b_1()
+            .border_color(color)
+            .rounded_bl(px(R))
+            .into_any_element(),
+    );
+    parts.push(
+        div()
+            .absolute()
+            .left(px(x + R))
+            .right_0()
+            .bottom_0()
+            .h(px(1.0))
+            .bg(color)
+            .into_any_element(),
+    );
+    parts
 }
 
 /// A note's direct parent id (NIP-10 marked-e reads right-to-left: the
@@ -892,6 +975,8 @@ fn reply_row(
     idx: usize,
     ev: &Event,
     depth: usize,
+    // The rail's top is dashed (dashed_tops).
+    dashed_top: bool,
     name: String,
     parent_whisper: Option<String>,
     media: &media::Snapshot,
@@ -919,6 +1004,10 @@ fn reply_row(
 
     super::post_menu::on_right_click(div(), ev, handle.clone())
         .group(super::post_menu::group(&format!("reply-{idx}")))
+        .relative()
+        .when(depth > 0, |row| {
+            row.children(reply_rail(indent, dashed_top))
+        })
         .w_full()
         .flex()
         .flex_col()
@@ -1099,6 +1188,14 @@ impl Render for ThreadView {
         let enabled = crate::prefs::get_bool_or("thread_collapse", true);
         let outside = |pk: &PublicKey| self.core.verdict(pk) == Verdict::NotInNetwork;
         let plans = collapse_plan(&replies, &outside, &self.expanded.clone(), enabled);
+        let dashed = dashed_tops(
+            &replies.iter().map(|(_, d)| *d).collect::<Vec<_>>(),
+            &plans
+                .iter()
+                .enumerate()
+                .map(|(i, p)| p.hidden_by.is_none_or(|j| j == i))
+                .collect::<Vec<_>>(),
+        );
 
         let rows = self.row_count();
         if self.list.item_count() != rows {
@@ -1208,6 +1305,7 @@ impl Render for ThreadView {
                                         idx,
                                         ev,
                                         *depth,
+                                        dashed.get(idx).copied().unwrap_or(false),
                                         name,
                                         whispers.get(idx).cloned().flatten(),
                                         &media,
@@ -1446,6 +1544,18 @@ impl ThreadView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rails_start_dashed_where_the_depth_changes() {
+        // root, its reply, a sibling reply, a deeper reply, a folded row,
+        // then back up a level.
+        let depths = [0, 1, 1, 2, 2, 1];
+        let shown = [true, true, true, true, false, true];
+        assert_eq!(
+            super::dashed_tops(&depths, &shown),
+            vec![false, true, false, true, false, true]
+        );
+    }
+
     use super::*;
 
     /// D114: held replies sink below visible siblings, subtrees intact.

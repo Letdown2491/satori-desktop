@@ -139,7 +139,7 @@ impl ProfileView {
             last_visible_end: 0,
             first_visible_start: 0,
             note_ids: HashSet::new(),
-            status: "loading…".into(),
+            status: "Loading…".into(),
             error: None,
             nip05_memo: None,
             copied: None,
@@ -1093,7 +1093,7 @@ impl Render for ProfileView {
                             .gap_4()
                             .px_4()
                             .py_2()
-                            .child(self.tab_btn(ProfileTab::Notes, "Notes", tab, cx))
+                            .child(self.tab_btn(ProfileTab::Notes, "Posts", tab, cx))
                             .child(self.tab_btn(ProfileTab::Photos, "Photos", tab, cx))
                             .child(self.tab_btn(ProfileTab::Videos, "Videos", tab, cx)),
                     ),
@@ -1140,7 +1140,7 @@ impl Render for ProfileView {
                             .text_color(rgb(theme::muted()))
                             .child(if self.status.is_empty() {
                                 match tab {
-                                    ProfileTab::Notes => "No notes here yet.",
+                                    ProfileTab::Notes => "No posts here yet.",
                                     ProfileTab::Photos => "No pictures yet.",
                                     ProfileTab::Videos => "No videos yet.",
                                 }

@@ -93,6 +93,7 @@ Five buttons in this order: **reply, react, zap, repost, add to list**. Repost o
 - **In feeds:** "Replying to Alice" (and "and 2 others") above the post, in muted Inter. Clicking a name opens the profile, clicking the line opens the parent.
 - **In threads:** the rail connects a reply to its parent, so the "Replying to" line is left out. When the parent isn't the post directly above (a branch, an expanded subtree), the rail's top is dashed, as Android draws it.
 - Desktop's ↳ glyph and the parent's quoted line in italics go. A post's own text is the focus.
+- **In notifications:** "On your post" or "On Alice's post" in muted text, with the post's words beneath, since they say which post the notification is about.
 
 **Changes.** Desktop: "Replying to" line in feeds, rail and dashed top in threads.
 

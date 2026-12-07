@@ -378,13 +378,13 @@ impl Composer {
             // `alt` entry (single key=value line per entry).
             i.single_paragraph = true;
             i.tripwire = true;
-            i.placeholder("describe the image, for readers who can't see it")
+            i.placeholder("Describe the image, for readers who can't see it")
         });
         // The GIF picker's search field (D104): single line, harmless.
         let gifs_query = cx.new(|cx| {
             let mut i = Input::new(cx);
             i.multiline = false;
-            i.placeholder("search gifs")
+            i.placeholder("Search GIFs")
         });
         // The GIF picker's search (D104): the field is watched the same
         // way — every CONTENT change re-arms the debounced query. The
@@ -484,7 +484,7 @@ impl Composer {
         if self.posting {
             return;
         }
-        self.status = "choosing files…".into();
+        self.status = "Choosing files…".into();
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
             // Blocking portal dialog on the background executor; one thread
@@ -559,7 +559,7 @@ impl Composer {
                             });
                             fresh.push((id, content_type.into(), bytes));
                         }
-                        Err(e) => this.status = format!("couldn't read {}: {e}", path.display()),
+                        Err(e) => this.status = format!("Couldn't read {}: {e}", path.display()),
                     }
                 }
                 cx.notify();
@@ -579,7 +579,7 @@ impl Composer {
                         PublishEvent::Failed { error, .. } => {
                             let _ = this.update(cx, |this, cx| {
                                 this.attachments.retain(|a| a.id != id);
-                                this.status = format!("upload failed: {error}");
+                                this.status = format!("The upload failed: {error}");
                                 cx.notify();
                             });
                             break;
@@ -920,7 +920,7 @@ impl Composer {
                                 .py_4()
                                 .text_size(px(theme::T_UI))
                                 .text_color(rgb(theme::muted()))
-                                .child("searching…"),
+                                .child("Searching…"),
                         )
                     })
                     .when(!loading && err.is_some(), |d| {
@@ -1133,7 +1133,7 @@ impl Composer {
         }
         let text = self.input.read(cx).content.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
-            self.status = "nothing to say yet".into();
+            self.status = "Write something first.".into();
             cx.notify();
             return;
         }
@@ -1154,7 +1154,7 @@ impl Composer {
         // instant post — the imetas must be final before signing.
         if self.attachments.iter().any(|a| a.imeta.is_none()) {
             self.posting = false;
-            self.status = "waiting for the upload to finish…".into();
+            self.status = "Waiting for the upload to finish…".into();
             cx.notify();
             return;
         }
@@ -1276,7 +1276,7 @@ impl Composer {
                         core.push_drafts();
                         let _ = this.update(cx, |this, cx| {
                             this.posting = false;
-                            this.status = "undone, nothing was sent".into();
+                            this.status = "Undone. Nothing was sent.".into();
                             cx.notify();
                         });
                         return;
@@ -1305,7 +1305,8 @@ impl Composer {
     fn unanswered(this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
         let _ = this.update(cx, |this, cx| {
             this.posting = false;
-            this.status = "no answer. check whether it went out before trying again".into();
+            this.status =
+                "No answer from the relays. Check whether it went out before trying again.".into();
             cx.notify();
         });
     }
@@ -1329,7 +1330,7 @@ impl Composer {
             Some(satori_core::manager::ScheduleEvent::Failed { error }) => {
                 let _ = this.update(cx, |this, cx| {
                     this.posting = false;
-                    this.status = format!("couldn't schedule: {error}");
+                    this.status = format!("Couldn't schedule it: {error}");
                     cx.notify();
                 });
             }
@@ -1349,7 +1350,7 @@ impl Composer {
             .filter(|o| !o.is_empty())
             .collect();
         if question.is_empty() || options.len() < 2 {
-            self.status = "a poll needs a question and two options".into();
+            self.status = "A poll needs a question and two options.".into();
             cx.notify();
             return;
         }
@@ -1402,7 +1403,7 @@ impl Composer {
     fn article_valid(&mut self, cx: &mut Context<Self>) -> bool {
         let draft = self.article_draft(cx);
         if draft.title.is_empty() || draft.body.trim().is_empty() {
-            self.status = "an article needs a title and a body".into();
+            self.status = "An article needs a title and a body.".into();
             cx.notify();
             return false;
         }
@@ -1459,7 +1460,7 @@ impl Composer {
     /// (replies carry no tabs). Pump mirrors the article's.
     fn post_photo(&mut self, cx: &mut Context<Self>) {
         if self.attachments.is_empty() {
-            self.status = "a photo post needs at least one image".into();
+            self.status = "A photo post needs at least one image.".into();
             cx.notify();
             return;
         }
@@ -1468,12 +1469,13 @@ impl Composer {
         // out. Attachments survive the switch.
         if self.attachments.iter().any(Attachment::is_video) {
             self.status =
-                "a photo post takes images; video rides a note (switch tabs to send it)".into();
+                "A photo post takes images. To send a video, switch to the Post or Video tab."
+                    .into();
             cx.notify();
             return;
         }
         if self.attachments.iter().any(|a| a.imeta.is_none()) {
-            self.status = "waiting for the upload to finish…".into();
+            self.status = "Waiting for the upload to finish…".into();
             cx.notify();
             return;
         }
@@ -1496,19 +1498,20 @@ impl Composer {
             return;
         }
         if self.attachments.is_empty() {
-            self.status = "a photo post needs at least one image".into();
+            self.status = "A photo post needs at least one image.".into();
             cx.notify();
             return;
         }
         // Same NIP-68 guard as the instant path.
         if self.attachments.iter().any(Attachment::is_video) {
             self.status =
-                "a photo post takes images; video rides a note (switch tabs to send it)".into();
+                "A photo post takes images. To send a video, switch to the Post or Video tab."
+                    .into();
             cx.notify();
             return;
         }
         if self.attachments.iter().any(|a| a.imeta.is_none()) {
-            self.status = "waiting for the upload to finish…".into();
+            self.status = "Waiting for the upload to finish…".into();
             cx.notify();
             return;
         }
@@ -1548,20 +1551,20 @@ impl Composer {
     /// the photo's.
     fn post_video(&mut self, cx: &mut Context<Self>) {
         if self.attachments.is_empty() {
-            self.status = "a video post needs at least one video".into();
+            self.status = "A video post needs at least one video.".into();
             cx.notify();
             return;
         }
         // NIP-71 spec guard: images ride a note or the photo tab.
         if self.attachments.iter().any(|a| !a.is_video()) {
             self.status =
-                "a video post takes videos; images ride a note or the photo tab (switch tabs to send them)"
+                "A video post takes videos. To send images, switch to the Post or Photo tab."
                     .into();
             cx.notify();
             return;
         }
         if self.attachments.iter().any(|a| a.imeta.is_none()) {
-            self.status = "waiting for the upload to finish…".into();
+            self.status = "Waiting for the upload to finish…".into();
             cx.notify();
             return;
         }
@@ -1584,20 +1587,20 @@ impl Composer {
             return;
         }
         if self.attachments.is_empty() {
-            self.status = "a video post needs at least one video".into();
+            self.status = "A video post needs at least one video.".into();
             cx.notify();
             return;
         }
         // Same NIP-71 guard as the instant path.
         if self.attachments.iter().any(|a| !a.is_video()) {
             self.status =
-                "a video post takes videos; images ride a note or the photo tab (switch tabs to send them)"
+                "A video post takes videos. To send images, switch to the Post or Photo tab."
                     .into();
             cx.notify();
             return;
         }
         if self.attachments.iter().any(|a| a.imeta.is_none()) {
-            self.status = "waiting for the upload to finish…".into();
+            self.status = "Waiting for the upload to finish…".into();
             cx.notify();
             return;
         }
@@ -1633,7 +1636,7 @@ impl Composer {
         if self.posting || self.art_cover_busy {
             return;
         }
-        self.status = "choosing a cover…".into();
+        self.status = "Choosing a cover…".into();
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -1662,7 +1665,7 @@ impl Composer {
                 "webp" => "image/webp",
                 _ => {
                     let _ = this.update(cx, |this, cx| {
-                        this.status = "that's not an image".into();
+                        this.status = "That's not an image.".into();
                         cx.notify();
                     });
                     return;
@@ -1670,14 +1673,14 @@ impl Composer {
             };
             let Ok(bytes) = std::fs::read(&path) else {
                 let _ = this.update(cx, |this, cx| {
-                    this.status = format!("couldn't read {}", path.display());
+                    this.status = format!("Couldn't read {}.", path.display());
                     cx.notify();
                 });
                 return;
             };
             let Ok((_, mut rx)) = this.update(cx, |this, cx| {
                 this.art_cover_busy = true;
-                this.status = "uploading the cover…".into();
+                this.status = "Uploading the cover…".into();
                 cx.notify();
                 let core = this.core.clone();
                 let rx = core.blossom_upload(bytes, content_type.into());
@@ -1695,7 +1698,7 @@ impl Composer {
                     }
                     PublishEvent::Failed { error, .. } => {
                         this.art_cover_busy = false;
-                        this.status = format!("cover upload failed: {error}");
+                        this.status = format!("The cover upload failed: {error}");
                         cx.notify();
                     }
                     _ => {}
@@ -1754,7 +1757,7 @@ impl Composer {
         }
         let text = self.input.read(cx).content.trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
-            self.status = "nothing to say yet".into();
+            self.status = "Write something first.".into();
             cx.notify();
             return;
         }
@@ -1769,7 +1772,7 @@ impl Composer {
         // lands; a failed blob already removed its tile with a word).
         if self.attachments.iter().any(|a| a.imeta.is_none()) {
             self.posting = false;
-            self.status = "waiting for the upload to finish…".into();
+            self.status = "Waiting for the upload to finish…".into();
             cx.notify();
             return;
         }
@@ -2321,7 +2324,7 @@ impl Render for Composer {
                         .bg(rgb(theme::panel()))
                         .overflow_hidden()
                         .child(
-                            seg("tab-note", "Note", tab == Tab::Note)
+                            seg("tab-note", "Post", tab == Tab::Note)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.set_tab(Tab::Note, cx)
                                 })),
@@ -2366,7 +2369,7 @@ impl Render for Composer {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.open_draft(handle, cx) {
                                 this.resume = None;
-                                this.status = "that draft is gone".into();
+                                this.status = "That draft is gone.".into();
                                 cx.notify();
                             }
                         }))
@@ -2470,7 +2473,7 @@ impl Render for Composer {
                             div()
                                 .text_size(px(theme::T_SMALL))
                                 .text_color(rgb(theme::muted()))
-                                .child("the caption rides the box below"),
+                                .child("The caption goes in the box below."),
                         ),
                 )
             })
@@ -2904,7 +2907,7 @@ impl Render for Composer {
                             div()
                                 .text_size(px(theme::T_SMALL))
                                 .text_color(rgb(theme::muted()))
-                                .child("broadcast at:"),
+                                .child("Broadcast at:"),
                         )
                         .child(
                             div()
@@ -3128,7 +3131,7 @@ impl Render for Composer {
                                     }
                                     cx.notify();
                                 }))
-                                .child(if previewing { "preview ✓" } else { "preview" }),
+                                .child(if previewing { "Preview ✓" } else { "Preview" }),
                         )
                     })
                     .child(
@@ -3413,7 +3416,7 @@ impl Composer {
                 .w_full()
                 .text_size(px(theme::T_SMALL))
                 .text_color(rgb(theme::muted()))
-                .child("sign in to preview");
+                .child("Sign in to preview.");
         };
         let snap = media::Snapshot::new(cx);
         let tab = self.tab;
@@ -3591,7 +3594,7 @@ impl Composer {
                 div()
                     .text_size(px(theme::T_SMALL))
                     .text_color(rgb(theme::muted()))
-                    .child("as the feed will render it"),
+                    .child("As the feed will show it"),
             )
             .child(card)
     }

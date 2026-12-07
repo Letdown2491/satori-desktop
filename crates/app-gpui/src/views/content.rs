@@ -823,7 +823,7 @@ pub(crate) fn token_el<V: EventEmitter<Nav> + 'static>(
                     cx.stop_propagation();
                     handle.update(cx, |_, cx| cx.emit(Nav::OpenThread(id)));
                 })
-                .child("↗ note");
+                .child("↗ post");
             with_punct(el, punct)
         }
         Tok::Hashtag(tag) => {
@@ -1058,7 +1058,7 @@ pub fn actor_header<V: EventEmitter<Nav> + 'static>(
     // The work chip belongs to the post, so it shows only when the header
     // is the post's own author (not a reposter's or a notification's).
     let pow = menu
-        .filter(|ev| Some(ev.pubkey) == open_profile)
+        .filter(|ev| show_pow() && Some(ev.pubkey) == open_profile)
         .and_then(satori_core::nip05::pow_shown)
         .map(|bits| pow_chip(format!("{id_prefix}-pow"), bits));
     let menu_button = menu.map(|ev| super::post_menu::button(&id_prefix, ev, handle.clone()));
@@ -1127,8 +1127,34 @@ pub(crate) fn verified_for(
         .then(|| verified_badge(format!("{id_prefix}-verified")).into_any_element())
 }
 
-/// The work chip for `ev`, when it shows one (D149).
+/// Settings, General, Posts: "Show proof of work" (`show_pow`, off by
+/// default). Headers read it every frame, so it is kept here, not read
+/// from the prefs file: 0 = not read yet, 1 = off, 2 = on.
+static SHOW_POW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn show_pow() -> bool {
+    use std::sync::atomic::Ordering;
+    match SHOW_POW.load(Ordering::Relaxed) {
+        0 => {
+            let on = crate::prefs::get_bool_or("show_pow", false);
+            SHOW_POW.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+        v => v == 2,
+    }
+}
+
+/// Turn the proof of work chip on or off, saved for next time.
+pub(crate) fn set_show_pow(on: bool) {
+    crate::prefs::set_bool("show_pow", on);
+    SHOW_POW.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The work chip for `ev`, when it shows one (D149) and the setting is on.
 pub(crate) fn pow_for(id_prefix: &str, ev: &Event) -> Option<AnyElement> {
+    if !show_pow() {
+        return None;
+    }
     satori_core::nip05::pow_shown(ev)
         .map(|bits| pow_chip(format!("{id_prefix}-pow"), bits).into_any_element())
 }

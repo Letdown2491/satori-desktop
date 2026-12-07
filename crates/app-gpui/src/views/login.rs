@@ -629,7 +629,7 @@ impl Render for LoginView {
                                             (Some(uri), _) => {
                                                 format!("{} · click to copy", uri_brief(uri))
                                             }
-                                            (None, _) => "generating…".to_string(),
+                                            (None, _) => "Generating…".to_string(),
                                         }),
                                 )
                                 .into_any_element(),

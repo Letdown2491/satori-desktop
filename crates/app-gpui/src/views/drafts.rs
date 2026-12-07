@@ -146,15 +146,15 @@ impl DraftsView {
         let handle = row.handle;
         let form = row.inner.as_ref().map(|inner| inner.form());
         let label = match (&form, row.kind) {
-            (Some(Ok(form)), _) if form.reply().is_some() => "reply",
-            (Some(Ok(form)), _) if form.quote().is_some() => "quote",
-            (_, Some(1)) => "note",
-            (_, Some(20)) => "photo",
-            (_, Some(21 | 22)) => "video",
-            (_, Some(1068)) => "poll",
-            (_, Some(1111)) => "reply",
-            (_, Some(30023)) => "article",
-            _ => "draft",
+            (Some(Ok(form)), _) if form.reply().is_some() => "Reply",
+            (Some(Ok(form)), _) if form.quote().is_some() => "Quote",
+            (_, Some(1)) => "Post",
+            (_, Some(20)) => "Photo",
+            (_, Some(21 | 22)) => "Video",
+            (_, Some(1068)) => "Poll",
+            (_, Some(1111)) => "Reply",
+            (_, Some(30023)) => "Article",
+            _ => "Draft",
         };
         let snippet = match (&row.inner, &form) {
             (None, _) => "Encrypted".to_string(),
@@ -172,8 +172,8 @@ impl DraftsView {
             _ => None,
         };
         let state = match (&locked, row.synced) {
-            (Some(_), _) => Some("read-only"),
-            (None, false) => Some("not synced"),
+            (Some(_), _) => Some("Read-only"),
+            (None, false) => Some("Not synced"),
             _ => None,
         };
         let full = row
@@ -193,7 +193,7 @@ impl DraftsView {
             .child(
                 div()
                     .id(SharedString::from(format!("draft-{handle}")))
-                    .a11y_button(format!("Open {label}: {snippet}"))
+                    .a11y_button(format!("Open {}: {snippet}", label.to_lowercase()))
                     .cursor_pointer()
                     .w_full()
                     .flex()

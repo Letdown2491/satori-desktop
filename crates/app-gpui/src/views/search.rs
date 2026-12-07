@@ -66,7 +66,7 @@ impl SearchView {
         let input = cx.new(|cx| {
             let mut i = Input::new(cx);
             i.multiline = false; // Enter runs the question, no newline
-            i.placeholder("Search notes…")
+            i.placeholder("Search posts…")
         });
         let focus = input.read(cx).focus_handle(cx);
         Self {
@@ -370,7 +370,7 @@ impl Render for SearchView {
                         .pb_1()
                         .border_b_1()
                         .border_color(rgb(theme::hairline()))
-                        .child(self.tab_btn(SearchTab::Notes, "Notes", cx))
+                        .child(self.tab_btn(SearchTab::Notes, "Posts", cx))
                         .child(self.tab_btn(SearchTab::People, "People", cx)),
                 )
             })
@@ -413,7 +413,7 @@ impl Render for SearchView {
                             .font_family(theme::sans())
                             .text_size(px(theme::t_reader()))
                             .text_color(rgb(theme::muted()))
-                            .child("Search the notes your relays hold."),
+                            .child("Search the posts your relays hold."),
                     )
                     .child(
                         div()

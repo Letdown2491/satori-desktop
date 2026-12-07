@@ -111,51 +111,45 @@ pub struct SettingsView {
     // Toast equivalent (the pane has no header seal to hang one on).
     status: String,
     status_err: bool,
-    // The active tab (issue #2 IA): session-scoped only — the pane reopens
-    // on General; nothing persists.
+    // The active tab: session-scoped only. The pane reopens on Feed, or
+    // on Relays from your menu; nothing persists.
     tab: SettingsTab,
 }
 
-/// The settings tabs (issue #2's IA as amended by D102 and D111), in row
-/// order: General, then what you see (Content, Filters, Trust,
-/// Notifications, each narrowing the last), what you write (Composing),
-/// and the plumbing you set once (Relays, Wallet).
+/// The settings tabs (D143's regroup, after docs/design.md's groups and
+/// the owner's mapping, Dec 6 2026): what you see (Feed), what you write
+/// (Posting), the plumbing you set once (Relays, Wallet), how it looks
+/// (Appearance), and your data (Data). Desktop has nothing yet for the
+/// doc's Account, Privacy and About groups, so they're left out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SettingsTab {
-    General,
-    Content,
-    Filters,
-    Trust,
-    Notifications,
-    Composing,
+pub(crate) enum SettingsTab {
+    Feed,
+    Posting,
     Relays,
     Wallet,
+    Appearance,
+    Data,
 }
 
 impl SettingsTab {
-    /// Row order (issue #2's IA as amended by D102: the read side's
-    /// Content tab joins after General, the write side follows).
-    const ALL: [SettingsTab; 8] = [
-        SettingsTab::General,
-        SettingsTab::Content,
-        SettingsTab::Filters,
-        SettingsTab::Trust,
-        SettingsTab::Notifications,
-        SettingsTab::Composing,
+    /// Row order.
+    const ALL: [SettingsTab; 6] = [
+        SettingsTab::Feed,
+        SettingsTab::Posting,
         SettingsTab::Relays,
         SettingsTab::Wallet,
+        SettingsTab::Appearance,
+        SettingsTab::Data,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            SettingsTab::General => "General",
-            SettingsTab::Content => "Content",
-            SettingsTab::Composing => "Composing",
+            SettingsTab::Feed => "Feed",
+            SettingsTab::Posting => "Posting",
             SettingsTab::Relays => "Relays",
-            SettingsTab::Trust => "Trust",
-            SettingsTab::Filters => "Filters",
-            SettingsTab::Notifications => "Notifications",
             SettingsTab::Wallet => "Wallet",
+            SettingsTab::Appearance => "Appearance",
+            SettingsTab::Data => "Data",
         }
     }
 }
@@ -174,7 +168,8 @@ impl Focusable for SettingsView {
 }
 
 impl SettingsView {
-    pub fn new(core: Arc<Core>, cx: &mut Context<Self>) -> Self {
+    /// Settings opened at `tab` (your menu's Relays row, D143).
+    pub(crate) fn at(core: Arc<Core>, tab: SettingsTab, cx: &mut Context<Self>) -> Self {
         crate::theme::watch(cx); // repaint on theme change
         let p = prefs::load();
         let undo_secs_val = p.undo_seconds.unwrap_or(5);
@@ -245,7 +240,7 @@ impl SettingsView {
             font_picker_open: false,
             font_preview: None,
             font_query: font_query.clone(),
-            tab: SettingsTab::General,
+            tab,
         };
         view.pump_feed(core.fetch_media_servers(), cx);
         view.pump_wallet(cx);
@@ -298,6 +293,12 @@ impl SettingsView {
             }
         })
         .detach();
+        // Opened straight at Relays (your menu): load what the tab's
+        // click would.
+        let mut view = view;
+        if tab == SettingsTab::Relays {
+            view.load_private(cx);
+        }
         view
     }
 
@@ -1059,7 +1060,7 @@ impl SettingsView {
                             .id(SharedString::from(format!("unhide-{hex}")))
                             .cursor_pointer()
                             .text_size(px(theme::T_UI))
-                            .child(theme::pressable(div().child("un-hide")))
+                            .child(theme::pressable(div().child("Unhide")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.unhide_spammer(&hex, cx);
                             })),
@@ -1078,7 +1079,7 @@ impl SettingsView {
         let toggle_label = if self.show_spam {
             "hide".to_string()
         } else {
-            format!("show ({})", report.len())
+            format!("Show ({})", report.len())
         };
         let show = self.show_spam;
         group(title, desc)
@@ -1189,14 +1190,20 @@ impl SettingsView {
     /// The active tab's group column (current_tab is the only dispatch point).
     fn current_tab(&self, cx: &mut Context<Self>) -> Div {
         match self.tab {
-            SettingsTab::General => self.general_tab(cx),
-            SettingsTab::Content => self.content_tab(cx),
-            SettingsTab::Composing => self.composing_tab(cx),
+            // Feed: what the feed carries, then what it holds back, then
+            // whose posts count as in your network, then the bell.
+            SettingsTab::Feed => div()
+                .flex()
+                .flex_col()
+                .child(self.content_tab(cx))
+                .child(self.filters_tab(cx))
+                .child(self.trust_tab(cx))
+                .child(self.notifications_tab(cx)),
+            SettingsTab::Posting => self.composing_tab(cx),
             SettingsTab::Relays => self.relays_tab(cx),
-            SettingsTab::Trust => self.trust_tab(cx),
-            SettingsTab::Filters => self.filters_tab(cx),
-            SettingsTab::Notifications => self.notifications_tab(cx),
             SettingsTab::Wallet => self.wallet_tab(cx),
+            SettingsTab::Appearance => self.appearance_tab(cx),
+            SettingsTab::Data => self.data_tab(cx),
         }
     }
 
@@ -1235,8 +1242,8 @@ impl SettingsView {
                                         .child("Hide machine notes"),
                                 )
                                 .child(muted(
-                                    "Kind-1 events whose entire content is JSON, app data \
-                                     transports, not speech",
+                                    "Kind 1 notes whose whole content is JSON: data apps \
+                                     send each other, not something anyone wrote.",
                                 )),
                         )
                         .child(toggle("machine-notes", machine_hidden))
@@ -1303,7 +1310,7 @@ impl SettingsView {
             .unwrap_or_else(|| format!("Default ({})", theme::SANS));
         let mut g = group(
             "Text",
-            "The font is used across the app. The size applies to notes, replies and articles; menus and labels keep theirs.",
+            "The font is used across the app. The size applies to posts, replies and articles. Menus and labels keep theirs.",
         )
         .child(
             div()
@@ -1466,7 +1473,7 @@ impl SettingsView {
         )
     }
 
-    fn general_tab(&self, cx: &mut Context<Self>) -> Div {
+    fn appearance_tab(&self, cx: &mut Context<Self>) -> Div {
         let dark = self.dark.unwrap_or(true); // None = night (today's default)
         div()
             .flex()
@@ -1517,6 +1524,30 @@ impl SettingsView {
             )
             // --- Text (D123): the reading face and size --------------------
             .child(self.text_group(cx))
+            // --- Posts: what a post's header shows ----------------------------
+            .child(
+                group("Posts", "What shows in a post's header.").child(
+                    wot_row(
+                        "show-pow",
+                        "Show proof of work",
+                        "A \"PoW 21\" chip after the time on posts made with real \
+                     proof of work: how hard the author's app worked to make the \
+                     post, which some relays ask for to keep out spam.",
+                        super::content::show_pow(),
+                    )
+                    .on_click(cx.listener(|_this, _, _, cx| {
+                        super::content::set_show_pow(!super::content::show_pow());
+                        cx.refresh_windows();
+                    })),
+                ),
+            )
+    }
+
+    /// Your data: the list backup and the local store.
+    fn data_tab(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
             // --- List backup: the signed list events ------------------------
             .child(
                 group(
@@ -1698,7 +1729,7 @@ impl SettingsView {
                             div()
                                 .text_size(px(theme::T_SMALL))
                                 .text_color(rgb(theme::muted()))
-                                .child("compacts the store's file"),
+                                .child("Compacts the store's file"),
                         )
                         .child(
                             seal("store-rebuild", "Next launch", theme::muted())
@@ -2343,7 +2374,7 @@ impl SettingsView {
             .child(
                 group(
                     "Wallet",
-                    "Connect a lightning wallet (NIP-47) and the bolt on every note zaps.",
+                    "Connect a lightning wallet (NIP-47) and the bolt on every post zaps.",
                 )
                 .child(
                     div()
@@ -2634,7 +2665,7 @@ impl SettingsView {
                         div()
                             .text_size(px(theme::T_SMALL))
                             .text_color(rgb(theme::err()))
-                            .child("read-dead"),
+                            .child("Not answering reads"),
                     );
                 }
                 if h.write_dead {
@@ -2642,7 +2673,7 @@ impl SettingsView {
                         div()
                             .text_size(px(theme::T_SMALL))
                             .text_color(rgb(theme::warn()))
-                            .child("write-dead"),
+                            .child("Not taking posts"),
                     );
                 }
                 row = row.child(
@@ -2686,9 +2717,9 @@ impl SettingsView {
                         .pt_1()
                         .text_size(px(theme::T_SMALL))
                         .child(theme::pressable(div().child(if self.show_all_relays {
-                            format!("hide the full list ({} relays)", rows.len())
+                            format!("Hide the full list ({} relays)", rows.len())
                         } else {
-                            format!("show all {} relays", rows.len())
+                            format!("Show all {} relays", rows.len())
                         })))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_all_relays = !this.show_all_relays;
@@ -3034,20 +3065,16 @@ mod tests {
 
     #[test]
     fn tab_order_is_the_approved_ia() {
-        // Issue #2's IA as amended by D102 and D111: General first, then
-        // the read side (Content, Filters, Trust, Notifications), the
-        // write side (Composing), the plumbing (Relays, Wallet last).
+        // D143's regroup: Feed, Posting, Relays, Wallet, Appearance, Data.
         assert_eq!(
             SettingsTab::ALL,
             [
-                SettingsTab::General,
-                SettingsTab::Content,
-                SettingsTab::Filters,
-                SettingsTab::Trust,
-                SettingsTab::Notifications,
-                SettingsTab::Composing,
+                SettingsTab::Feed,
+                SettingsTab::Posting,
                 SettingsTab::Relays,
                 SettingsTab::Wallet,
+                SettingsTab::Appearance,
+                SettingsTab::Data,
             ]
         );
         for tab in SettingsTab::ALL {

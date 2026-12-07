@@ -1416,11 +1416,11 @@ impl actions::ActionHost for Feed {
 /// the click does is the tooltip's job, not the label's.
 fn new_notes_label(n: usize) -> String {
     if n == 1 {
-        "1 new note".to_string()
+        "1 new post".to_string()
     } else if n > 99 {
-        "99+ new notes".to_string()
+        "99+ new posts".to_string()
     } else {
-        format!("{n} new notes")
+        format!("{n} new posts")
     }
 }
 
@@ -1710,7 +1710,7 @@ impl Render for Feed {
                         div()
                             .id("new-posts-pill")
                             .a11y_button(if self.loading_new {
-                                "Loading new notes".to_string()
+                                "Loading new posts".to_string()
                             } else {
                                 new_notes_label(n)
                             })
@@ -1728,7 +1728,7 @@ impl Render for Feed {
                                 s.border_color(rgb(theme::vermilion()))
                                     .text_color(rgb(theme::ink()))
                             })
-                            .tooltip(super::shell::tip("Load new notes"))
+                            .tooltip(super::shell::tip("Load new posts"))
                             .on_click(move |_, _, cx| {
                                 handle.update(cx, |feed, cx| {
                                     feed.live_new = 0;
@@ -1745,7 +1745,7 @@ impl Render for Feed {
                                 });
                             })
                             .child(if self.loading_new {
-                                "Loading new notes…".to_string()
+                                "Loading new posts…".to_string()
                             } else {
                                 new_notes_label(n)
                             }),
@@ -1971,7 +1971,7 @@ fn repost_card(
                 .py_3()
                 .text_size(px(theme::T_SMALL))
                 .text_color(rgb(theme::muted()))
-                .child(format!("{name} boosted"))
+                .child(format!("{name} reposted"))
         },
         |note| {
             // The action row speaks for the BOOSTED note: mirrors, picker
@@ -2005,7 +2005,7 @@ fn repost_card(
                         div()
                             .text_size(px(theme::T_UI))
                             .text_color(rgb(theme::muted()))
-                            .child("boosted")
+                            .child("reposted")
                             .into_any_element(),
                     ),
                     time,
@@ -2058,9 +2058,10 @@ fn repost_card(
     )
 }
 
-/// The reply-context whisper: `↳ replying to Name — snippet…`, clickable to
-/// the parent's thread. None for non-replies (nip10: quotes/mentions don't
-/// count). The name resolves through the same profile map as the header.
+/// The reply context (docs/design.md, Reply context): one muted line,
+/// "Replying to Alice and 2 others", above the post's text. A click on the
+/// name opens their profile; anywhere else on the line opens the parent.
+/// None for non-replies (nip10: quotes and mentions don't count).
 fn reply_whisper(
     idx: usize,
     ev: &Event,
@@ -2074,79 +2075,87 @@ fn reply_whisper(
         return None;
     }
     let (parent_id, _relays) = nip10::reply_parent(ev)?;
-    let parent = parents.get(&parent_id);
-    // The name waits for the parent author's profile (the Parents event
-    // hydrates it — see on_event); while it's away the whisper stays
-    // quiet "↳ reply" — raw hex was never text anyone reads.
-    let name = parent
-        .as_ref()
-        .and_then(|p| profiles.get(&p.author))
-        .map(|pr| pr.display());
-    let snippet = parent.and_then(|p| (!p.snippet.is_empty()).then(|| p.snippet.clone()));
+    let tagged: Vec<PublicKey> = ev.tags.public_keys().collect();
+    let (to, others) = reply_audience(
+        ev.pubkey,
+        parents.get(&parent_id).map(|p| p.author),
+        &tagged,
+    );
+    let to = to?;
+    let name = content::display_name(profiles.get(&to), &to);
     let parent_for_open = parent_id.clone();
-    let handle = handle.clone();
+    let handle_parent = handle.clone();
+    let handle_profile = handle.clone();
+    let muted = |text: String| {
+        div()
+            .text_size(px(theme::T_SMALL))
+            .text_color(rgb(theme::muted()))
+            .child(text)
+    };
     Some(
         div()
             // NOT "reply-{idx}": the action row's reply button owns that id
             // one sibling away, and two elements sharing an id path clobber
-            // each other's interaction state — the owner's reply clicks
-            // died exactly here (only reply cards have a whisper).
+            // each other's interaction state.
             .id(SharedString::from(format!("parent-{idx}")))
+            .a11y_button(format!("Replying to {name}, open the post"))
             .cursor_pointer()
             .pl(px(36.0)) // under the note's avatar column
             .flex()
-            .flex_col()
-            .gap_0p5()
+            .items_center()
+            .gap_1()
             .on_click(move |_, _, cx| {
                 let id = parent_for_open.clone();
-                handle.update(cx, |_feed, cx| {
+                handle_parent.update(cx, |_feed, cx| {
                     if let Ok(event_id) = EventId::from_hex(&id) {
                         cx.emit(Nav::OpenThread(event_id));
                     }
                 });
             })
-            // Two voices, no box: the addressed name in ink, the parent's
-            // words in serif italic beneath — the quoted speaker gets their
-            // own texture (sumi-e: whitespace and weight, not rules).
-            .children({
-                let mut rows: Vec<gpui::AnyElement> = Vec::new();
-                match &name {
-                    Some(name) => rows.push(
-                        div()
-                            .text_size(px(theme::T_SMALL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::ink()))
-                            .child(format!("↳ replying to {name}"))
-                            .into_any_element(),
-                    ),
-                    None => rows.push(
-                        div()
-                            .text_size(px(theme::T_SMALL))
-                            .text_color(rgb(theme::muted()))
-                            .child("↳ reply")
-                            .into_any_element(),
-                    ),
-                }
-                if let Some(snippet) = snippet {
-                    // Even before the name lands, the parent's own words
-                    // are worth their line.
-                    rows.push(
-                        // Ink, not muted (owner, Nov 27 2026: the quoted
-                        // words were hard to read); the serif italic
-                        // still sets the quoted voice apart.
-                        div()
-                            .font_family(theme::sans())
-                            .italic()
-                            .text_size(px(theme::T_UI))
-                            .text_color(rgb(theme::ink()))
-                            .child(snippet.clone())
-                            .into_any_element(),
-                    );
-                }
-                rows
-            })
+            .child(muted("Replying to".to_string()))
+            .child(
+                div()
+                    .id(SharedString::from(format!("parent-who-{idx}")))
+                    .a11y_button(format!("Open {name}'s profile"))
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::T_SMALL))
+                    .text_color(rgb(theme::muted()))
+                    .hover(|s| s.text_color(rgb(theme::ink())))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        handle_profile.update(cx, |_, cx| cx.emit(Nav::OpenProfile(to)));
+                    })
+                    .child(name),
+            )
+            .children((others > 0).then(|| {
+                muted(if others == 1 {
+                    "and 1 other".to_string()
+                } else {
+                    format!("and {others} others")
+                })
+            }))
             .into_any_element(),
     )
+}
+
+/// Who a reply is addressed to, and how many others it names: the
+/// parent's author when known, else the first person tagged, never the
+/// replier. Others are the rest of the tagged people, once each.
+fn reply_audience(
+    author: PublicKey,
+    parent_author: Option<PublicKey>,
+    tagged: &[PublicKey],
+) -> (Option<PublicKey>, usize) {
+    let to = parent_author
+        .filter(|pk| *pk != author)
+        .or_else(|| tagged.iter().copied().find(|pk| *pk != author));
+    let mut seen: HashSet<PublicKey> = HashSet::new();
+    let others = tagged
+        .iter()
+        .filter(|pk| **pk != author && Some(**pk) != to && seen.insert(**pk))
+        .count();
+    (to, others)
 }
 
 /// The list's last row: the round-trip note while paging, the caught-up seal
@@ -2209,6 +2218,22 @@ fn trim_target(len: usize, visible_end: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reply_names_its_parent_and_counts_the_others() {
+        let k = || nostr::prelude::Keys::generate().public_key();
+        let (me, alice, bob, carol) = (k(), k(), k(), k());
+        // The parent's author leads, the rest are counted once, and the
+        // replier never counts.
+        assert_eq!(
+            super::reply_audience(me, Some(alice), &[bob, alice, carol, bob, me]),
+            (Some(alice), 2)
+        );
+        // Parent not loaded yet: the first tagged person stands in.
+        assert_eq!(super::reply_audience(me, None, &[me, bob]), (Some(bob), 0));
+        // A reply to yourself with nobody tagged: no line.
+        assert_eq!(super::reply_audience(me, Some(me), &[]), (None, 0));
+    }
+
     use super::*;
     use crate::og;
     use satori_core::media::LinkPreview;
