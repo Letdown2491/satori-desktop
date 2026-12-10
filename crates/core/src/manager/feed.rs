@@ -597,6 +597,24 @@ impl Core {
         rx
     }
 
+    /// The store's newest notes, read back to `anchor` (#94): what the live
+    /// subscription saved since the pane last loaded. No relay trip, so a
+    /// timeline can take new posts in as they arrive. Sends `Loaded`, or
+    /// `Restart` when more arrived than one load shows (#92). A failure
+    /// sends nothing: the next live post asks again.
+    pub fn latest(self: &Arc<Self>, kinds: Vec<Kind>, anchor: Option<u64>) -> FeedRx {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let this = Arc::clone(self);
+        self.rt.spawn(async move {
+            if let Ok(active) = this.active().await
+                && let Ok((page, reached)) = this.page_down_to(&active, &kinds, anchor).await
+            {
+                Self::send_down_to(&tx, page, reached, &mut None);
+            }
+        });
+        rx
+    }
+
     pub(super) async fn refresh_inner(
         self: &Arc<Self>,
         tx: &mpsc::UnboundedSender<FeedEvent>,

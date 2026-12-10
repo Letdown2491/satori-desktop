@@ -155,15 +155,18 @@ pub struct Feed {
     counts: HashMap<EventId, usize>,
     counts_asked: HashSet<EventId>,
     counts_order: VecDeque<EventId>,
-    /// Push signals since the last load (the live subscription): the
-    /// new-notes pill's count. Nothing moves until the reader clicks.
-    /// The new-notes pill's count (Live::Post bumps), zeroed by a click.
-    live_new: usize,
-    /// The pill's click promise: between the click and the first Loaded —
-    /// which since the paint-first refresh is the STORE page, near
-    /// instant — the chip reads "Loading new notes…" instead of a count
-    /// that was just zeroed.
-    loading_new: bool,
+    /// The new posts pill's count (#94): posts that loaded above the
+    /// reader since they left the top. Cleared at the top and by a click.
+    new_above: usize,
+    /// A live post asked for the store's newest page, and the ask hasn't
+    /// gone out yet (one per settle, not one per post).
+    latest_pending: bool,
+    /// More new posts arrived than one load shows while the reader was
+    /// down the timeline: the timeline would start again from the newest
+    /// (#92), so it waits for the pill or the top instead of moving them.
+    held_restart: Option<satori_core::manager::FeedPage>,
+    /// The pill's right-click menu is open.
+    pill_menu: bool,
     /// The optimistic engagement mirrors (engagement.rs): the action row's
     /// glyph state, seeded from core's persisted sets, mutated optimistically.
     engagement: engagement::Engagement,
@@ -375,8 +378,10 @@ impl Feed {
             counts: HashMap::new(),
             counts_asked: HashSet::new(),
             counts_order: VecDeque::new(),
-            live_new: 0,
-            loading_new: false,
+            new_above: 0,
+            latest_pending: false,
+            held_restart: None,
+            pill_menu: false,
             quotes: HashMap::new(),
             poll_tallies: HashMap::new(),
             poll_sel: HashMap::new(),
@@ -435,8 +440,9 @@ impl Feed {
                     feed.pin_window(cx);
                 });
             });
-        // Live push: fresh follow posts bump the new-notes pill (the list
-        // itself never moves on its own — the reader clicks when ready).
+        // Live push: fresh follow posts load above the reader (#94); the
+        // list keeps them on the post they were reading, and the new posts
+        // pill counts what landed above.
         let this = cx.entity().downgrade();
         let mut live_rx = feed.core.subscribe_live();
         cx.spawn(async move |_, cx| {
@@ -469,8 +475,7 @@ impl Feed {
                                 ) {
                                     return;
                                 }
-                                feed.live_new += 1;
-                                cx.notify();
+                                feed.want_latest(cx);
                             })
                             .is_err()
                         {
@@ -790,17 +795,18 @@ impl Feed {
         };
         let mut reflow = Reflow::Reset;
         let before = self.list_len();
+        // The rows on screen before a load, to find where new ones go.
+        let mut shown: HashSet<EventId> = HashSet::new();
         match ev {
             FeedEvent::Loaded(page) => {
-                self.absorb(page.notes, page.profiles, cx);
+                shown = self.note_ids.clone();
+                shown.extend(self.absorb(page.notes, page.profiles, cx));
                 self.want_parents(cx);
                 self.want_counts(cx);
                 self.status.clear();
                 self.first_load = false;
                 self.first_load_slow = false;
                 self.error = None;
-                // The badge click's promise is kept: the notes are in place.
-                self.loading_new = false;
                 // The bookmark list is finite (D38) — never page it.
                 self.has_more = !matches!(self.mode, FeedMode::Bookmarks);
                 self.dry_rounds = 0;
@@ -816,7 +822,7 @@ impl Feed {
                 }
                 self.paging = false;
                 let old = self.notes.len();
-                self.absorb(page.notes, page.profiles, cx);
+                let _ = self.absorb(page.notes, page.profiles, cx);
                 self.want_parents(cx);
                 self.want_counts(cx);
                 if self.notes.len() > old {
@@ -899,8 +905,6 @@ impl Feed {
                 self.first_load_slow = false;
                 // A failed round trip must not wedge the end cap.
                 self.paging = false;
-                // ...nor the pill's loading state.
-                self.loading_new = false;
             }
             _ => {}
         }
@@ -915,8 +919,12 @@ impl Feed {
             Reflow::Reset if restart => {
                 self.list.reset(self.list_len());
                 self.scroll_top();
+                self.new_above = 0;
+                self.held_restart = None;
             }
-            Reflow::Reset if self.list_len() != before => self.list.reset(self.list_len()),
+            // New rows go in where they belong, one splice per run, so the
+            // reader stays on the same post at the same offset (#94).
+            Reflow::Reset if self.list_len() != before => self.insert_rows(&shown),
             Reflow::Append(old) => {
                 // splice inserts `count` items at `old`, keeping the suffix:
                 // total = old + count + (state_total − old). The state was in
@@ -936,7 +944,116 @@ impl Feed {
         cx.notify();
     }
 
-    fn absorb(&mut self, notes: Vec<Event>, profiles: Vec<Profile>, cx: &mut Context<Self>) {
+    /// Tell the list about the rows a load added (#94), keeping the reader
+    /// on the same post: GPUI moves its anchor along with rows spliced in
+    /// above it. At the very top the anchor is the row number, so new
+    /// posts show at once; anywhere else they wait above and the pill
+    /// counts them. The j/k cursor and the visible range move with them.
+    fn insert_rows(&mut self, shown: &HashSet<EventId>) {
+        let ids: Vec<EventId> = self.notes.iter().map(|n| n.id).collect();
+        let runs = insert_runs(shown, &ids);
+        let added: usize = runs.iter().map(|(_, len)| len).sum();
+        // A list that never learned its rows (the first load: it starts
+        // with none, not even the end cap) is told them all at once.
+        if self.list.item_count() + added != self.list_len() {
+            self.list.reset(self.list_len());
+            return;
+        }
+        let at_top = self.at_top();
+        let mut anchor = self.list.logical_scroll_top().item_ix;
+        let mut above = 0;
+        for (at, len) in runs {
+            self.list.splice(at..at, len);
+            if !at_top && at <= anchor {
+                above += len;
+                anchor += len;
+            }
+        }
+        // At the top new posts show at once. Once the reader has scrolled,
+        // GPUI anchors row 0 to its post like any other, so put them back
+        // at the top explicitly.
+        if at_top {
+            self.list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        }
+        if above > 0 {
+            self.new_above += above;
+            self.cursor += above;
+            self.last_visible_end += above;
+        }
+    }
+
+    /// The reader is at the very top of the timeline.
+    fn at_top(&self) -> bool {
+        let top = self.list.logical_scroll_top();
+        top.item_ix == 0 && f32::from(top.offset_in_item) <= 0.5
+    }
+
+    /// A live post arrived (#94): load the store's newest page after a
+    /// short settle, so a burst of posts is one load.
+    fn want_latest(&mut self, cx: &mut Context<Self>) {
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+        if self.latest_pending {
+            return;
+        }
+        self.latest_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            let _ = this.update(cx, |feed, cx| {
+                feed.latest_pending = false;
+                let mut rx = feed.core.latest(feed.mode.kinds(), feed.refresh_anchor());
+                cx.spawn(async move |this, cx| {
+                    while let Some(ev) = rx.recv().await {
+                        let _ = this.update(cx, |feed, cx| feed.on_latest(ev, cx));
+                    }
+                })
+                .detach();
+            });
+        })
+        .detach();
+    }
+
+    /// A live load landed. A restart would move a reader who is down the
+    /// timeline, so it waits for the pill or the top (#92's rule kept).
+    fn on_latest(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
+        match ev {
+            FeedEvent::Restart(page) if !self.at_top() => {
+                let newest = self.notes.first().map(|n| self.order_ts(n));
+                let fresh = page
+                    .notes
+                    .iter()
+                    .filter(|n| newest.is_none_or(|t| n.created_at > t))
+                    .count();
+                self.new_above = self.new_above.max(fresh);
+                self.held_restart = Some(page);
+                cx.notify();
+            }
+            ev => self.on_event(ev, cx),
+        }
+    }
+
+    /// The pill was clicked, or the reader reached the top: show the
+    /// newest posts. A held restart starts the timeline again from them.
+    fn show_newest(&mut self, cx: &mut Context<Self>) {
+        self.new_above = 0;
+        self.pill_menu = false;
+        match self.held_restart.take() {
+            Some(page) => self.on_event(FeedEvent::Restart(page), cx),
+            None => self.scroll_top(),
+        }
+        cx.notify();
+    }
+
+    /// Add a page's notes to the window. Returns the ids of the versions
+    /// that replaced a row in place (#104).
+    fn absorb(
+        &mut self,
+        notes: Vec<Event>,
+        profiles: Vec<Profile>,
+        cx: &mut Context<Self>,
+    ) -> Vec<EventId> {
         self.absorb_profiles(profiles, cx);
         // Mention candidates from the notes actually INSERTED (the loop
         // dedups): re-scanning the whole window re-classified every token
@@ -1013,8 +1130,8 @@ impl Feed {
             .sort_by_key(|n| std::cmp::Reverse(slots.get(&n.id).copied().unwrap_or(n.created_at)));
         // A replaced row may change height; the list's count is unchanged
         // and the reader's anchor stays on its row.
-        for id in replaced {
-            if let Some(ix) = self.notes.iter().position(|n| n.id == id) {
+        for id in &replaced {
+            if let Some(ix) = self.notes.iter().position(|n| n.id == *id) {
                 self.list.remeasure_items(ix..ix + 1);
             }
         }
@@ -1041,6 +1158,7 @@ impl Feed {
         // idle-staring at it for minutes; the grace window cannot cover
         // an idle pane — only renders touch).
         self.pin_window(cx);
+        replaced
     }
 
     /// Put `note`, a newer version of the post at row `ix`, in that row
@@ -1762,6 +1880,18 @@ impl Render for Feed {
         // the new posts pill in that spot instead (D152).
         let show_top_pill =
             matches!(self.mode, FeedMode::Profile(_)) && self.top_pill.observe(&self.list);
+        // Reaching the top shows the new posts and clears the count (#94).
+        if self.at_top() {
+            self.new_above = 0;
+            if self.held_restart.is_some() {
+                cx.defer_in(_window, |feed, _, cx| feed.show_newest(cx));
+            }
+        }
+        if self.new_above == 0 {
+            self.pill_menu = false;
+        }
+        let show_new_pill = self.new_above > 0 && !new_posts_hidden();
+        let (new_above, pill_menu, new_handle) = (self.new_above, self.pill_menu, handle.clone());
         let media = media::Snapshot::new(cx);
         let snap = self.snap.as_ref().unwrap();
         let empty = snap.notes.is_empty();
@@ -1815,60 +1945,6 @@ impl Render for Feed {
                         });
                     },
                 ))
-            })
-            // The new-notes pill (the live subscription's push signal):
-            // a small centered chip on the washi — content-sized, not a
-            // pane-wide bar. Nothing else moves; the reader decides when
-            // the list turns over.
-            .when(self.live_new > 0 && !empty, |d| {
-                let n = self.live_new;
-                let handle = handle.clone();
-                d.child(
-                    div().w_full().flex().justify_center().child(
-                        div()
-                            .id("new-posts-pill")
-                            .a11y_button(if self.loading_new {
-                                "Loading new posts".to_string()
-                            } else {
-                                new_notes_label(n)
-                            })
-                            .cursor_pointer()
-                            .flex_none()
-                            .mb_1()
-                            .px_4()
-                            .py_1p5()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(theme::hairline()))
-                            .text_size(px(theme::T_SMALL))
-                            .text_color(rgb(theme::vermilion()))
-                            .hover(|s| {
-                                s.border_color(rgb(theme::vermilion()))
-                                    .text_color(rgb(theme::ink()))
-                            })
-                            .tooltip(super::shell::tip("Load new posts"))
-                            .on_click(move |_, _, cx| {
-                                handle.update(cx, |feed, cx| {
-                                    feed.live_new = 0;
-                                    // The chip keeps its promise visibly:
-                                    // "Loading new notes…" until the first
-                                    // Loaded — the paint-first refresh makes
-                                    // that the store page, near instant.
-                                    feed.loading_new = true;
-                                    feed.scroll_top();
-                                    let rx =
-                                        feed.core.refresh(feed.mode.kinds(), feed.refresh_anchor());
-                                    feed.pump(rx, cx);
-                                    cx.notify();
-                                });
-                            })
-                            .child(if self.loading_new {
-                                "Loading new posts…".to_string()
-                            } else {
-                                new_notes_label(n)
-                            }),
-                    ),
-                )
             })
             .child(
                 // The centered timeline column (the web app's reading width).
@@ -2029,7 +2105,147 @@ impl Render for Feed {
                     });
                 }))
             })
+            // The new posts pill (#94): top center while new posts wait
+            // above the reader, as on Android.
+            .when(show_new_pill, |d| {
+                d.child(new_posts_pill(new_above, pill_menu, new_handle))
+            })
     }
+}
+
+/// The new posts pill and its right-click menu (#94). Clicking jumps to
+/// the newest post; the menu hides the pill until restart or for good.
+fn new_posts_pill(n: usize, menu: bool, handle: Entity<Feed>) -> impl IntoElement {
+    let click = handle.clone();
+    let right = handle.clone();
+    let close = handle.clone();
+    let item = |id: &'static str, label: &'static str, forever: bool, handle: Entity<Feed>| {
+        div()
+            .id(id)
+            .a11y_button(label)
+            .cursor_pointer()
+            .px_3()
+            .py_1p5()
+            .rounded(px(theme::R_INPUT))
+            .text_size(px(theme::T_UI))
+            .text_color(rgb(theme::ink()))
+            .hover(|s| s.bg(theme::hover_wash()))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                hide_new_posts(forever);
+                handle.update(cx, |feed, cx| {
+                    feed.pill_menu = false;
+                    cx.notify();
+                });
+                cx.refresh_windows();
+            })
+            .child(label)
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            div()
+                .id("new-posts-pill")
+                .a11y_button(new_notes_label(n))
+                .mt_2()
+                .cursor_pointer()
+                .flex_none()
+                .px_4()
+                .py_1p5()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(theme::hairline()))
+                .bg(rgb(theme::washi()))
+                .text_size(px(theme::T_SMALL))
+                .text_color(rgb(theme::vermilion()))
+                .hover(|s| {
+                    s.border_color(rgb(theme::vermilion()))
+                        .text_color(rgb(theme::ink()))
+                })
+                .tooltip(super::shell::tip("Show new posts · right-click to hide"))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    click.update(cx, |feed, cx| {
+                        feed.show_newest(cx);
+                        // The relays may know posts the live subscription
+                        // missed: ask them too, as the old pill did.
+                        let rx = feed.core.refresh(feed.mode.kinds(), feed.refresh_anchor());
+                        feed.pump(rx, cx);
+                    });
+                })
+                .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
+                    cx.stop_propagation();
+                    right.update(cx, |feed, cx| {
+                        feed.pill_menu = !feed.pill_menu;
+                        cx.notify();
+                    });
+                })
+                .child(format!("↑ {}", new_notes_label(n))),
+        )
+        .when(menu, |d| {
+            // The repost menu's card (actions.rs); a click anywhere else
+            // closes it.
+            d.child(
+                div()
+                    .id("new-posts-menu")
+                    .occlude()
+                    .mt_1()
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(theme::R_INPUT))
+                    .border_1()
+                    .border_color(rgb(theme::hairline()))
+                    .bg(rgb(theme::washi()))
+                    .shadow_md()
+                    .on_mouse_down_out(move |_, _, cx| {
+                        close.update(cx, |feed, cx| {
+                            feed.pill_menu = false;
+                            cx.notify();
+                        });
+                    })
+                    .child(item(
+                        "new-posts-hide-session",
+                        "Hide until restart",
+                        false,
+                        handle.clone(),
+                    ))
+                    .child(item("new-posts-hide-forever", "Hide forever", true, handle)),
+            )
+        })
+}
+
+/// "Hide until restart": every timeline's pill, for this run of Satori.
+static NEW_POSTS_HIDDEN_NOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the new posts pill is hidden (#94): until restart, or for good
+/// (Settings, Feed brings it back).
+pub(crate) fn new_posts_hidden() -> bool {
+    NEW_POSTS_HIDDEN_NOW.load(std::sync::atomic::Ordering::Relaxed)
+        || crate::prefs::get_bool_or("new_posts_button_hidden", false)
+}
+
+/// Hide the pill until restart, or for good.
+fn hide_new_posts(forever: bool) {
+    NEW_POSTS_HIDDEN_NOW.store(true, std::sync::atomic::Ordering::Relaxed);
+    if forever {
+        crate::prefs::set_bool("new_posts_button_hidden", true);
+    }
+}
+
+/// Settings, Feed: show or hide the pill for good. Showing it also undoes
+/// "Hide until restart".
+pub(crate) fn set_new_posts_hidden(hidden: bool) {
+    NEW_POSTS_HIDDEN_NOW.store(hidden, std::sync::atomic::Ordering::Relaxed);
+    crate::prefs::set_bool("new_posts_button_hidden", hidden);
 }
 
 /// Every media URL one card paints: the author's avatar, the body's
@@ -2332,6 +2548,23 @@ fn end_cap(paging: bool, more: bool) -> Div {
 /// CEIL/KEEP: the window oscillates 1000 → 400 notes (~KB each; the snap
 /// rebuild clones it). MARGIN: a wheel tick past the trigger can't shrink
 /// the visible range retroactively — 80 rows of headroom is generous.
+/// Where a load's new rows go (#94): runs of ids in `after` that weren't
+/// `shown`, as (index, length) in `after`'s order. Applied in order, each
+/// index is already right, since the runs before it are in place.
+fn insert_runs(shown: &HashSet<EventId>, after: &[EventId]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, id) in after.iter().enumerate() {
+        if shown.contains(id) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((at, len)) if *at + *len == i => *len += 1,
+            _ => runs.push((i, 1)),
+        }
+    }
+    runs
+}
+
 fn trim_target(len: usize, visible_end: usize) -> Option<usize> {
     const CEIL: usize = 1000;
     const KEEP: usize = 400;
@@ -2363,6 +2596,21 @@ mod tests {
 
     use super::*;
     use crate::og;
+
+    #[test]
+    fn new_rows_go_in_runs_where_they_belong() {
+        let ids: Vec<EventId> = (0u8..8)
+            .map(|i| EventId::from_byte_array([i; 32]))
+            .collect();
+        let shown: HashSet<EventId> = [ids[2], ids[3], ids[6]].into_iter().collect();
+        assert_eq!(
+            insert_runs(&shown, &ids),
+            vec![(0, 2), (4, 2), (7, 1)],
+            "above, between and below the rows shown"
+        );
+        assert!(insert_runs(&ids.iter().copied().collect(), &ids).is_empty());
+        assert_eq!(insert_runs(&HashSet::new(), &ids), vec![(0, 8)]);
+    }
     use satori_core::media::LinkPreview;
 
     fn ev_with(content: &str) -> Event {

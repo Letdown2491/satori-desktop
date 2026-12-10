@@ -332,3 +332,35 @@ fn the_back_to_top_pill_follows_the_readers_scrolling(cx: &mut TestAppContext) {
     assert!(!pill.observe(&h.state));
     assert_eq!(h.top(), (0, 0.));
 }
+
+// --- new posts (#94): loads land above the reader without moving them.
+
+#[gpui::test]
+fn two_loads_of_one_refresh_dont_move_the_reader(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.scroll_by(205.);
+    // The store's page, then the relays': new posts above, and one that
+    // lands between posts already shown.
+    h.insert(0, rows(100..104, 30.));
+    h.insert(0, rows(200..202, 25.));
+    h.insert(9, rows(300..301, 20.));
+    assert_eq!(h.top(), (10, 5.));
+}
+
+/// GPUI anchors row 0 to its post once the reader has scrolled, so a
+/// reader back at the top would have new posts hidden above them. The
+/// feed puts them back at the top explicitly (`Feed::insert_rows`).
+#[gpui::test]
+fn a_reader_back_at_the_top_is_put_back_on_the_newest(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.scroll_by(205.);
+    h.scroll_to(0, 0.);
+    h.insert(0, rows(100..103, 20.));
+    assert_eq!(
+        h.top(),
+        (0, 0.),
+        "GPUI kept the reader on the old first post"
+    );
+    h.scroll_to(0, 0.);
+    assert_eq!(h.top(), (100, 0.));
+}

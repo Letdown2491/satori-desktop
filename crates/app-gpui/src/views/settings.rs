@@ -1196,6 +1196,7 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .child(self.content_tab(cx))
+                .child(self.new_posts_group(cx))
                 .child(self.filters_tab(cx))
                 .child(self.trust_tab(cx))
                 .child(self.notifications_tab(cx)),
@@ -1205,6 +1206,29 @@ impl SettingsView {
             SettingsTab::Appearance => self.appearance_tab(cx),
             SettingsTab::Data => self.data_tab(cx),
         }
+    }
+
+    /// The new posts pill (#94): its right-click menu hides it, and this
+    /// brings it back, as Android's setting does.
+    fn new_posts_group(&self, cx: &mut Context<Self>) -> Div {
+        let hidden = super::feed::new_posts_hidden();
+        group(
+            "New posts",
+            "What happens when new posts arrive while you read.",
+        )
+        .child(
+            wot_row(
+                "hide-new-posts",
+                "Hide the new posts button",
+                "Hide the button that appears at the top when new posts arrive. \
+                 They still load above where you are reading.",
+                hidden,
+            )
+            .on_click(cx.listener(move |_this, _, _, cx| {
+                super::feed::set_new_posts_hidden(!hidden);
+                cx.refresh_windows();
+            })),
+        )
     }
 
     /// The read side (D102): what the feed carries. The kind catalog is
