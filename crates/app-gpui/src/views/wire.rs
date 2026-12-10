@@ -71,6 +71,9 @@ pub struct WireView {
     /// The quiet status whisper (the failure voice).
     status: String,
     list: ListState,
+    /// The type filter shows, greyed out (#129): relay feeds can't be
+    /// filtered yet.
+    type_bar: bool,
     /// The render snapshot rebuilds on the next render after this.
     snap_dirty: bool,
     snap: Option<WireSnap>,
@@ -100,11 +103,17 @@ impl WireView {
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             snap_dirty: true,
             snap: None,
+            type_bar: false,
         };
         view.pump(cx);
         // The wallet broadcast (D20): the rows' bolts follow every zap.
         engagement::pump_wallet(&view.core, &cx.entity(), cx);
         view
+    }
+
+    /// Show the greyed type filter (#129): a relay home feed or column.
+    pub(crate) fn set_type_bar(&mut self, on: bool) {
+        self.type_bar = on;
     }
 
     /// Back to the top (a column header click).
@@ -427,6 +436,9 @@ impl Render for WireView {
         let host = self.relay.clone();
         let reduced_motion = actions::reduced_motion(cx);
         let core = self.core.clone();
+        let type_bar = self
+            .type_bar
+            .then(|| super::type_strip::strip("wire", None, None));
 
         div()
             .flex_1()
@@ -437,6 +449,7 @@ impl Render for WireView {
             .font_family(theme::sans())
             .flex()
             .flex_col()
+            .children(type_bar)
             .child(
                 div()
                     .flex_1()

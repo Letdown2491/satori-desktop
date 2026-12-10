@@ -22,11 +22,15 @@ use satori_core::nip::nip10;
 use super::{actions, cards, content, engagement, nav::Nav, quotes, states};
 use crate::{icons, media, theme};
 
-/// The sidebar's Browse pages (D126): one type of post, from follows.
-/// Photos and Videos are the dedicated kinds only, not notes that carry
-/// media.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// A feed's type (#129), and the sidebar's Browse pages (D126), which
+/// are the same feeds from follows: one type of post. Photos and Videos
+/// are the dedicated kinds only, not notes that carry media. "All" is no
+/// type (`None` where a feed's type is an `Option<Browse>`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(crate) enum Browse {
+    /// Notes and reposts of notes; quotes are notes too (Android's
+    /// `FeedContentFilter.NOTES_ONLY`). Not a Browse page.
+    Notes,
     Articles,
     Photos,
     Videos,
@@ -42,8 +46,18 @@ impl Browse {
         Browse::Polls,
     ];
 
+    /// The type filter's order (Android's list, after All).
+    pub(crate) const TYPES: [Browse; 5] = [
+        Browse::Notes,
+        Browse::Articles,
+        Browse::Photos,
+        Browse::Videos,
+        Browse::Polls,
+    ];
+
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Browse::Notes => "Notes",
             Browse::Articles => "Articles",
             Browse::Photos => "Photos",
             Browse::Videos => "Videos",
@@ -54,6 +68,7 @@ impl Browse {
     /// Its saved-column key. "articles" is older than Browse: keep it.
     pub(crate) fn key(self) -> &'static str {
         match self {
+            Browse::Notes => "notes",
             Browse::Articles => "articles",
             Browse::Photos => "photos",
             Browse::Videos => "videos",
@@ -62,11 +77,15 @@ impl Browse {
     }
 
     pub(crate) fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|b| b.key() == key)
+        Self::TYPES.into_iter().find(|b| b.key() == key)
     }
 
     fn kinds(self) -> Vec<Kind> {
+        // Android's FeedContentFilter kinds (#129), except zap polls
+        // (6969), which Android counts as polls but desktop can't draw
+        // yet: they would show as unknown-kind cards.
         let kinds: &[u16] = match self {
+            Browse::Notes => &[1, 6],
             Browse::Articles => &[30023],
             Browse::Photos => &[20],
             Browse::Videos => &[21, 22],
@@ -78,12 +97,13 @@ impl Browse {
 
 /// Which surface a feed pane carries: the timeline (the visible catalog),
 /// the articles shelf (kind 30023 from the same follows), or a hashtag
-/// timeline (Phase 2 §4.2 — the `#t` filter, any author).
+/// timeline (Phase 2 §4.2 — the `#t` filter, any author), of one type
+/// or all (#129).
 #[derive(Clone, PartialEq)]
 pub(crate) enum FeedMode {
     Timeline,
     Browse(Browse),
-    Hashtag(String),
+    Hashtag(String, Option<Browse>),
     /// One author's notes — the profile page's Notes tab (an embedded Feed
     /// entity; the profile view only renders the header + media strips).
     Profile(PublicKey),
@@ -122,11 +142,11 @@ impl FeedMode {
             // on the mode (the tag/author filter is the query; there's no
             // follow set). The kinds themselves honor the content prefs.
             FeedMode::Timeline
-            | FeedMode::Hashtag(_)
+            | FeedMode::Hashtag(_, None)
             | FeedMode::Profile(_)
             | FeedMode::Bookmarks => satori_core::store::visible_kinds(),
             // Asked for by name, so the content prefs don't apply.
-            FeedMode::Browse(which) => which.kinds(),
+            FeedMode::Browse(which) | FeedMode::Hashtag(_, Some(which)) => which.kinds(),
         }
     }
 }
@@ -167,6 +187,8 @@ pub struct Feed {
     held_restart: Option<satori_core::manager::FeedPage>,
     /// The pill's right-click menu is open.
     pill_menu: bool,
+    /// The type filter shows at the top (#129).
+    type_bar: bool,
     /// The optimistic engagement mirrors (engagement.rs): the action row's
     /// glyph state, seeded from core's persisted sets, mutated optimistically.
     engagement: engagement::Engagement,
@@ -317,14 +339,39 @@ impl Feed {
     /// The hashtag timeline (Phase 2 §4.2): the `#t` filter, any author —
     /// opened by tapping a #tag in a note body.
     pub fn hashtag(core: Arc<Core>, tag: String, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(core, FeedMode::Hashtag(tag), cx)
+        Self::with_mode(core, FeedMode::Hashtag(tag, None), cx)
+    }
+
+    /// A hashtag feed of one type (#129): the home source picker's.
+    pub(crate) fn hashtag_of(
+        core: Arc<Core>,
+        tag: String,
+        ty: Option<Browse>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_mode(core, FeedMode::Hashtag(tag, ty), cx)
+    }
+
+    /// The feed's type (#129): None is All.
+    pub(crate) fn feed_type(&self) -> Option<Browse> {
+        match self.mode {
+            FeedMode::Browse(which) | FeedMode::Hashtag(_, Some(which)) => Some(which),
+            _ => None,
+        }
+    }
+
+    /// Show the type filter at the top (#129): the home feed and its
+    /// columns. The shell turns it on; it swaps the feed when a type is
+    /// picked, so each type keeps its own place.
+    pub(crate) fn set_type_bar(&mut self, on: bool) {
+        self.type_bar = on;
     }
 
     /// The hashtag feed's tag (the columns workspace pins it — the drill
     /// title row's + Column affordance reads it). None on other modes.
     pub fn tag(&self) -> Option<String> {
         match &self.mode {
-            FeedMode::Hashtag(tag) => Some(tag.clone()),
+            FeedMode::Hashtag(tag, _) => Some(tag.clone()),
             _ => None,
         }
     }
@@ -382,6 +429,7 @@ impl Feed {
             latest_pending: false,
             held_restart: None,
             pill_menu: false,
+            type_bar: false,
             quotes: HashMap::new(),
             poll_tallies: HashMap::new(),
             poll_sel: HashMap::new(),
@@ -455,24 +503,12 @@ impl Feed {
                         // and tick every broadcast for the process's life).
                         if this
                             .update(cx, |feed, cx| {
-                                // A follow's fresh post needn't carry this
-                                // hashtag — no new-notes pill on hashtag feeds.
-                                // Author feeds likewise: the pill would sit
-                                // under the profile's own header, noise. The
-                                // The Bookmarks page (D38) too: a follow's
-                                // post is not a new bookmark. And ARTICLES:
-                                // in multicolumn view the reader watches both
-                                // timelines; a follow's fresh long-form lit
-                                // both pills — the notes timeline is where
-                                // "new" is announced (the articles column
-                                // catches up on its own refresh).
-                                if matches!(
-                                    feed.mode,
-                                    FeedMode::Hashtag(_)
-                                        | FeedMode::Profile(_)
-                                        | FeedMode::Bookmarks
-                                        | FeedMode::Browse(_)
-                                ) {
+                                // Live posts come from follows, so only
+                                // follows feeds take them in: the timeline
+                                // and its typed pages (#129), whose store
+                                // read keeps only their type. Not hashtag,
+                                // author or bookmark feeds.
+                                if !matches!(feed.mode, FeedMode::Timeline | FeedMode::Browse(_)) {
                                     return;
                                 }
                                 feed.want_latest(cx);
@@ -510,7 +546,7 @@ impl Feed {
         // Hashtag feeds have no follow set to deep-fetch — the tag filter
         // IS the query (profile()-shaped); the rest bootstrap as usual.
         let boot = match &feed.mode {
-            FeedMode::Hashtag(tag) => feed.core.hashtag(tag.clone()),
+            FeedMode::Hashtag(tag, _) => feed.core.hashtag(tag.clone(), feed.mode.kinds()),
             FeedMode::Profile(who) => feed.core.profile(*who),
             FeedMode::Bookmarks => feed.core.bookmarked_notes(),
             _ => feed.core.bootstrap(feed.mode.kinds()),
@@ -533,7 +569,7 @@ impl Feed {
     /// The shell header's title — the raw-cased tag on hashtag panes.
     pub fn header(&self) -> String {
         match &self.mode {
-            FeedMode::Hashtag(tag) => format!("#{tag}"),
+            FeedMode::Hashtag(tag, _) => format!("#{tag}"),
             FeedMode::Timeline => "Feed".into(),
             FeedMode::Browse(which) => which.label().into(),
             FeedMode::Bookmarks => "Bookmarks".into(),
@@ -625,7 +661,10 @@ impl Feed {
         // trimmed the tail since this page was ordered.
         let oldest = self.oldest_ts.unwrap_or(0);
         let rx = match &self.mode {
-            FeedMode::Hashtag(tag) => self.core.hashtag_older(tag.clone(), oldest),
+            FeedMode::Hashtag(tag, _) => {
+                self.core
+                    .hashtag_older(tag.clone(), oldest, self.mode.kinds())
+            }
             FeedMode::Profile(who) => self.core.profile_older(*who, oldest),
             _ => self.core.older(oldest, self.mode.kinds()),
         };
@@ -761,7 +800,7 @@ impl Feed {
         // Nothing to show yet: loading again, not "Quiet here".
         self.first_load = self.notes.is_empty();
         let rx = match &self.mode {
-            FeedMode::Hashtag(tag) => self.core.hashtag(tag.clone()),
+            FeedMode::Hashtag(tag, _) => self.core.hashtag(tag.clone(), self.mode.kinds()),
             FeedMode::Profile(who) => self.core.profile(*who),
             FeedMode::Bookmarks => self.core.bookmarked_notes(),
             _ => self.core.refresh(self.mode.kinds(), self.refresh_anchor()),
@@ -1091,6 +1130,14 @@ impl Feed {
             // (a kind-6 payload is the original event's JSON; raw text
             // would leak it).
             if u16::from(note.kind) == 6 && content::repost_inner_cached(&note).is_none() {
+                continue;
+            }
+            // Notes (#129): a repost shows the original post, so only
+            // reposted notes belong (Android's NOTES_ONLY).
+            if self.feed_type() == Some(Browse::Notes)
+                && u16::from(note.kind) == 6
+                && content::repost_inner_cached(&note).is_none_or(|i| i.kind != Kind::TextNote)
+            {
                 continue;
             }
             if self.note_ids.contains(&note.id) {
@@ -1897,6 +1944,18 @@ impl Render for Feed {
         let empty = snap.notes.is_empty();
         let top_handle = handle.clone();
 
+        // The type filter (#129): home feeds and their columns.
+        let type_bar = self.type_bar.then(|| {
+            let pick = handle.clone();
+            super::type_strip::strip(
+                &format!("feed-{}", handle.entity_id()),
+                self.feed_type(),
+                Some(std::rc::Rc::new(move |ty, cx: &mut gpui::App| {
+                    pick.update(cx, |_, cx| cx.emit(Nav::ChooseType(ty)));
+                })),
+            )
+        });
+
         div()
             .relative()
             .flex_1()
@@ -1909,6 +1968,7 @@ impl Render for Feed {
             .font_family(theme::sans())
             .flex()
             .flex_col()
+            .children(type_bar)
             // Relay status line — the shell header carries the title now, so
             // this only speaks when there's something to say (loading; the
             // errors have their own strip below, §4.3).
@@ -2678,7 +2738,7 @@ mod browse_tests {
 
     #[test]
     fn saved_columns_reopen_on_their_page() {
-        for which in Browse::ALL {
+        for which in Browse::TYPES {
             assert_eq!(Browse::from_key(which.key()), Some(which));
             // Each page's posts are kinds the timeline knows how to draw.
             for kind in which.kinds() {
@@ -2688,5 +2748,8 @@ mod browse_tests {
         // Saved by every release before Browse.
         assert_eq!(Browse::from_key("articles"), Some(Browse::Articles));
         assert_eq!(Browse::from_key("from-a-later-release"), None);
+        // The Browse menu has no Notes page; the type filter does.
+        assert!(!Browse::ALL.contains(&Browse::Notes));
+        assert_eq!(Browse::TYPES[0], Browse::Notes);
     }
 }

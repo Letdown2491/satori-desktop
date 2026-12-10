@@ -25,6 +25,7 @@ pub mod shell;
 pub mod states;
 pub mod thread;
 pub mod top_pill;
+pub mod type_strip;
 pub mod wallet;
 pub mod wire;
 pub mod zap;

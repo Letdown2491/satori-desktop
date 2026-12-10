@@ -126,7 +126,7 @@ Feeds show a long post up to about 12 lines, then fade into a "Show more" button
 Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set or a relay) with a source picker, and its **type** (All, Notes, Articles, Photos, Videos, Polls) with a filter. The types are desktop's Browse pages, so on desktop the filter and Browse lead to the same feeds, and #95 decides whether Browse stays.
 
 - **Android:** the header holds your avatar (D143), the type filter, the source picker and the network count.
-- **Desktop:** the source picker's button is in the sidebar, at the top above Home, showing the current source's name. The type filter sits in the column's header. Every column has its own source and type. The picker and filter ship in 0.18 with Follows, relays and single hashtags (#129, D152). Lists, Extended and hashtag sets follow with #95 in 0.23.
+- **Desktop:** the source picker's button is in the sidebar, at the top above Home, showing the current source's name. The type filter sits in the column's header. Every column has its own source and type. The picker and filter ship in 0.18 with Follows, relays and single hashtags (#129, D152, D160). Lists, Extended and hashtag sets follow with #95 in 0.23. Desktop's Polls type leaves out zap polls (kind 6969) until it can draw them; Android includes them.
 
 ### New posts
 

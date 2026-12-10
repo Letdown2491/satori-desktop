@@ -51,6 +51,9 @@ pub enum Nav {
     OpenWallet,
     /// A #tag tapped in a note body — the hashtag timeline (Phase 2 §4.2).
     OpenHashtag(String),
+    /// The type filter picked a type for this home feed or column (#129);
+    /// `None` is All. The shell swaps the feed, so each keeps its place.
+    ChooseType(Option<super::feed::Browse>),
     /// The active pane closes itself (composer after commit/undo).
     Pop,
     /// The post menu (D146): the ⋮ button or a right-click on a post. The

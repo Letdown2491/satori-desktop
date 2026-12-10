@@ -10,6 +10,8 @@ truth, not the other way around).
 
 Keep your place. New posts no longer move what you're reading. They load above you as they arrive, and a pill at the top says how many are waiting, as on Satori for Android. Click it to jump to the newest, or scroll up to reach them. Right-click the pill to hide it until you restart Satori, or for good; Settings, Feed brings it back. Before, any refresh that added posts could jump the timeline.
 
+Choose what your feed shows, as on Android. The button above Home in the sidebar picks where posts come from: the people you follow, a hashtag or a relay. A row at the top of the feed picks the type: All, Notes, Articles, Photos, Videos or Polls. In columns mode each column has its own, and hashtag and relay columns now work the same way. Satori remembers your choices, and switching back to one returns you to where you were.
+
 Back to top, as on Android. Scroll up in a thread, an article or a profile and a "Back to top" pill appears at the top. Click it to go back to the first post, the article's title or the top of the profile. It only appears when you scroll up, so a thread that opens partway down stays quiet. The round button at the bottom right of feeds is gone: click Home again, or a column's header, to scroll a feed to the top. The Home key does the same on any page.
 
 Fixes: an edited article could show twice, once as it was and once as it is now. Satori now shows each article, and anything else its author can edit, once, as its newest version, in the place the first one held. A repost of an edited article shows it as it is now.

@@ -52,14 +52,16 @@ impl Core {
     /// instead of an author set. Relay fetch into the store, then project
     /// straight off the fetch (the store's matcher isn't trusted for tags);
     /// mutes and deletions gate like every feed page.
-    pub fn hashtag(self: &Arc<Self>, tag: String) -> FeedRx {
+    /// `kinds` is the feed's type (#129): the visible kinds for All, or
+    /// one type's kinds, so a filtered feed is filtered in the query.
+    pub fn hashtag(self: &Arc<Self>, tag: String, kinds: Vec<Kind>) -> FeedRx {
         let this = Arc::clone(self);
         self.feed_task(move |active| {
             Box::pin(async move {
                 // t tags are conventionally lowercase (NIP-24); the tap
                 // keeps its raw case for display, the filter normalizes.
                 let filter = Filter::new()
-                    .kinds(crate::store::visible_kinds())
+                    .kinds(kinds)
                     .custom_tag(SingleLetterTag::LOWERCASE_T, tag.to_lowercase())
                     .limit(PAGE + 1);
                 let mut notes: Vec<Event> = active
@@ -86,12 +88,12 @@ impl Core {
     /// pagination (older()), with the tag filter standing in for the
     /// follow set. A full page keeps `has_more` lit; the next probe
     /// refetches around the oldest shown.
-    pub fn hashtag_older(self: &Arc<Self>, tag: String, until: u64) -> FeedRx {
+    pub fn hashtag_older(self: &Arc<Self>, tag: String, until: u64, kinds: Vec<Kind>) -> FeedRx {
         let this = Arc::clone(self);
         self.feed_task(move |active| {
             Box::pin(async move {
                 let filter = Filter::new()
-                    .kinds(crate::store::visible_kinds())
+                    .kinds(kinds)
                     .custom_tag(SingleLetterTag::LOWERCASE_T, tag.to_lowercase())
                     .until(Timestamp::from(until))
                     .limit(PAGE + 1);

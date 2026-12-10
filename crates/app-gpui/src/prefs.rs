@@ -62,6 +62,38 @@ pub struct ColumnPref {
     /// Column width px; None = the flexible default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f32>,
+    /// A hashtag column's type (#129): a Browse key, None for All. A
+    /// follows column's type is its kind (`feed`, `notes`, `articles`…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<String>,
+}
+
+/// The single-pane home's source and type (#129), in a column's shape.
+pub fn home_choice() -> Option<ColumnPref> {
+    read_value(config::files::PREFS)
+        .get("home")
+        .and_then(|c| serde_json::from_value(c.clone()).ok())
+}
+
+pub fn save_home_choice(choice: &ColumnPref) {
+    save_overlay("home", choice)
+}
+
+/// Hashtags and relays picked as sources, newest first (#129).
+pub fn recent_sources() -> Vec<ColumnPref> {
+    read_value(config::files::PREFS)
+        .get("recent_sources")
+        .and_then(|c| serde_json::from_value(c.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Remember a picked source: first in the list, at most `cap`.
+pub fn push_recent_source(source: ColumnPref, cap: usize) {
+    let mut list = recent_sources();
+    list.retain(|s| !(s.kind == source.kind && s.tag == source.tag));
+    list.insert(0, source);
+    list.truncate(cap);
+    save_overlay("recent_sources", &list)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
