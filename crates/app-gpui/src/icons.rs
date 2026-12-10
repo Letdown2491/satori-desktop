@@ -314,10 +314,6 @@ pub fn poll_icon(color: u32) -> impl IntoElement {
     icon(poll, color, 20.0)
 }
 
-pub fn arrow_up_icon(color: u32) -> impl IntoElement {
-    icon(arrow_up, color, 16.0)
-}
-
 pub fn columns_icon(color: u32) -> impl IntoElement {
     icon(columns, color, 20.0)
 }
@@ -456,15 +452,6 @@ fn article(b: &mut PathBuilder, g: &Grid) {
     b.line_to(g.p(15.2, 12.0));
     b.move_to(g.p(8.8, 16.0));
     b.line_to(g.p(13.0, 16.0));
-}
-
-// Back-to-top: shaft + head.
-fn arrow_up(b: &mut PathBuilder, g: &Grid) {
-    b.move_to(g.p(12.0, 19.0));
-    b.line_to(g.p(12.0, 5.5));
-    b.move_to(g.p(6.5, 11.0));
-    b.line_to(g.p(12.0, 5.5));
-    b.line_to(g.p(17.5, 11.0));
 }
 
 /// The add-column button (D68's rail slot): a plain plus.

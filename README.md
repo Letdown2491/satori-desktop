@@ -121,6 +121,7 @@ These work when you aren't typing in a text box, except Ctrl+Enter.
 |---|---|
 | `n` | Write a new post |
 | `j` / `k` | Next or previous post |
+| `Home` | Back to the top of the page |
 | `c` | Turn columns on or off |
 | `h` / `l` | Previous or next column |
 | `/` | Search |

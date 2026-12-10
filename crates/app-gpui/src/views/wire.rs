@@ -13,13 +13,13 @@ use std::{
 };
 
 use gpui::{
-    Context, Entity, EventEmitter, ListAlignment, ListOffset, ListScrollEvent, ListState, Render,
-    SharedString, Window, div, list, prelude::*, px, rgb,
+    Context, Entity, EventEmitter, ListAlignment, ListOffset, ListState, Render, SharedString,
+    Window, div, list, prelude::*, px, rgb,
 };
 use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, Profile};
 
-use super::{actions, content, engagement, nav, nav::Nav, quotes, states};
+use super::{actions, content, engagement, nav::Nav, quotes, states};
 use crate::{media, theme};
 
 /// The newest-first buffer's cap: a busy relay can outpace reading; the
@@ -71,7 +71,6 @@ pub struct WireView {
     /// The quiet status whisper (the failure voice).
     status: String,
     list: ListState,
-    deep: bool,
     /// The render snapshot rebuilds on the next render after this.
     snap_dirty: bool,
     snap: Option<WireSnap>,
@@ -99,32 +98,17 @@ impl WireView {
             engagement,
             status: states::loading("Listening…"),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
-            deep: false,
             snap_dirty: true,
             snap: None,
         };
         view.pump(cx);
-        // Deep-scroll whisper: notifications.rs's shape — emit on change
-        // only; the shell's floating back-to-top covers this pane too.
-        let this = cx.entity().downgrade();
-        view.list
-            .set_scroll_handler(move |ev: &ListScrollEvent, _w, cx| {
-                let _ = this.update(cx, |n, cx| {
-                    let deep = ev.visible_range.start >= nav::PANE_DEEP_AT;
-                    if n.deep != deep {
-                        n.deep = deep;
-                        cx.emit(Nav::PaneDeep);
-                    }
-                });
-            });
         // The wallet broadcast (D20): the rows' bolts follow every zap.
         engagement::pump_wallet(&view.core, &cx.entity(), cx);
         view
     }
 
-    /// Back to the top (rail re-click, the floating whisper).
+    /// Back to the top (a column header click).
     pub fn scroll_top(&mut self) {
-        self.deep = false;
         self.list.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: px(0.),

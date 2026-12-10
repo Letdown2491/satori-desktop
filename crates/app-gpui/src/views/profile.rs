@@ -17,7 +17,7 @@ use gpui::{
 use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, FeedRx, Profile};
 
-use super::{content, feed::Feed, nav, nav::Nav, states};
+use super::{content, feed::Feed, nav::Nav, states};
 use crate::{icons, media, theme};
 use satori_core::wot::Verdict;
 
@@ -64,9 +64,9 @@ pub struct ProfileView {
     /// exact rows (avatar, media, the reaction row) scoped to this author.
     /// The profile owns the header + strips; the list itself is the child's.
     notes_feed: Entity<Feed>,
-    /// Mirror of the child feed's deep-scroll state — the shell reads the
-    /// pane view's field for the back-to-top whisper (Nav::PaneDeep).
-    pub(crate) deep: bool,
+    /// The photo and video tabs' "Back to top" pill (#101); the posts
+    /// tab's is the child feed's.
+    top_pill: super::top_pill::TopPill,
     /// Endless scroll for the media strips (the feed's pattern): a page in
     /// flight, whether relays may hold more, the paging anchor (the oldest
     /// timestamp EVER absorbed — `notes` is newest-first, so its last row),
@@ -114,11 +114,8 @@ impl ProfileView {
         crate::video::watch(cx); // repaint on player open/toggle/close
         let notes_feed = cx.new(|cx| Feed::author(core.clone(), who, cx));
         // The child feed owns the notes list; forward its navs upward (the
-        // shell only subscribes to the pane view) and mirror the deep flag.
-        cx.subscribe(&notes_feed, |this, feed, ev: &Nav, cx| {
-            if matches!(ev, Nav::PaneDeep) {
-                this.deep = feed.read(cx).deep;
-            }
+        // shell only subscribes to the pane view).
+        cx.subscribe(&notes_feed, |_, _, ev: &Nav, cx| {
             cx.emit(ev.clone());
         })
         .detach();
@@ -132,7 +129,7 @@ impl ProfileView {
             tab: ProfileTab::Notes,
             profiles: HashMap::new(),
             notes_feed,
-            deep: false,
+            top_pill: Default::default(),
             has_more: true,
             paging: false,
             oldest_ts: None,
@@ -153,7 +150,7 @@ impl ProfileView {
         view.want_pay_targets(cx);
         // Endless scroll for the strips (the feed's pattern): the list's
         // scroll stream orders the next older page near the end cap, and
-        // floats the back-to-top whisper a few rows down. The handler runs
+        // marks the reader's scrolling for the pill. The handler runs
         // on &mut App; WeakEntity::update accepts that. (The Notes tab's
         // list belongs to the child feed — its own handler pages there.)
         let this = cx.entity().downgrade();
@@ -162,11 +159,7 @@ impl ProfileView {
                 let _ = this.update(cx, |this, cx| {
                     this.first_visible_start = ev.visible_range.start;
                     this.last_visible_end = ev.visible_range.end;
-                    let deep = ev.visible_range.start >= nav::PANE_DEEP_AT;
-                    if this.deep != deep {
-                        this.deep = deep;
-                        cx.emit(Nav::PaneDeep);
-                    }
+                    this.top_pill.wheel();
                     this.maybe_older(this.last_visible_end, cx);
                     // The window moved: fetch + pin its tiles (the feed's
                     // scroll-handler pin).
@@ -264,11 +257,17 @@ impl ProfileView {
         media::repin(cx.entity_id(), painted, cx);
     }
 
-    /// Back to the top (rail re-click, the floating whisper): the notes
-    /// list is the child feed's.
+    /// Back to the top of the open tab (the pill, the Home key). The
+    /// posts list is the child feed's.
     pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
-        self.deep = false;
-        self.notes_feed.update(cx, |feed, _| feed.scroll_top());
+        match self.tab {
+            ProfileTab::Notes => self.notes_feed.update(cx, |feed, cx| {
+                feed.scroll_top();
+                cx.notify();
+            }),
+            _ => self.top_pill.jump_to_top(&self.list),
+        }
+        cx.notify();
     }
 
     fn pump(&self, mut rx: FeedRx, cx: &mut Context<Self>) {
@@ -670,6 +669,11 @@ impl Render for ProfileView {
         // an empty map satisfies Body.
         let quotes = content::Quotes::default();
         let handle = cx.entity();
+        // The photo and video tabs' pill (#101); the posts tab's is the
+        // child feed's.
+        let strip_pill =
+            !matches!(self.tab, ProfileTab::Notes) && self.top_pill.observe(&self.list);
+        let pill_handle = handle.clone();
         let follow_handle = handle.clone();
         let edit_handle = handle.clone();
         let mute_handle = handle.clone();
@@ -1122,6 +1126,7 @@ impl Render for ProfileView {
                     .child(self.notes_feed.clone())
                     .into_any_element(),
                 ProfileTab::Photos | ProfileTab::Videos => div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -1203,6 +1208,11 @@ impl Render for ProfileView {
                         .max_w(px(content::COL_W))
                         .h_full()
                         .into_any_element()
+                    })
+                    .when(strip_pill, |d| {
+                        d.child(super::top_pill::pill("profile-media-top", move |_, cx| {
+                            pill_handle.update(cx, |view, cx| view.scroll_top(cx));
+                        }))
                     })
                     .into_any_element(),
             })

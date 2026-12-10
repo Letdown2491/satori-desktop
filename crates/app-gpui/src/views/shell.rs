@@ -541,7 +541,6 @@ impl Shell {
             Nav::OpenProfileZap(who) => this.open_profile_zap(*who, cx),
             Nav::OpenPaymentTarget(t) => this.open_payment_card(t.clone(), cx),
             Nav::OpenWallet => this.open_wallet(cx),
-            Nav::PaneDeep => cx.notify(), // whisper re-reads the pane at render
             Nav::Pop => this.back(cx),
             Nav::SetTheme(dark) => this.set_theme(*dark, cx),
             Nav::OpenPostMenu(ev, at) => {
@@ -1750,24 +1749,8 @@ impl Shell {
         }
     }
 
-    /// The active pane's own deep-scroll state, read straight from the view
-    /// at render — the shell keeps no copy (a stored flag goes stale across
-    /// pane switches; Nav::PaneDeep is only the repaint signal).
-    fn pane_deep(pane: &Pane, cx: &Context<Self>) -> bool {
-        match pane {
-            Pane::Feed(view) | Pane::Browse(view) | Pane::Hashtag(view) | Pane::Bookmarks(view) => {
-                view.read(cx).deep
-            }
-            Pane::Notifications(view) => view.read(cx).deep,
-            // The profile pane's notes list is an embedded feed; the view
-            // mirrors the child's flag (PaneDeep forwarding).
-            Pane::Profile(view) => view.read(cx).deep,
-            _ => false,
-        }
-    }
-
-    /// The active pane's scroll-to-top (rail re-click, the floating
-    /// whisper): whichever scrollable list is on top of the stack.
+    /// The active pane's scroll-to-top (Home re-clicked, the Home key):
+    /// whichever scrollable list is on top of the stack.
     fn pane_to_top(&self, cx: &mut Context<Self>) {
         // The workspace up: the focused column's stream scrolls.
         if self.workspace_up() {
@@ -1787,6 +1770,12 @@ impl Shell {
             }
             Some(Pane::Profile(view)) => {
                 view.update(cx, |p, cx| p.scroll_top(cx));
+            }
+            Some(Pane::Thread(view)) => {
+                view.update(cx, |t, cx| t.scroll_top(cx));
+            }
+            Some(Pane::Article(view)) => {
+                view.update(cx, |a, cx| a.scroll_top(cx));
             }
             _ => {}
         }
@@ -2133,45 +2122,6 @@ impl Shell {
                 .child("+ Column"),
         )
     }
-
-    /// The floating back-to-top whisper — bottom-right of the content
-    /// column, only when the feed is scrolled well down.
-    /// The floating back-to-top whisper — bottom-right of the content
-    /// column, only when the active pane is scrolled deep. The click is
-    /// SEALED (stop_propagation): the button floats OVER the note cards,
-    /// and an unsealed click falls through to the card beneath — the
-    /// owner saw the thread open instead of a scroll-to-top. (Same house
-    /// rule as the cards' own click seals.) 44px, not 38: a round target
-    /// this small catches edge misses on the card under it.
-    fn floating_top(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
-            .id("back-to-top")
-            .absolute()
-            .bottom(px(20.0))
-            .right(px(24.0))
-            .size(px(44.0))
-            .rounded_full()
-            .cursor_pointer()
-            .border_1()
-            .border_color(rgb(theme::hairline()))
-            .bg(rgb(theme::washi()))
-            // Hover like the new-notes chip: the ring takes the accent.
-            .hover(|s| s.border_color(rgb(theme::vermilion())))
-            .flex()
-            .items_center()
-            .justify_center()
-            .tooltip(tip("Back to top"))
-            .on_click(cx.listener(|shell, _, _, cx| {
-                cx.stop_propagation();
-                shell.pane_to_top(cx);
-                cx.notify();
-            }))
-            // The arrow in vermilion: the button's washi-on-washi surfaces
-            // are quiet by design, but a quiet GLYPH reads as furniture —
-            // the affordance lives in the color pop (the one loud accent
-            // the theme reserves for attention).
-            .child(icons::arrow_up_icon(theme::vermilion()))
-    }
 }
 
 impl EventEmitter<ShellEvent> for Shell {}
@@ -2281,6 +2231,12 @@ impl Render for Shell {
                     if ev.keystroke.key == "k" {
                         shell.feed_nav(-1, cx);
                     }
+                    // Home: the open page back to its top, the keyboard's
+                    // way to the "Back to top" pill (#101).
+                    if ev.keystroke.key == "home" {
+                        shell.pane_to_top(cx);
+                        cx.notify();
+                    }
                     // h/l: the focused column steps left/right (phase 3's
                     // keyboard column-hopping; workspace up only).
                     if ev.keystroke.key == "h" && shell.workspace_up() {
@@ -2351,7 +2307,7 @@ impl Shell {
     /// workspace): the rail-content contract — capped width, the quiet
     /// top band, the title row over depth 1 (or any drill in columns
     /// mode, whose back door returns to the workspace), the outbox pill,
-    /// the pane, the deep-scroll whisper.
+    /// the pane.
     fn pane_column(&mut self, cx: &mut Context<Self>) -> Div {
         let depth = self.stack.len();
         let pane = self.stack.last().unwrap();
@@ -2387,22 +2343,6 @@ impl Shell {
                 d.child(states::offline_pill("Signer unreachable, reads still work"))
             })
             .child(Self::pane_element(pane))
-            // The floating back-to-top whisper: the ACTIVE pane's own
-            // deep state, read straight from the view (never a shell
-            // copy — a stale flag would show the whisper over the
-            // wrong pane after a switch).
-            .when(
-                Self::pane_deep(pane, cx)
-                    && matches!(
-                        pane,
-                        Pane::Feed(_)
-                            | Pane::Browse(_)
-                            | Pane::Hashtag(_)
-                            | Pane::Bookmarks(_)
-                            | Pane::Notifications(_)
-                    ),
-                |d| d.child(self.floating_top(cx)),
-            )
             // The me menu (D78): catcher + card over the avatar slot. It
             // mounts in BOTH content wrappers (this and workspace) — the
             // wrapper's left edge is the rail's right edge, which a

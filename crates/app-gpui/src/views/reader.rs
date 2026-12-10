@@ -23,6 +23,8 @@ use crate::{markdown, media, theme};
 
 pub struct ArticleView {
     core: Arc<Core>,
+    /// The "Back to top" pill (#101).
+    top_pill: super::top_pill::TopPill,
     ev: Event,
     data: article::ArticleData,
     profiles: HashMap<PublicKey, Profile>,
@@ -61,6 +63,7 @@ impl ArticleView {
         let blocks: std::sync::Arc<[markdown::Block]> = markdown::blocks(&ev.content).into();
         let view = Self {
             core,
+            top_pill: Default::default(),
             ev,
             data,
             profiles: HashMap::new(),
@@ -83,6 +86,7 @@ impl ArticleView {
         view.list
             .set_scroll_handler(move |ev: &ListScrollEvent, _w, cx| {
                 let _ = this.update(cx, |r, cx| {
+                    r.top_pill.wheel();
                     r.vis_start = ev.visible_range.start;
                     r.vis_end = ev.visible_range.end;
                     cx.notify();
@@ -669,8 +673,11 @@ impl Render for ArticleView {
             })
             .collect();
         let reply_ev = self.ev.clone();
+        let show_pill = self.top_pill.observe(&self.list);
+        let pill_handle = cx.entity();
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -877,5 +884,18 @@ impl Render for ArticleView {
                     .h_full(),
                 ),
             )
+            .when(show_pill, |d| {
+                d.child(super::top_pill::pill("article-top", move |_, cx| {
+                    pill_handle.update(cx, |view, cx| view.scroll_top(cx));
+                }))
+            })
+    }
+}
+
+impl ArticleView {
+    /// Back to the title (#101): the pill, or the Home key.
+    pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
+        self.top_pill.jump_to_top(&self.list);
+        cx.notify();
     }
 }

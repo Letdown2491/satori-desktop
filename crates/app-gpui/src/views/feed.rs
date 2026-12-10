@@ -19,7 +19,7 @@ use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, FeedRx, Live, ParentNote, Profile, PublishEvent};
 use satori_core::nip::nip10;
 
-use super::{actions, cards, content, engagement, nav, nav::Nav, quotes, states};
+use super::{actions, cards, content, engagement, nav::Nav, quotes, states};
 use crate::{icons, media, theme};
 
 /// The sidebar's Browse pages (D126): one type of post, from follows.
@@ -223,10 +223,9 @@ pub struct Feed {
     /// while the reader idles at the end cap can chain the next one (the
     /// scroll handler only fires on wheel ticks, which stop at the cap).
     last_visible_end: usize,
-    /// Deep-scroll state, emitted to the shell (Nav::PaneDeep); the shell
-    /// re-reads this field for the ACTIVE pane at render, so it must be
-    /// visible across views' modules.
-    pub(crate) deep: bool,
+    /// The "Back to top" pill (#101), on a profile's posts only: feeds
+    /// have the new posts pill there instead (D152).
+    top_pill: super::top_pill::TopPill,
     /// j/k's row cursor (key_nav); the scroll handler re-anchors it.
     cursor: usize,
     /// WS2 viewport debounce: bumps on every scroll/nav/landing; the
@@ -404,7 +403,7 @@ impl Feed {
             // scroll event, so mouse and keys never disagree for long.
             cursor: 0,
             viewport_gen: 0,
-            deep: false,
+            top_pill: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             pinned: Arc::new(Vec::new()),
             versions: Default::default(),
@@ -423,15 +422,7 @@ impl Feed {
                     // j/k's cursor rides the scroll stream: keys move it one
                     // row, the wheel re-anchors it to the top visible row.
                     feed.cursor = ev.visible_range.start;
-                    // Deep-scroll whisper: the shell floats a back-to-top button
-                    // once the reader is a few items down — a dozen was too
-                    // deep (the owner kept scrolling before thinking "where is
-                    // it"). Emit on change only.
-                    let deep = ev.visible_range.start >= nav::PANE_DEEP_AT;
-                    if feed.deep != deep {
-                        feed.deep = deep;
-                        cx.emit(Nav::PaneDeep);
-                    }
+                    feed.top_pill.wheel();
                     feed.maybe_older(feed.last_visible_end, cx);
                     // The trim can only fire once the reader is back above the
                     // trim line — the scroll stream is where that happens.
@@ -552,17 +543,13 @@ impl Feed {
         self.notes.len() + 1
     }
 
-    /// Back to the top (rail re-click, ensō click, the floating whisper):
+    /// Back to the top (Home re-clicked, a column header, the pills):
     /// home is item zero. The remembered scroll end resets too, or the next
     /// landing page would chain a prefetch for a reader sitting at the top.
     pub fn scroll_top(&mut self) {
         self.last_visible_end = 0;
-        self.deep = false;
         self.cursor = 0;
-        self.list.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.),
-        });
+        self.top_pill.jump_to_top(&self.list);
     }
 
     /// WS2: j/k moves the cursor within the buffer — the window is
@@ -1771,11 +1758,17 @@ impl Render for Feed {
                 }),
             });
         }
+        // A profile's posts get the "Back to top" pill (#101); feeds keep
+        // the new posts pill in that spot instead (D152).
+        let show_top_pill =
+            matches!(self.mode, FeedMode::Profile(_)) && self.top_pill.observe(&self.list);
         let media = media::Snapshot::new(cx);
         let snap = self.snap.as_ref().unwrap();
         let empty = snap.notes.is_empty();
+        let top_handle = handle.clone();
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -2028,6 +2021,14 @@ impl Render for Feed {
                         .into_any_element()
                     }),
             )
+            .when(show_top_pill, |d| {
+                d.child(super::top_pill::pill("profile-posts-top", move |_, cx| {
+                    top_handle.update(cx, |feed, cx| {
+                        feed.scroll_top();
+                        cx.notify();
+                    });
+                }))
+            })
     }
 }
 

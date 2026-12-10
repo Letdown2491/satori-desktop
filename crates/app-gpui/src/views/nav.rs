@@ -51,22 +51,9 @@ pub enum Nav {
     OpenWallet,
     /// A #tag tapped in a note body — the hashtag timeline (Phase 2 §4.2).
     OpenHashtag(String),
-    /// A scrollable list pane crossed the deep-scroll threshold (or came
-    /// back — the feed, articles shelf, hashtag timeline, notifications):
-    /// the shell shows/hides the floating back-to-top whisper for the
-    /// ACTIVE pane. Payloadless on purpose — the shell re-reads the view's
-    /// `deep` field at render (a stored copy goes stale across switches);
-    /// this event is only the repaint signal.
-    PaneDeep,
     /// The active pane closes itself (composer after commit/undo).
     Pop,
     /// The post menu (D146): the ⋮ button or a right-click on a post. The
     /// shell draws it at the window position and carries out the pick.
     OpenPostMenu(Box<Event>, gpui::Point<gpui::Pixels>),
 }
-
-/// The deep-scroll threshold, in visible-list items: the whisper appears
-/// once the reader is a few items down (a dozen was too deep — the
-/// owner kept scrolling before thinking "where is it"). Was a hardcoded
-/// literal in each pane's scroll handler (feed, notifications, profile).
-pub(crate) const PANE_DEEP_AT: usize = 3;

@@ -134,7 +134,7 @@ New posts never move what the reader is looking at: they load above, and scrolli
 
 ### Back to top
 
-Threads, articles and profiles show Android's "Back to top" pill at the top center while the reader scrolls up and isn't at the top. Clicking it scrolls to the top and hides it. Feeds have no pill, since the new posts pill sits there: re-tapping Android's Home tab, or clicking Home in desktop's sidebar while Home is showing, scrolls to the top, as clicking a column's header does. #101 implements this on desktop (D152).
+Threads, articles and profiles show Android's "Back to top" pill at the top center while the reader scrolls up and isn't at the top. Clicking it scrolls to the top and hides it. Only the reader's own scrolling shows it: a thread opening at a reply, earlier posts loading above it, or the window resizing never do. Feeds have no pill, since the new posts pill sits there: re-tapping Android's Home tab, or clicking Home in desktop's sidebar while Home is showing, scrolls to the top, as clicking a column's header does. On desktop the Home key scrolls the open page to its top too. Desktop shipped this in 0.18 (#101, D158).
 
 ## Navigation
 

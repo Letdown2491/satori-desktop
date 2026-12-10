@@ -296,3 +296,39 @@ fn the_post_being_read_can_be_edited_under_the_reader(cx: &mut TestAppContext) {
     h.replace(10, 110, 60.);
     assert_eq!(h.top(), (110, 5.), "same row, same offset, new version");
 }
+
+// --- back to top (#101): the pill follows the reader's own scrolling.
+
+#[gpui::test]
+fn the_back_to_top_pill_follows_the_readers_scrolling(cx: &mut TestAppContext) {
+    use crate::views::top_pill::TopPill;
+    let mut h = Harness::new(cx, thread(0., 400., 100..120), 300.);
+    let mut pill = TopPill::default();
+    // A thread opens at the reply, with earlier posts above it: no pill.
+    h.scroll_to(1, 0.);
+    assert!(!pill.observe(&h.state));
+    // Earlier posts land above the reader: still none.
+    h.resize(0, 500.);
+    assert!(!pill.observe(&h.state));
+    // The reader scrolls down, then up.
+    h.scroll_by(300.);
+    pill.wheel();
+    assert!(!pill.observe(&h.state));
+    h.scroll_by(-100.);
+    pill.wheel();
+    assert!(pill.observe(&h.state));
+    // A row growing under the reader leaves it as it was.
+    h.resize(5, 90.);
+    assert!(pill.observe(&h.state));
+    // Scrolling down hides it, and so does the top.
+    h.scroll_by(50.);
+    pill.wheel();
+    assert!(!pill.observe(&h.state));
+    h.scroll_by(-50.);
+    pill.wheel();
+    assert!(pill.observe(&h.state));
+    pill.jump_to_top(&h.state);
+    h.draw();
+    assert!(!pill.observe(&h.state));
+    assert_eq!(h.top(), (0, 0.));
+}

@@ -28,6 +28,8 @@ const FIRST_REPLY: usize = 2;
 
 pub struct ThreadView {
     core: Arc<Core>,
+    /// The "Back to top" pill (#101).
+    pub(crate) top_pill: super::top_pill::TopPill,
     anchor: Option<Event>,
     /// Replies flattened pre-order with their NIP-10 depth (nest_replies).
     replies: Vec<(Event, usize)>,
@@ -186,6 +188,7 @@ impl ThreadView {
         let engagement = engagement::Engagement::new(&core);
         let view = Self {
             core,
+            top_pill: Default::default(),
             anchor: None,
             replies: vec![],
             expanded: HashSet::new(),
@@ -227,6 +230,8 @@ impl ThreadView {
         view.list
             .set_scroll_handler(move |ev: &ListScrollEvent, _w, cx| {
                 let _ = this.update(cx, |n, cx| {
+                    // The reader scrolled: the pill decides at render.
+                    n.top_pill.wheel();
                     // Only a real window move runs the sweep: the list
                     // emits scroll events on row patches too, and the
                     // sweep per tick (fetch + LRU rotation + repin) was
@@ -1205,7 +1210,10 @@ impl Render for ThreadView {
             .as_ref()
             .is_some_and(|a| satori_core::nip::nip10::reply_parent(a).is_some());
         let last_row = rows - 1;
+        let show_pill = self.top_pill.observe(&self.list);
+        let pill_handle = handle.clone();
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -1320,10 +1328,22 @@ impl Render for ThreadView {
                 .max_w(px(content::COL_W))
                 .h_full(),
             )
+            .when(show_pill, |d| {
+                d.child(super::top_pill::pill("thread-top", move |_, cx| {
+                    pill_handle.update(cx, |view, cx| view.scroll_top(cx));
+                }))
+            })
     }
 }
 
 impl ThreadView {
+    /// Back to the first post Satori could load (#101): the pill, or the
+    /// Home key.
+    pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
+        self.top_pill.jump_to_top(&self.list);
+        cx.notify();
+    }
+
     /// Earlier posts, the opened note, the replies (or a line saying
     /// there are none), and the closing space.
     fn row_count(&self) -> usize {

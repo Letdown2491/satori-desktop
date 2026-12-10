@@ -8,6 +8,8 @@ truth, not the other way around).
 
 ## 0.18.0 - unreleased
 
+Back to top, as on Android. Scroll up in a thread, an article or a profile and a "Back to top" pill appears at the top. Click it to go back to the first post, the article's title or the top of the profile. It only appears when you scroll up, so a thread that opens partway down stays quiet. The round button at the bottom right of feeds is gone: click Home again, or a column's header, to scroll a feed to the top. The Home key does the same on any page.
+
 Fixes: an edited article could show twice, once as it was and once as it is now. Satori now shows each article, and anything else its author can edit, once, as its newest version, in the place the first one held. A repost of an edited article shows it as it is now.
 
 ## 0.17.1 - 2026-12-10

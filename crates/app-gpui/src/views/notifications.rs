@@ -19,7 +19,7 @@ use satori_core::manager::{Core, FeedEvent, ParentNote, Profile};
 use satori_core::nip::{comment, nip10};
 use satori_core::notifications::parse_zap_receipt;
 
-use super::{actions, content, engagement, nav, nav::Nav, quotes, states};
+use super::{actions, content, engagement, nav::Nav, quotes, states};
 use crate::{icons, media, theme};
 
 /// What the event did to you (notifications.ts `add`): a comment is always
@@ -249,10 +249,6 @@ pub struct NotificationsView {
     /// The pre-visit high-water this pane was opened with — Retry re-asks
     /// with the same one (the New/Earlier split must not shift on a retry).
     prev: u64,
-    /// Deep-scroll state, emitted to the shell (Nav::PaneDeep) so the
-    /// floating back-to-top whisper covers this pane too — same shape as
-    /// the feed's (feed.rs deep).
-    pub(crate) deep: bool,
     /// WS4 receipts: the bell's audit trail open? (the "N hidden, see
     /// why" strip at the pane's bottom, a silent void is a bug).
     receipts_open: bool,
@@ -299,7 +295,6 @@ impl NotificationsView {
             status: states::loading("Gathering…"),
             error: None,
             prev,
-            deep: false,
             receipts_open: false,
             engagement,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
@@ -318,11 +313,6 @@ impl NotificationsView {
                 let _ = this.update(cx, |n, cx| {
                     n.first_visible_start = ev.visible_range.start;
                     n.last_visible_end = ev.visible_range.end;
-                    let deep = ev.visible_range.start >= nav::PANE_DEEP_AT;
-                    if n.deep != deep {
-                        n.deep = deep;
-                        cx.emit(Nav::PaneDeep);
-                    }
                     // The window moved: re-pin its media (the rows' fetches
                     // ride the item closures).
                     let rows = n.visible_rows();
@@ -335,10 +325,9 @@ impl NotificationsView {
         view
     }
 
-    /// Back to the top (rail re-click, the floating whisper): home is item
-    /// zero (feed.rs scroll_top — no paging anchor to reset here).
+    /// Back to the top (the bell's re-click reload, a column header): home
+    /// is item zero (feed.rs scroll_top — no paging anchor to reset here).
     pub fn scroll_top(&mut self) {
-        self.deep = false;
         self.list.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: px(0.),
