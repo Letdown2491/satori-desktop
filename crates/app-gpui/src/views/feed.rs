@@ -237,6 +237,16 @@ pub struct Feed {
     /// A profile's pinned posts (D146), newest pin first: drawn above
     /// the first row, so the list's rows stay one per note.
     pinned: Arc<Vec<Event>>,
+    /// The version of each editable post on screen (#104): a newer
+    /// version replaces the row, an older one never does.
+    versions: satori_core::edits::Versions,
+    /// A replaced post keeps its old row's place (#104): the date it is
+    /// sorted by, which is the first version's. Absent for most rows.
+    slot_ts: HashMap<EventId, Timestamp>,
+    /// Reposted editable posts: address → the newest version known, so a
+    /// repost shows the post as it is now (#104). Capped like `parents`.
+    newer: HashMap<String, Arc<Event>>,
+    newer_order: VecDeque<String>,
 }
 
 /// Which parts of the render snapshot are stale (`rest`: engagement,
@@ -397,6 +407,10 @@ impl Feed {
             deep: false,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             pinned: Arc::new(Vec::new()),
+            versions: Default::default(),
+            slot_ts: HashMap::new(),
+            newer: HashMap::new(),
+            newer_order: VecDeque::new(),
         };
         // Endless scroll: the list's own scroll stream orders the next page
         // (the GTK app prefetched at 70% scroll — same idea). The handler
@@ -627,15 +641,21 @@ impl Feed {
         cx.notify();
     }
 
+    /// The date a row is sorted by: its own, or for a replaced post the
+    /// first version's, so an edit never moves the row (#104).
+    fn order_ts(&self, n: &Event) -> Timestamp {
+        self.slot_ts.get(&n.id).copied().unwrap_or(n.created_at)
+    }
+
     /// The refresh's starting point (#92): about a page down from the top.
     fn refresh_anchor(&self) -> Option<u64> {
-        satori_core::manager::refresh_anchor(self.notes.iter().map(|n| n.created_at.as_secs()))
+        satori_core::manager::refresh_anchor(self.notes.iter().map(|n| self.order_ts(n).as_secs()))
     }
 
     /// The window's bottom was replaced: page on from its new last row,
     /// with paging open again, and drop any page already on its way.
     fn new_window_bottom(&mut self) {
-        self.oldest_ts = self.notes.last().map(|n| n.created_at.as_secs());
+        self.oldest_ts = self.notes.last().map(|n| self.order_ts(n).as_secs());
         self.window_gen += 1;
         self.paging = false;
         self.has_more = !matches!(self.mode, FeedMode::Bookmarks);
@@ -647,6 +667,8 @@ impl Feed {
     fn clear_window(&mut self) {
         self.notes.clear();
         self.note_ids.clear();
+        self.versions.clear();
+        self.slot_ts.clear();
         self.poll_tallies.clear();
         self.poll_sel.clear();
         self.goal_msat.clear();
@@ -692,6 +714,8 @@ impl Feed {
         // content, which is correct: nothing of it is on screen.
         for note in self.notes.drain(to..) {
             self.note_ids.remove(&note.id);
+            self.versions.forget(&note.id);
+            self.slot_ts.remove(&note.id);
         }
         // Their poll and goal data too. A poll that comes back is loaded
         // again, our own vote included.
@@ -933,6 +957,8 @@ impl Feed {
         let mut mention_candidates: Vec<PublicKey> = Vec::new();
         // Polls that just landed: one ask for our own votes in them.
         let mut polls: Vec<Event> = Vec::new();
+        // Rows a newer version replaced in place (#104).
+        let mut replaced: Vec<EventId> = Vec::new();
         for note in notes {
             // The paging anchor advances on EVERY incoming note — even a
             // deduped repeat or a filtered kind marks where the stream has
@@ -966,6 +992,14 @@ impl Feed {
             if self.note_ids.contains(&note.id) {
                 continue;
             }
+            // Editable posts (#104): one row per address, newest version.
+            let replaces = match self.versions.admit(&note) {
+                satori_core::edits::Admit::Stale => continue,
+                satori_core::edits::Admit::Replaces(old) => Some(old),
+                satori_core::edits::Admit::Fresh => None,
+            };
+            self.note_version(&note);
+            self.want_newest_inner(&note, cx);
             self.want_images(&note, cx);
             quotes::want_quotes(self, &note, cx);
             if let Some(poll) = poll_in(&note) {
@@ -978,9 +1012,25 @@ impl Feed {
             mention_candidates.push(note.pubkey);
             mention_candidates.extend(content::mention_pks_cached(&note));
             self.note_ids.insert(note.id);
-            self.notes.push(note);
+            if let Some(old) = replaces
+                && let Some(ix) = self.notes.iter().position(|n| n.id == old)
+            {
+                self.replace_row(ix, note);
+                replaced.push(self.notes[ix].id);
+            } else {
+                self.notes.push(note);
+            }
         }
-        self.notes.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+        let slots = &self.slot_ts;
+        self.notes
+            .sort_by_key(|n| std::cmp::Reverse(slots.get(&n.id).copied().unwrap_or(n.created_at)));
+        // A replaced row may change height; the list's count is unchanged
+        // and the reader's anchor stays on its row.
+        for id in replaced {
+            if let Some(ix) = self.notes.iter().position(|n| n.id == id) {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
         if !polls.is_empty() {
             let rx = self.core.own_ballots(polls);
             self.pump(rx, cx);
@@ -1004,6 +1054,86 @@ impl Feed {
         // idle-staring at it for minutes; the grace window cannot cover
         // an idle pane — only renders touch).
         self.pin_window(cx);
+    }
+
+    /// Put `note`, a newer version of the post at row `ix`, in that row
+    /// (#104). The row keeps its place in the order, and the old
+    /// version's per-id data goes with it.
+    fn replace_row(&mut self, ix: usize, note: Event) {
+        let old = std::mem::replace(&mut self.notes[ix], note);
+        let slot = self.slot_ts.remove(&old.id).unwrap_or(old.created_at);
+        self.slot_ts.insert(self.notes[ix].id, slot);
+        self.note_ids.remove(&old.id);
+        self.poll_tallies.remove(&old.id);
+        self.poll_sel.remove(&old.id);
+        self.goal_msat.remove(&old.id);
+    }
+
+    /// A version of an editable post arrived: if a repost here shows an
+    /// older one, it shows this one now (#104).
+    fn note_version(&mut self, ev: &Event) {
+        let Some(addr) = satori_core::edits::address(ev) else {
+            return;
+        };
+        let Some(held) = self.newer.get(&addr) else {
+            return;
+        };
+        if !satori_core::edits::newer(ev, held) {
+            return;
+        }
+        self.newer.insert(addr.clone(), Arc::new(ev.clone()));
+        // The repost rows showing it may change height.
+        for (ix, n) in self.notes.iter().enumerate() {
+            if u16::from(n.kind) == 6
+                && content::repost_inner_cached(n).is_some_and(|inner| {
+                    satori_core::edits::address(&inner).as_ref() == Some(&addr)
+                })
+            {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        self.touch();
+    }
+
+    /// A repost of an editable post shows its newest version (#104): ask
+    /// for it by address (the store first, so usually no relay trip).
+    fn want_newest_inner(&mut self, note: &Event, cx: &mut Context<Self>) {
+        const NEWER_CAP: usize = 512;
+        if u16::from(note.kind) != 6 {
+            return;
+        }
+        let Some(inner) = content::repost_inner_cached(note) else {
+            return;
+        };
+        let Some(addr) = satori_core::edits::address(&inner) else {
+            return;
+        };
+        if self.newer.contains_key(&addr) {
+            return;
+        }
+        // The reposted version holds the slot until a newer one lands.
+        self.newer.insert(addr.clone(), inner.clone());
+        self.newer_order.push_back(addr);
+        content::fifo_trim(&mut self.newer, &mut self.newer_order, NEWER_CAP);
+        let d = inner
+            .tags
+            .identifier()
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        let mut rx = self
+            .core
+            .event_by_address(u16::from(inner.kind), inner.pubkey, d);
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                if let FeedEvent::One(Some(found), _) = ev {
+                    let _ = this.update(cx, |feed, cx| {
+                        feed.note_version(&found);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// Pin the visible window's media urls, release the previous
@@ -1636,6 +1766,7 @@ impl Render for Feed {
                         rsvped: self.rsvped.clone(),
                         revealed: self.revealed.clone(),
                         goal_msat: self.goal_msat.clone(),
+                        newer: self.newer.clone(),
                     })
                 }),
             });
@@ -1952,7 +2083,8 @@ fn repost_card(
         .get(&key)
         .map(|p| p.picture.clone())
         .unwrap_or_default();
-    let inner = content::repost_inner_cached(ev);
+    // An edited post shows its newest version (#104).
+    let inner = content::repost_inner_cached(ev).map(|inner| cards.newest_version(inner));
     let open = inner.clone();
     let open_handle = handle.clone();
     inner.map_or_else(

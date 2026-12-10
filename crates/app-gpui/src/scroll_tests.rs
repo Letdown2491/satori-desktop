@@ -104,6 +104,14 @@ impl<'a> Harness<'a> {
         self.draw();
     }
 
+    /// Put a new version of a post in row `ix` the way the feed does for
+    /// an edit (#104): same row, new id and height, `remeasure_items`.
+    pub fn replace(&mut self, ix: usize, id: u64, height: f32) {
+        self.rows.borrow_mut()[ix] = Row { id, height };
+        self.state.remeasure_items(ix..ix + 1);
+        self.draw();
+    }
+
     pub fn scroll_to(&mut self, item_ix: usize, offset: f32) {
         self.state.scroll_to(ListOffset {
             item_ix,
@@ -256,4 +264,35 @@ fn a_reply_with_few_replies_still_opens_at_the_top(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, rows, 400.);
     h.scroll_to(1, 0.);
     assert_eq!(h.top(), (1, 0.));
+}
+
+// --- edited posts (#104): a newer version takes the old row's place.
+
+#[gpui::test]
+fn an_edit_above_the_window_doesnt_move_the_reader(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.scroll_by(205.);
+    h.replace(3, 103, 300.);
+    assert_eq!(h.top(), (10, 5.));
+    h.replace(4, 104, 5.);
+    assert_eq!(h.top(), (10, 5.));
+}
+
+#[gpui::test]
+fn an_edit_inside_or_below_the_window_doesnt_move_the_reader(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.scroll_by(205.);
+    h.replace(12, 112, 80.);
+    assert_eq!(h.top(), (10, 5.));
+    h.replace(40, 140, 80.);
+    assert_eq!(h.top(), (10, 5.));
+    assert_eq!(h.ids().len(), 50, "replaced, not added");
+}
+
+#[gpui::test]
+fn the_post_being_read_can_be_edited_under_the_reader(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
+    h.scroll_by(205.);
+    h.replace(10, 110, 60.);
+    assert_eq!(h.top(), (110, 5.), "same row, same offset, new version");
 }

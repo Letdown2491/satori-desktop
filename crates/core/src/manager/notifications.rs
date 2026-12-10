@@ -1097,11 +1097,13 @@ impl Core {
                 // notif_parent_id returned), not the event id.
                 for (kind, author, d) in &coords {
                     let key = format!("{kind}:{author}:{d}");
-                    if let Some(ev) = events.iter().find(|e| {
+                    // The newest version when several came back (#104).
+                    let versions = events.iter().filter(|e| {
                         u16::from(e.kind) == *kind
                             && e.pubkey == *author
                             && e.tags.identifier().as_deref() == Some(d.as_str())
-                    }) {
+                    });
+                    if let Some(ev) = crate::edits::newest(versions.cloned()) {
                         resolved.insert(
                             key,
                             ParentNote {
@@ -1292,9 +1294,10 @@ impl Core {
                         .identifier(&identifier)
                         .limit(1);
                     let fetched = active.pool.get(filter).await.unwrap_or_default();
-                    // Addressable events: newest replaces (NIP-01); take
-                    // the greatest (id-ordered BTreeSet ≈ latest seen).
-                    ev = fetched.into_iter().next_back();
+                    // Addressable events: newest replaces (NIP-01). Relays
+                    // can answer with several versions, and the set is
+                    // ordered by id, not date (#104).
+                    ev = crate::edits::newest(fetched);
                 }
                 // (no explicit save: the SDK persists what it receives)
                 let profile = match &ev {

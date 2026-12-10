@@ -36,6 +36,19 @@ pub struct CardState {
     pub revealed: HashSet<EventId>,
     /// NIP-75: zap goals' raised totals in msat (0 while the pump is out).
     pub goal_msat: HashMap<EventId, u64>,
+    /// Reposted editable posts: address → the newest version known (#104).
+    pub newer: HashMap<String, std::sync::Arc<Event>>,
+}
+
+impl CardState {
+    /// A reposted post as it is now: its newest known version (#104).
+    pub fn newest_version(&self, inner: std::sync::Arc<Event>) -> std::sync::Arc<Event> {
+        satori_core::edits::address(&inner)
+            .and_then(|addr| self.newer.get(&addr))
+            .filter(|n| satori_core::edits::newer(n, &inner))
+            .cloned()
+            .unwrap_or(inner)
+    }
 }
 
 /// Kinds the feed carries beyond text notes (cards.rs `card_for` / the

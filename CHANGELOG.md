@@ -6,6 +6,10 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## 0.18.0 - unreleased
+
+Fixes: an edited article could show twice, once as it was and once as it is now. Satori now shows each article, and anything else its author can edit, once, as its newest version, in the place the first one held. A repost of an edited article shows it as it is now.
+
 ## 0.17.1 - 2026-12-10
 
 Payment targets you can pay from anywhere. Clicking one of someone's other ways to pay, on their profile or in the zap sheet, opens a card with a QR code of the address, the address with a Copy button, and "Open in wallet" when your system has a wallet for it. Scan the code with your phone's wallet to pay a target your computer can't open. Right-clicking a target still copies its address.
