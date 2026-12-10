@@ -591,6 +591,12 @@ impl Render for ProfileView {
             .as_ref()
             .map(|p| p.lud.clone())
             .unwrap_or_default();
+        let pay_targets: Vec<_> = self
+            .pay_targets
+            .iter()
+            .filter(|t| !satori_core::nip::payto::duplicates_zap_address(t, Some(lud.as_str())))
+            .cloned()
+            .collect();
         // The share payload: the profile as a NIP-21 URI (npub form — D27's
         // scheme; settings.rs uses the same bech32 encoding).
         let npub_uri = format!(
@@ -1046,30 +1052,18 @@ impl Render for ProfileView {
                                         }),
                                 )
                             })
-                            // Other ways to pay (D93): amount-less
-                            // hand-off chips — the rails the lightning
-                            // pointer doesn't cover. Click opens, right-
-                            // click copies; no amount is ever attached.
-                            // The chip is the sheet's chip (views::payto).
-                            .when(!self.pay_targets.is_empty(), |d| {
-                                let chips = self
-                                    .pay_targets
-                                    .iter()
-                                    .map(|t| super::payto::chip(t, theme::T_SMALL));
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(theme::T_SMALL))
-                                                .text_color(rgb(theme::muted()))
-                                                .child("Other ways to pay:"),
-                                        )
-                                        .children(chips),
-                                )
+                            // Other ways to pay (D93), laid out like
+                            // satori-android's profile (#138): extra
+                            // Lightning addresses as rows, the rest in
+                            // three columns. Click opens the payment
+                            // card, right-click copies. A Lightning
+                            // target that repeats the zap pointer above
+                            // is left out.
+                            .when(!pay_targets.is_empty(), |d| {
+                                d.child(super::payto::profile_block(
+                                    &pay_targets,
+                                    cx.entity().downgrade(),
+                                ))
                             })
                             .when(!about.is_empty(), |d| {
                                 d.child(about_flow(&about, &ctx, &handle))

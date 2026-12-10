@@ -681,7 +681,7 @@ fn uri_brief(uri: &str) -> String {
 /// The nostrconnect URI as a QR image — PNG bytes at 4px/module with the
 /// spec's 4-module quiet zone, handed straight to gpui's image pipeline
 /// (media.rs's Image::from_bytes path).
-fn qr_image(uri: &str) -> Option<Arc<Image>> {
+pub(crate) fn qr_image(uri: &str) -> Option<Arc<Image>> {
     let code = qrcode::QrCode::new(uri.as_bytes()).ok()?;
     let n = code.width();
     let colors = code.to_colors();

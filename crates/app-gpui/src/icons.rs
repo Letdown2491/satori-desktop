@@ -243,6 +243,11 @@ pub fn bolt_icon(color: u32) -> impl IntoElement {
     icon(bolt, color, 17.0)
 }
 
+/// The zap bolt at any size (the Lightning payment target mark).
+pub fn bolt_icon_sized(color: u32, size_px: f32) -> impl IntoElement {
+    icon(bolt, color, size_px)
+}
+
 /// Notification-header glyphs (the glyph slot leading an actor header).
 pub fn at_icon(color: u32) -> impl IntoElement {
     icon(at_sign, color, 18.0)

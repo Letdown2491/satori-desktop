@@ -446,6 +446,28 @@ impl Core {
         }
     }
 
+    /// Checks a STORED kind 10133 against the relays, once per author
+    /// per session: `payment_targets` answers from the store, so a list
+    /// edited in another app (Satori for Android adding Scruple) never
+    /// showed here. Returns the targets when the relays had a newer list,
+    /// None when nothing changed, the store had none (the cold path in
+    /// `payment_targets` already asked), or this author was checked.
+    pub async fn refresh_payment_targets(
+        &self,
+        author: PublicKey,
+    ) -> Option<Vec<crate::nip::payto::PaymentTarget>> {
+        let kind = Kind::Custom(crate::nip::payto::KIND);
+        let before = self.store_latest(author, kind).await?;
+        if !self.payto_refreshed.lock().insert(author.to_string()) {
+            return None;
+        }
+        let active = self.active().await.ok()?;
+        let filter = Filter::new().kind(kind).author(author).limit(1);
+        let _ = active.pool.get(filter).await;
+        let after = self.store_latest(author, kind).await?;
+        (after.id != before.id).then(|| crate::nip::payto::parse(&after))
+    }
+
     /// Store-first read (the D89 shape): the latest kind-10133 by one
     /// author, or None when the store hasn't met one.
     pub(super) async fn store_latest(&self, author: PublicKey, kind: Kind) -> Option<Event> {

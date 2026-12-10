@@ -176,6 +176,18 @@ If a reply was opened, it starts at the top of the screen with earlier posts abo
 - **Video:** the play button, time and controls sit over the video, and fade after two seconds of playing. Both apps keep a video's size fixed while it loads (#113). Desktop moves its controls from under the video (#99).
 - **Alt text:** an "ALT" badge on images that have it, which opens the description.
 
+## Payment targets
+
+Someone's NIP-A3 payment targets (kind 10133) are their other ways to be paid, beside the zap address.
+
+- **On a profile:** a Lightning target shows as its own row with its address, unless it is the profile's `lud16`, which the zap address row already shows. The rest sit in three columns, each a mark and a name, such as Bitcoin or Scruple. Desktop also shows the targets as chips in the zap sheet.
+- **The card:** clicking or tapping a target opens a card with its name and ticker, a QR code of the bare address with no amount, the address with Copy, and "Open in wallet". Desktop shows "Open in wallet" only when something can open the address. The Flatpak always shows it and lets the system's app chooser decide.
+- **Names and tickers:** both apps use the same table. Lightning, Silent Payments and DNS Address have no ticker, since L-BTC is Liquid's ticker and a Lightning payment is plain BTC. Scruple is "Scruple · XSL", and `xsl` means `scruple`.
+- **Marks:** coins use the spothq/cryptocurrency-icons marks (CC0), Lightning uses the zap bolt, and Scruple uses its ℈ mark without the disc (MIT). Payment apps get a two-letter lettermark, because their logos are trademarks.
+- **Test networks:** Android won't publish a testnet address. Desktop has no editor, so it labels other clients' testnet targets "Testnet" or "Devnet" in the warn color: Bitcoin `tb1`, `bcrt1`, `tsp1` and base58 `m`, `n` or `2`, and Scruple `txsl1` and `dxsl1`. A Scruple address that fails its Bech32m checksum isn't shown at all, since paying a typo loses the coins.
+
+**Changes.** Desktop: the card, Scruple and the profile layout ship in 0.17.1 (#138, #139). Android: Scruple and the `lud16` rule ship in 1.6.1 (satori-android#79).
+
 ## Relays, search and reports
 
 Android already has blocked relays, search relays and their screens. Desktop's (#114, #115) start from Android's screens and words, laid out for a wider window. Report (#118) is new in both: one dialog with the NIP-56 reasons in plain words ("Spam", "Impersonation", "Illegal content", "Nudity or sexual content", "Something else"), an optional note, and a clear line about who will see it.

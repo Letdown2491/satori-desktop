@@ -360,7 +360,10 @@ fn main() {
     }
     // D35/P5: the snapshot moved the platform out of Application::new();
     // the Linux platform (wgpu renderer) comes from gpui_linux.
-    Application::with_platform(gpui_linux::current_platform(false)).run(move |cx: &mut App| {
+    // The payment target marks are the app's only SVG assets (#138).
+    let app = Application::with_platform(gpui_linux::current_platform(false))
+        .with_assets(crate::views::payto::Marks);
+    app.run(move |cx: &mut App| {
         // Return glibc arena heap to the OS on a slow clock. gpui's image
         // work allocates/frees large blocks on many threads; glibc retains
         // the freed arenas (RSS stays at the high-water mark otherwise).

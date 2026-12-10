@@ -44,6 +44,9 @@ pub enum Nav {
     /// The zap sheet for a PROFILE (the header's Zap button) — the same
     /// sheet, the no-e-tag variant (D92).
     OpenProfileZap(PublicKey),
+    /// The payment card for one NIP-A3 target (#138): QR code, Copy,
+    /// and "Open in wallet".
+    OpenPaymentTarget(satori_core::nip::payto::PaymentTarget),
     /// The NWC wallet connect pane (D20).
     OpenWallet,
     /// A #tag tapped in a note body — the hashtag timeline (Phase 2 §4.2).

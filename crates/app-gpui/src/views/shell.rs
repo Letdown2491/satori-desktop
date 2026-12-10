@@ -28,6 +28,7 @@ use super::{
     nav::Nav,
     network::NetworkView,
     notifications::NotificationsView,
+    payto::PaymentCard,
     post_menu,
     profile::ProfileView,
     reader::ArticleView,
@@ -310,6 +311,9 @@ pub struct Shell {
     /// The zap amount sheet (bolt hold / right-click) — a floating card
     /// over the pane, not a page: zapping never costs you your place.
     zap_overlay: Option<Entity<ZapSheet>>,
+    /// The payment card (#138), opened from a payment target chip on a
+    /// profile or in the zap sheet; it floats above the zap sheet.
+    pay_overlay: Option<Entity<PaymentCard>>,
     /// The reply sheet (#21) — the COMPOSER in reply mode floating in a
     /// card (its tab strip is already suppressed for replies): the quick
     /// surface carries everything a note compose does — attachments,
@@ -393,6 +397,7 @@ impl Shell {
             lightbox: None,
             video_overlay: None,
             zap_overlay: None,
+            pay_overlay: None,
             reply_overlay: None,
             hold: None,
             post_menu: None,
@@ -534,6 +539,7 @@ impl Shell {
             Nav::OpenVideo(url, mime) => this.open_video(url.clone(), mime.clone(), cx),
             Nav::OpenZapSheet(ev) => this.open_zap_sheet(ev.clone(), cx),
             Nav::OpenProfileZap(who) => this.open_profile_zap(*who, cx),
+            Nav::OpenPaymentTarget(t) => this.open_payment_card(t.clone(), cx),
             Nav::OpenWallet => this.open_wallet(cx),
             Nav::PaneDeep => cx.notify(), // whisper re-reads the pane at render
             Nav::Pop => this.back(cx),
@@ -720,6 +726,20 @@ impl Shell {
         let view = cx.new(|cx| ZapSheet::new_profile(self.core.clone(), who, cx));
         self.subscribe_nav(&view, cx);
         self.zap_overlay = Some(view);
+        cx.notify();
+    }
+
+    /// The payment card (#138): a target chip's QR code, address and
+    /// wallet hand-off, floating over the pane (and over the zap sheet
+    /// when a chip there opened it).
+    fn open_payment_card(
+        &mut self,
+        target: satori_core::nip::payto::PaymentTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| PaymentCard::new(target, cx));
+        self.subscribe_nav(&view, cx);
+        self.pay_overlay = Some(view);
         cx.notify();
     }
 
@@ -1562,7 +1582,11 @@ impl Shell {
         // An overlay owns the back door while it's up: the reply and zap
         // sheets close first (their Nav::Pop and the Esc key both land
         // here), the pane underneath never notices.
-        if self.reply_overlay.take().is_some() || self.zap_overlay.take().is_some() {
+        // The payment card sits above the zap sheet, so it closes first.
+        if self.pay_overlay.take().is_some()
+            || self.reply_overlay.take().is_some()
+            || self.zap_overlay.take().is_some()
+        {
             cx.notify();
             return;
         }
@@ -2311,6 +2335,9 @@ impl Render for Shell {
             })
             .when_some(self.reply_overlay.clone(), |d, sheet| {
                 d.child(card_overlay("reply", sheet, 560., Some(560.), cx))
+            })
+            .when_some(self.pay_overlay.clone(), |d, card| {
+                d.child(card_overlay("pay", card, 340., None, cx))
             })
             .when(self.notice.is_some(), |d| d.child(self.notice_toast()))
             .when(self.post_menu.is_some(), |d| {

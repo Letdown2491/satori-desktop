@@ -1053,6 +1053,10 @@ pub struct Core {
     /// Cleared never (session-scoped by design; a freshly published
     /// target list lands when the store next checks it).
     payto_asked: Mutex<HashSet<String>>,
+    /// Authors whose stored kind 10133 was already checked against the
+    /// relays this session (`refresh_payment_targets`): a list edited in
+    /// another app is picked up once, not on every open.
+    payto_refreshed: Mutex<HashSet<String>>,
     /// Tombstone hydration: the one-time store scan that seeds the
     /// deletions module with kind:5s that predate it (drop_deleted's
     /// doc). The module persists past this point; the flag just keeps
@@ -1166,6 +1170,7 @@ impl Core {
             muted: Mutex::new(HashSet::new()),
             own_zapped: Mutex::new(HashSet::new()),
             payto_asked: Mutex::new(HashSet::new()),
+            payto_refreshed: Mutex::new(HashSet::new()),
             tombstones_hydrated: std::sync::atomic::AtomicBool::new(false),
             wallet: Arc::new(Wallet::new()),
             profiles_mem: Mutex::new(ProfileMem::new()),

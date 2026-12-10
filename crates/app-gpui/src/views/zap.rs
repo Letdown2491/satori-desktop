@@ -265,7 +265,15 @@ impl Render for ZapSheet {
         let status_err = self.status_err;
         let anon = self.privacy == satori_core::wallet::ZapPrivacy::Anonymous;
         let instant = self.instant;
-        let targets = self.targets.clone();
+        // A Lightning target that is the recipient's own zap address is
+        // what this sheet already pays; one with another address stays.
+        let lud = self.core.profile_of(&self.who).map(|p| p.lud);
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|t| !satori_core::nip::payto::duplicates_zap_address(t, lud.as_deref()))
+            .cloned()
+            .collect();
 
         let presets = self.presets.clone();
         let preset_row = div()
@@ -327,7 +335,7 @@ impl Render for ZapSheet {
                             .child(if self.core.wallet().is_ready() {
                                 "Other ways to pay"
                             } else {
-                                "No wallet connected — other ways to pay:"
+                                "No wallet connected. Other ways to pay:"
                             }),
                     )
                     .child(
@@ -336,14 +344,16 @@ impl Render for ZapSheet {
                             .flex_wrap()
                             .gap_2()
                             .children(
-                                targets.iter().map(|t| super::payto::chip(t, theme::T_UI)),
+                                targets.iter().map(|t| {
+                                    super::payto::chip(t, theme::T_UI, cx.entity().downgrade())
+                                }),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(theme::T_SMALL))
                             .text_color(rgb(theme::muted()))
-                            .child("No amount is attached, so the app you open asks for one. Right-click copies the address."),
+                            .child("Click one for its QR code and address. No amount is attached, so your wallet asks for one."),
                     ),
             )
         };

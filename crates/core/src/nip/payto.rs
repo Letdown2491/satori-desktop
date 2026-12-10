@@ -55,7 +55,121 @@ const ALIASES: &[(&str, &str)] = &[
     ("trx", "tron"),
     ("xno", "nano"),
     ("cashapp", "cashme"),
+    ("xsl", "scruple"),
 ];
+
+/// How the UI names a recognized type: display name and ticker. The
+/// table matches satori-android's `NipA3.RECOGNIZED` (#138, #139), so a
+/// target reads the same in both apps. Lightning has no ticker: L-BTC is
+/// Liquid's ticker, and a Lightning payment is plain BTC.
+const RECOGNIZED: &[(&str, &str, Option<&str>)] = &[
+    ("lightning", "Lightning", None),
+    ("bitcoin", "Bitcoin", Some("BTC")),
+    ("bip352", "Silent Payments", None),
+    ("bip353", "DNS Address", None),
+    ("monero", "Monero", Some("XMR")),
+    ("ethereum", "Ethereum", Some("ETH")),
+    ("solana", "Solana", Some("SOL")),
+    ("litecoin", "Litecoin", Some("LTC")),
+    ("zcash", "Zcash", Some("ZEC")),
+    ("bitcoincash", "Bitcoin Cash", Some("BCH")),
+    ("dash", "Dash", Some("DASH")),
+    ("nano", "Nano", Some("XNO")),
+    ("scruple", "Scruple", Some("XSL")),
+    ("cashme", "Cash App", None),
+    ("paypal", "PayPal", None),
+    ("revolut", "Revolut", None),
+    ("venmo", "Venmo", None),
+];
+
+/// The type's display name: the recognized name, or the type with its
+/// first letter capitalized ("swish" → "Swish").
+pub fn display_name(target_type: &str) -> String {
+    if let Some((_, name, _)) = RECOGNIZED.iter().find(|(t, _, _)| *t == target_type) {
+        return (*name).to_string();
+    }
+    let mut chars = target_type.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The type's ticker ("BTC", "XSL"), when it has one.
+pub fn ticker(target_type: &str) -> Option<&'static str> {
+    RECOGNIZED
+        .iter()
+        .find(|(t, _, _)| *t == target_type)
+        .and_then(|(_, _, ticker)| *ticker)
+}
+
+/// Which network an address belongs to. Test and dev networks can't
+/// receive real coins, so the UI labels them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Network {
+    Main,
+    Test,
+    Dev,
+}
+
+/// The target's network. Bitcoin and silent payment testnet addresses
+/// and Scruple's `txsl`/`dxsl` addresses are the test ones; everything
+/// else counts as mainnet (no other rail is checked).
+pub fn network(target: &PaymentTarget) -> Network {
+    match target.target_type.as_str() {
+        "bitcoin" | "bip352" if is_bitcoin_testnet(&target.authority) => Network::Test,
+        "scruple" => scruple_network(&target.authority).unwrap_or(Network::Main),
+        _ => Network::Main,
+    }
+}
+
+/// Bitcoin test network addresses, which can't receive real BTC: bech32
+/// `tb1`/`bcrt1`, silent payments `tsp1`, and base58 addresses starting
+/// with m, n or 2 (satori-android's `isBitcoinTestnetAddress`).
+pub fn is_bitcoin_testnet(authority: &str) -> bool {
+    const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let a = authority.trim();
+    let lower = a.to_lowercase();
+    if ["tb1", "bcrt1", "tsp1"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return true;
+    }
+    (26..=35).contains(&a.len())
+        && a.starts_with(['m', 'n', '2'])
+        && a.chars().all(|c| BASE58.contains(c))
+}
+
+/// The network of a Scruple address, or None when it isn't one. Bech32m
+/// addresses carry an HRP (`xsl`, `txsl`, `dxsl`), a version (1 or 2), a
+/// 32-byte hash and a checksum, following `src/crypto.rs` in
+/// scruple-money/scruple, so a typo is caught here. The legacy
+/// `xsl1:<hex>` and `xsl2:<hex>` forms name no network and are only used
+/// on mainnet.
+pub fn scruple_network(address: &str) -> Option<Network> {
+    use bech32::{Bech32m, primitives::decode::CheckedHrpstring};
+    let a = address.trim();
+    if let Some(hex) = a.strip_prefix("xsl1:").or_else(|| a.strip_prefix("xsl2:")) {
+        let ok = hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit());
+        return ok.then_some(Network::Main);
+    }
+    // Checks the checksum and refuses mixed case.
+    let checked = CheckedHrpstring::new::<Bech32m>(a).ok()?;
+    let network = match checked.hrp().to_lowercase().as_str() {
+        "xsl" => Network::Main,
+        "txsl" => Network::Test,
+        "dxsl" => Network::Dev,
+        _ => return None,
+    };
+    // A version word, then 52 words of hash (the checksum is gone).
+    let words: Vec<u8> = checked.fe32_iter().map(|f| f.to_u8()).collect();
+    if words.len() != 53 || !matches!(words[0], 1 | 2) {
+        return None;
+    }
+    // 52 words carry 260 bits for a 256-bit hash: the last 4 are padding.
+    (words[52] & 0x0f == 0).then_some(network)
+}
 
 /// Lowercase, trim, and collapse known aliases onto one family name.
 /// The result is the NIP-A3 spelling where the spec lists one, so it is
@@ -70,12 +184,15 @@ pub fn canonical(raw_type: &str) -> String {
     t
 }
 
-/// Rails the lightning zap already owns: a chip for these beside the
-/// bolt would just draw a second bolt for the same money. (Amethyst
-/// also excludes bitcoin-family types — their app carries an on-chain
-/// wallet; ours does not.)
-pub fn is_wallet_covered(raw_type: &str) -> bool {
-    matches!(canonical(raw_type).as_str(), "lightning" | "lnurl")
+/// A Lightning target whose address is the profile's own `lud16`: the
+/// zap pointer already shows it, so it isn't shown twice. A Lightning
+/// target with a different address still shows (satori-android's rule).
+pub fn duplicates_zap_address(target: &PaymentTarget, lud16: Option<&str>) -> bool {
+    target.target_type == "lightning"
+        && lud16.is_some_and(|z| {
+            let z = z.trim();
+            !z.is_empty() && target.authority.trim().eq_ignore_ascii_case(z)
+        })
 }
 
 /// Valid `payto` type: lowercase letters, digits, dashes.
@@ -120,6 +237,11 @@ pub fn parse(ev: &Event) -> Vec<PaymentTarget> {
         if !is_reusable_target(&target_type, authority) {
             continue;
         }
+        // A Scruple address that fails its checksum is a typo, and paying
+        // it loses the coins: it doesn't render at all.
+        if target_type == "scruple" && scruple_network(authority).is_none() {
+            continue;
+        }
         let candidate = PaymentTarget {
             target_type,
             authority: authority.to_string(),
@@ -158,8 +280,10 @@ fn is_reusable_target(target_type: &str, authority: &str) -> bool {
 /// web services get their page; everything else falls back to RFC 8905
 /// `payto://<type>/<authority>` (the URI scheme exists precisely so the
 /// open-ended tail stays resolvable). No `amount=` is ever emitted.
+/// Matches satori-android's `nativeUri`.
 pub fn uri_for(target: &PaymentTarget) -> String {
     match target.target_type.as_str() {
+        "lightning" => format!("lightning:{}", target.authority),
         "bitcoin" => format!("bitcoin:{}", target.authority),
         "bitcoincash" => format!("bitcoincash:{}", target.authority),
         "dash" => format!("dash:{}", target.authority),
@@ -176,6 +300,9 @@ pub fn uri_for(target: &PaymentTarget) -> String {
         "revolut" => format!("https://revolut.me/{}", target.authority),
         // BIP-352 silent payments ride a BIP-321 bitcoin: query field.
         "bip352" => format!("bitcoin:?sp={}", target.authority),
+        // Scruple has no wallet that handles `scruple:` yet, so it takes
+        // the payto:// fallback, as on Android; the card's QR code and
+        // Copy carry the bare address.
         _ => format!("payto://{}/{}", target.target_type, target.authority),
     }
 }
@@ -260,15 +387,128 @@ mod tests {
         assert_eq!(parse(&ev).len(), 1);
     }
 
+    fn target(t: &str, a: &str) -> PaymentTarget {
+        PaymentTarget {
+            target_type: canonical(t),
+            authority: a.to_string(),
+        }
+    }
+
     #[test]
-    fn wallet_covered_is_lightning_only() {
-        assert!(is_wallet_covered("lightning"));
-        assert!(is_wallet_covered("ln"));
-        assert!(is_wallet_covered("lnurl"));
-        // No on-chain wallet in the app: a bitcoin chip is a real hand-off.
-        assert!(!is_wallet_covered("bitcoin"));
-        assert!(!is_wallet_covered("btc"));
-        assert!(!is_wallet_covered("venmo"));
+    fn lightning_hides_only_when_it_is_the_zap_address() {
+        let ln = target("lightning", "alice@example.com");
+        assert!(duplicates_zap_address(&ln, Some("Alice@Example.com ")));
+        assert!(!duplicates_zap_address(&ln, Some("bob@example.com")));
+        assert!(!duplicates_zap_address(&ln, None));
+        assert!(!duplicates_zap_address(&ln, Some("")));
+        let btc = target("bitcoin", "alice@example.com");
+        assert!(!duplicates_zap_address(&btc, Some("alice@example.com")));
+    }
+
+    #[test]
+    fn names_and_tickers_match_android() {
+        assert_eq!(display_name("scruple"), "Scruple");
+        assert_eq!(ticker("scruple"), Some("XSL"));
+        assert_eq!(canonical("XSL"), "scruple");
+        assert_eq!(display_name("cashme"), "Cash App");
+        assert_eq!(display_name("swish"), "Swish");
+        assert_eq!(ticker("bitcoin"), Some("BTC"));
+        assert_eq!(ticker("lightning"), None, "L-BTC is Liquid's ticker");
+        assert_eq!(ticker("swish"), None);
+    }
+
+    // Scruple vectors from Scruple's own Bech32m encoder (the same ones
+    // satori-android's NipA3ScrupleTest uses).
+    const HASH_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const XSL_V1: &str = "xsl1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0saglnse";
+    const XSL_V2: &str = "xsl1zqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0s44xu7j";
+    const TXSL: &str = "txsl1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sk8md0v";
+    const DXSL: &str = "dxsl1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sn2wlhz";
+
+    #[test]
+    fn scruple_bech32m_reports_its_network() {
+        assert_eq!(scruple_network(XSL_V1), Some(Network::Main));
+        assert_eq!(scruple_network(XSL_V2), Some(Network::Main));
+        assert_eq!(scruple_network(&XSL_V1.to_uppercase()), Some(Network::Main));
+        assert_eq!(scruple_network(TXSL), Some(Network::Test));
+        assert_eq!(scruple_network(DXSL), Some(Network::Dev));
+    }
+
+    #[test]
+    fn scruple_legacy_hex_is_mainnet() {
+        assert_eq!(
+            scruple_network(&format!("xsl1:{HASH_HEX}")),
+            Some(Network::Main)
+        );
+        assert_eq!(
+            scruple_network(&format!("xsl2:{HASH_HEX}")),
+            Some(Network::Main)
+        );
+    }
+
+    #[test]
+    fn scruple_typos_and_other_shapes_are_refused() {
+        let mut typo = XSL_V1.to_string();
+        typo.replace_range(10..11, "x");
+        assert_eq!(scruple_network(&typo), None, "bad checksum");
+        assert_eq!(scruple_network(&XSL_V1[..XSL_V1.len() - 1]), None);
+        let mixed = format!("{}{}", &XSL_V1[..20], XSL_V1[20..].to_uppercase());
+        assert_eq!(scruple_network(&mixed), None, "mixed case");
+        assert_eq!(scruple_network(&format!("xsl3:{HASH_HEX}")), None);
+        assert_eq!(scruple_network(&format!("xsl1:{}", &HASH_HEX[..62])), None);
+        assert_eq!(
+            scruple_network("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"),
+            None
+        );
+        assert_eq!(scruple_network(""), None);
+    }
+
+    #[test]
+    fn scruple_targets_parse_and_typos_drop_out() {
+        let ev = payto_event(&[
+            &format!("payto|scruple|{XSL_V1}"),
+            &format!("payto|XSL|xsl2:{HASH_HEX}"),
+            &format!("payto|scruple|{TXSL}"),
+            "payto|scruple|xsl1notanaddress",
+        ]);
+        let targets = parse(&ev);
+        assert_eq!(targets.len(), 3);
+        assert!(targets.iter().all(|t| t.target_type == "scruple"));
+        assert_eq!(network(&targets[0]), Network::Main);
+        assert_eq!(network(&targets[1]), Network::Main);
+        assert_eq!(network(&targets[2]), Network::Test);
+        assert_eq!(uri_for(&targets[0]), format!("payto://scruple/{XSL_V1}"));
+    }
+
+    #[test]
+    fn bitcoin_testnet_addresses_are_detected() {
+        for a in [
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX",
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            "tsp1qqgste7k9hx0qftg6qmwlkqtwuy6cycyavzmzj85c6qdfhjdpdjtdgqjuexzk6murw56suy3e0rd2cgqvycxttddwsvgxe2usfpxumr70xc9pkqwv",
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+            "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
+        ] {
+            assert!(is_bitcoin_testnet(a), "{a}");
+        }
+        for a in [
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2",
+            "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+            "₿alice@example.com",
+        ] {
+            assert!(!is_bitcoin_testnet(a), "{a}");
+        }
+        assert_eq!(
+            network(&target("btc", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")),
+            Network::Test
+        );
+        assert_eq!(
+            network(&target("monero", "tb1-looks-like-testnet")),
+            Network::Main,
+            "only bitcoin-family rails are checked"
+        );
     }
 
     #[test]
@@ -285,6 +525,10 @@ mod tests {
         );
         assert_eq!(uri_for(&mk("paypal", "alice")), "https://paypal.me/alice");
         assert_eq!(uri_for(&mk("bip352", "sp1xyz")), "bitcoin:?sp=sp1xyz");
+        assert_eq!(
+            uri_for(&mk("ln", "alice@example.com")),
+            "lightning:alice@example.com"
+        );
         // The open-ended tail rides RFC 8905.
         assert_eq!(uri_for(&mk("iban", "DE4211")), "payto://iban/DE4211");
         assert_eq!(
