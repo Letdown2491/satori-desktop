@@ -6,6 +6,16 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## 0.17.1 - 2026-12-10
+
+Payment targets you can pay from anywhere. Clicking one of someone's other ways to pay, on their profile or in the zap sheet, opens a card with a QR code of the address, the address with a Copy button, and "Open in wallet" when your system has a wallet for it. Scan the code with your phone's wallet to pay a target your computer can't open. Right-clicking a target still copies its address.
+
+Profiles show payment targets as Satori for Android does. An extra Lightning address gets its own row, and the rest sit in three columns, each with its coin's mark. A Lightning target that repeats the profile's zap address is left out. Before, Satori showed every Lightning target.
+
+Scruple (XSL) is a recognized payment type, with its own mark. Satori checks Scruple addresses, so one with a typo isn't shown, and testnet and devnet addresses, for Scruple and Bitcoin alike, are labelled so nobody sends real coins to them. Lightning no longer shows a ticker, as on Android.
+
+Fixes: payment targets changed in another app, such as Satori for Android, now show up. Satori kept the first list it saw for each person and never checked for a newer one.
+
 ## 0.17.0 - 2026-12-06
 
 One Satori. Desktop now looks and works like Satori for Android, so moving between the two feels like one app. Text is set in Inter, bundled with Satori, with Source Serif 4 for article titles. Articles read at 16, an opened post at 18, and names at 14. Muted text is darker in light mode, so it's easier to read, and photos and videos have rounder corners. If you chose a font in Settings, Satori keeps it. Pick Default to see the new one.
