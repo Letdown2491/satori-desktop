@@ -23,7 +23,7 @@ use super::{
     content,
     drafts::DraftsView,
     edit_profile::EditProfileView,
-    feed::{Browse, Feed},
+    feed::{Feed, FeedType},
     lists::ListsView,
     nav::Nav,
     network::NetworkView,
@@ -54,9 +54,7 @@ impl Pane {
     /// The pane's entity id: which home feed or column a Nav came from.
     fn id(&self) -> gpui::EntityId {
         match self {
-            Pane::Feed(e) | Pane::Browse(e) | Pane::Hashtag(e) | Pane::Bookmarks(e) => {
-                e.entity_id()
-            }
+            Pane::Feed(e) | Pane::Typed(e) | Pane::Hashtag(e) | Pane::Bookmarks(e) => e.entity_id(),
             Pane::Thread(e) => e.entity_id(),
             Pane::Profile(e) => e.entity_id(),
             Pane::Drafts(e) => e.entity_id(),
@@ -78,7 +76,7 @@ impl Pane {
 pub enum Pane {
     Feed(Entity<Feed>),
     /// Follows of one type (D161) — a second Feed entity, one type of post.
-    Browse(Entity<Feed>),
+    Typed(Entity<Feed>),
     /// A hashtag timeline — a third Feed entity in hashtag mode (Phase 2 §4.2).
     Hashtag(Entity<Feed>),
     Thread(Entity<ThreadView>),
@@ -130,13 +128,13 @@ const COL_MAX_W: f32 = 960.0;
 const PANE_CAP: usize = 12;
 
 /// A type's icon: a narrow column's type tab, and the + menu's.
-fn browse_glyph(which: Browse, color: u32) -> AnyElement {
+fn type_glyph(which: FeedType, color: u32) -> AnyElement {
     match which {
-        Browse::Notes => icons::stream_icon(color).into_any_element(),
-        Browse::Articles => icons::article_icon(color).into_any_element(),
-        Browse::Photos => icons::photo_icon(color).into_any_element(),
-        Browse::Videos => icons::film_icon(color).into_any_element(),
-        Browse::Polls => icons::poll_icon(color).into_any_element(),
+        FeedType::Notes => icons::stream_icon(color).into_any_element(),
+        FeedType::Articles => icons::article_icon(color).into_any_element(),
+        FeedType::Photos => icons::photo_icon(color).into_any_element(),
+        FeedType::Videos => icons::film_icon(color).into_any_element(),
+        FeedType::Polls => icons::poll_icon(color).into_any_element(),
     }
 }
 
@@ -151,11 +149,11 @@ fn browse_glyph(which: Browse, color: u32) -> AnyElement {
 #[derive(Clone, PartialEq)]
 enum ColumnKind {
     Feed,
-    Browse(Browse),
+    Typed(FeedType),
     Notifications,
     Search,
     /// A hashtag, of one type or all (#129).
-    Hashtag(String, Option<Browse>),
+    Hashtag(String, Option<FeedType>),
     Author(PublicKey),
     Relay(String),
 }
@@ -221,16 +219,16 @@ impl Source {
 /// Which feed a header menu belongs to (#129, D161): the single-pane
 /// home, or a column.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum MenuFor {
+enum FeedTarget {
     Home,
     Column(usize),
 }
 
 /// The element ids of a feed's header controls.
-fn menu_key(target: MenuFor) -> String {
+fn target_key(target: FeedTarget) -> String {
     match target {
-        MenuFor::Home => "home".to_string(),
-        MenuFor::Column(i) => format!("col-{i}"),
+        FeedTarget::Home => "home".to_string(),
+        FeedTarget::Column(i) => format!("col-{i}"),
     }
 }
 
@@ -241,6 +239,41 @@ const TABS_AS_ICONS_BELOW: f32 = 440.0;
 /// back returns the reader where they were (#129).
 const STASH_CAP: usize = 4;
 
+/// A home's or column's other recent sources and types, still alive
+/// (#129): switching back to one returns the reader where they were.
+/// Past [`STASH_CAP`] the oldest goes, and its media is released.
+#[derive(Default)]
+struct Stash(Vec<(ColumnKind, Pane)>);
+
+impl Stash {
+    /// Take out the pane kept for `kind`, if there is one.
+    fn take(&mut self, kind: &ColumnKind) -> Option<Pane> {
+        let at = self.0.iter().position(|(k, _)| k == kind)?;
+        Some(self.0.remove(at).1)
+    }
+
+    /// Keep a pane the reader switched away from.
+    fn keep(&mut self, kind: ColumnKind, pane: Pane, cx: &mut Context<Shell>) {
+        self.0.push((kind, pane));
+        if self.0.len() > STASH_CAP {
+            let (_, dropped) = self.0.remove(0);
+            dropped.release_media(cx);
+        }
+    }
+
+    /// Drop every kept pane and release its media.
+    fn release(&mut self, cx: &mut Context<Shell>) {
+        for (_, pane) in self.0.drain(..) {
+            pane.release_media(cx);
+        }
+    }
+
+    /// The kept choices, the most recent first.
+    fn newest_first(&self) -> impl Iterator<Item = &ColumnKind> {
+        self.0.iter().rev().map(|(kind, _)| kind)
+    }
+}
+
 /// Hashtags and relays the source menu remembers.
 const RECENT_CAP: usize = 6;
 
@@ -248,7 +281,7 @@ impl ColumnKind {
     fn label(&self) -> SharedString {
         match self {
             ColumnKind::Feed => "Home".into(),
-            ColumnKind::Browse(which) => which.label().into(),
+            ColumnKind::Typed(which) => which.label().into(),
             ColumnKind::Notifications => "Notifications".into(),
             ColumnKind::Search => "Search".into(),
             ColumnKind::Hashtag(tag, _) => format!("#{tag}").into(),
@@ -263,7 +296,7 @@ impl ColumnKind {
     fn icon(&self, color: u32) -> AnyElement {
         match self {
             ColumnKind::Feed => icons::stream_icon(color).into_any_element(),
-            ColumnKind::Browse(which) => browse_glyph(*which, color),
+            ColumnKind::Typed(which) => type_glyph(*which, color),
             ColumnKind::Notifications => icons::bell_icon(color).into_any_element(),
             ColumnKind::Search => icons::search_icon(color).into_any_element(),
             ColumnKind::Hashtag(..) => icons::hash_icon(color).into_any_element(),
@@ -276,7 +309,7 @@ impl ColumnKind {
     fn key(&self) -> &'static str {
         match self {
             ColumnKind::Feed => "feed",
-            ColumnKind::Browse(which) => which.key(),
+            ColumnKind::Typed(which) => which.key(),
             ColumnKind::Notifications => "notifications",
             ColumnKind::Search => "search",
             ColumnKind::Hashtag(..) => "hashtag",
@@ -298,7 +331,7 @@ impl ColumnKind {
 
     /// A hashtag column's type, saved beside its tag (#129). A follows
     /// column's type is its kind.
-    fn ty(&self) -> Option<Browse> {
+    fn ty(&self) -> Option<FeedType> {
         match self {
             ColumnKind::Hashtag(_, ty) => *ty,
             _ => None,
@@ -307,10 +340,10 @@ impl ColumnKind {
 
     /// The source and type of a home feed or column (#129); None for the
     /// other surfaces (notifications, search, an author).
-    fn choice(&self) -> Option<(Source, Option<Browse>)> {
+    fn choice(&self) -> Option<(Source, Option<FeedType>)> {
         match self {
             ColumnKind::Feed => Some((Source::Follows, None)),
-            ColumnKind::Browse(which) => Some((Source::Follows, Some(*which))),
+            ColumnKind::Typed(which) => Some((Source::Follows, Some(*which))),
             ColumnKind::Hashtag(tag, ty) => Some((Source::Hashtag(tag.clone()), *ty)),
             ColumnKind::Relay(url) => Some((Source::Relay(url.clone()), None)),
             _ => None,
@@ -320,10 +353,10 @@ impl ColumnKind {
     /// The feed for a source and type. A follows feed of one type is its
     /// own feed (the old Browse page), so it keeps its place. Relays can't
     /// be filtered yet.
-    fn of_choice(source: &Source, ty: Option<Browse>) -> Self {
+    fn of_choice(source: &Source, ty: Option<FeedType>) -> Self {
         match (source, ty) {
             (Source::Follows, None) => ColumnKind::Feed,
-            (Source::Follows, Some(which)) => ColumnKind::Browse(which),
+            (Source::Follows, Some(which)) => ColumnKind::Typed(which),
             (Source::Hashtag(tag), ty) => ColumnKind::Hashtag(tag.clone(), ty),
             (Source::Relay(url), _) => ColumnKind::Relay(url.clone()),
         }
@@ -357,7 +390,7 @@ struct Column {
     kind: ColumnKind,
     pane: Pane,
     /// The column's other recent sources and types, still alive (#129).
-    stash: Vec<(ColumnKind, Pane)>,
+    stash: Stash,
     /// Per-column width px (phase 2 drag handle); None = the flexible
     /// default (equal share capped at the reading column).
     width: Option<f32>,
@@ -496,13 +529,13 @@ pub struct Shell {
     /// Network must not cost a re-login).
     me_menu: bool,
     /// A feed's source menu is open, and which feed's (#129, D162).
-    header_menu: Option<MenuFor>,
+    header_menu: Option<FeedTarget>,
     /// The column just added, highlighted for a moment (D163).
     fresh_col: Option<usize>,
     /// The single-pane home's source and type (#129): `stack[0]`'s kind.
     home: ColumnKind,
     /// The home's other recent sources and types, still alive (#129).
-    home_stash: Vec<(ColumnKind, Pane)>,
+    home_stash: Stash,
     /// The source menu's hashtag and relay fields (#129).
     src_tag_input: Entity<Input>,
     src_relay_input: Entity<Input>,
@@ -563,7 +596,7 @@ impl Shell {
             header_menu: None,
             fresh_col: None,
             home,
-            home_stash: Vec::new(),
+            home_stash: Stash::default(),
             src_tag_input: cx.new(|cx| Input::single_line("#", cx)),
             src_relay_input: cx.new(|cx| Input::single_line("wss://…", cx)),
             me_signout_armed: false,
@@ -981,7 +1014,7 @@ impl Shell {
     /// the stream variants a column can hold.
     fn subscribe_pane(&mut self, pane: &Pane, cx: &mut Context<Self>) {
         match pane {
-            Pane::Feed(v) | Pane::Browse(v) | Pane::Hashtag(v) => self.subscribe_nav(v, cx),
+            Pane::Feed(v) | Pane::Typed(v) | Pane::Hashtag(v) => self.subscribe_nav(v, cx),
             Pane::Notifications(v) => self.subscribe_nav(v, cx),
             Pane::Search(v) => self.subscribe_nav(v, cx),
             Pane::Wire(v) => self.subscribe_nav(v, cx),
@@ -1020,9 +1053,7 @@ impl Shell {
         while !self.stack.is_empty() {
             self.back(cx);
         }
-        for (_, pane) in self.home_stash.drain(..) {
-            pane.release_media(cx);
-        }
+        self.home_stash.release(cx);
         if self.columns.is_empty() {
             let saved = crate::prefs::columns_layout();
             for pref in saved.cols.iter().take(COLUMN_CAP) {
@@ -1037,7 +1068,7 @@ impl Shell {
                 // any saved layout exists; the user's own arrangement (any
                 // column set, any order) persists and wins from then on.
                 self.pin_column(ColumnKind::Feed, cx);
-                self.pin_column(ColumnKind::Browse(Browse::Articles), cx);
+                self.pin_column(ColumnKind::Typed(FeedType::Articles), cx);
                 self.pin_column(ColumnKind::Notifications, cx);
             }
         }
@@ -1057,8 +1088,9 @@ impl Shell {
         self.save_layout();
         self.add_menu = false;
         self.close_me_menu();
-        for col in self.columns.drain(..) {
+        for mut col in self.columns.drain(..) {
             col.pane.release_media(cx);
+            col.stash.release(cx);
         }
         self.focused_col = 0;
         let home = self.home.clone();
@@ -1095,7 +1127,7 @@ impl Shell {
         self.columns.push(Column {
             kind,
             pane,
-            stash: Vec::new(),
+            stash: Stash::default(),
             width: None,
         });
         self.focused_col = self.columns.len() - 1;
@@ -1163,8 +1195,8 @@ impl Shell {
     fn build_pane(&self, kind: &ColumnKind, cx: &mut Context<Self>) -> Pane {
         match kind {
             ColumnKind::Feed => Pane::Feed(cx.new(|cx| Feed::new(self.core.clone(), cx))),
-            ColumnKind::Browse(which) => {
-                Pane::Browse(cx.new(|cx| Feed::browse(self.core.clone(), *which, cx)))
+            ColumnKind::Typed(which) => {
+                Pane::Typed(cx.new(|cx| Feed::typed(self.core.clone(), *which, cx)))
             }
             // NOTE: the constructor advances the seen marker — a restored
             // notifications column opens quiet at launch (the pre-launch
@@ -1201,7 +1233,7 @@ impl Shell {
         Some(Column {
             pane: self.build_pane(&kind, cx),
             kind,
-            stash: Vec::new(),
+            stash: Stash::default(),
             width: pref.width,
         })
     }
@@ -1215,7 +1247,7 @@ impl Shell {
             ("search", _) => ColumnKind::Search,
             ("hashtag", Some(tag)) => ColumnKind::Hashtag(
                 tag.to_string(),
-                pref.ty.as_deref().and_then(Browse::from_key),
+                pref.ty.as_deref().and_then(FeedType::from_key),
             ),
             ("author", Some(hex)) => match PublicKey::from_str(hex) {
                 Ok(pk) => ColumnKind::Author(pk),
@@ -1233,7 +1265,7 @@ impl Shell {
                 }
                 ColumnKind::Relay(url.to_string())
             }
-            (key, _) => ColumnKind::Browse(Browse::from_key(key)?),
+            (key, _) => ColumnKind::Typed(FeedType::from_key(key)?),
         };
         Some(kind)
     }
@@ -1242,25 +1274,25 @@ impl Shell {
 
     /// The feed the keyboard and the `a` key act on: the focused column in
     /// columns mode, else the home.
-    fn focused_target(&self) -> MenuFor {
+    fn focused_target(&self) -> FeedTarget {
         if self.columns_on {
-            MenuFor::Column(self.focused_col)
+            FeedTarget::Column(self.focused_col)
         } else {
-            MenuFor::Home
+            FeedTarget::Home
         }
     }
 
     /// A home's or column's source and type; None when it has none (a
     /// notifications, search or author column).
-    fn choice_for(&self, target: MenuFor) -> Option<(Source, Option<Browse>)> {
+    fn choice_for(&self, target: FeedTarget) -> Option<(Source, Option<FeedType>)> {
         match target {
-            MenuFor::Home => self.home.choice(),
-            MenuFor::Column(i) => self.columns.get(i)?.kind.choice(),
+            FeedTarget::Home => self.home.choice(),
+            FeedTarget::Column(i) => self.columns.get(i)?.kind.choice(),
         }
     }
 
     /// Pick a type for a feed, keeping its source.
-    fn choose_type(&mut self, target: MenuFor, ty: Option<Browse>, cx: &mut Context<Self>) {
+    fn choose_type(&mut self, target: FeedTarget, ty: Option<FeedType>, cx: &mut Context<Self>) {
         self.header_menu = None;
         if let Some((source, _)) = self.choice_for(target) {
             self.swap(target, ColumnKind::of_choice(&source, ty), cx);
@@ -1270,7 +1302,7 @@ impl Shell {
 
     /// Pick a source for a feed, keeping its type where the new source can
     /// be filtered.
-    fn choose_source(&mut self, target: MenuFor, source: Source, cx: &mut Context<Self>) {
+    fn choose_source(&mut self, target: FeedTarget, source: Source, cx: &mut Context<Self>) {
         self.header_menu = None;
         if let Some(pref) = source.pref() {
             crate::prefs::push_recent_source(pref, RECENT_CAP);
@@ -1283,27 +1315,26 @@ impl Shell {
     /// The type a new source starts on: the feed's own, or, on a relay
     /// (which has none), the type it had before the relay. Otherwise
     /// Follows · Articles, then a relay, then Follows lands on All.
-    fn last_type(&self, target: MenuFor) -> Option<Browse> {
+    fn last_type(&self, target: FeedTarget) -> Option<FeedType> {
         let (source, ty) = self.choice_for(target)?;
         if !matches!(source, Source::Relay(_)) {
             return ty;
         }
         let stash = match target {
-            MenuFor::Home => &self.home_stash,
-            MenuFor::Column(i) => &self.columns.get(i)?.stash,
+            FeedTarget::Home => &self.home_stash,
+            FeedTarget::Column(i) => &self.columns.get(i)?.stash,
         };
         stash
-            .iter()
-            .rev()
-            .filter_map(|(kind, _)| kind.choice())
+            .newest_first()
+            .filter_map(ColumnKind::choice)
             .find(|(source, _)| !matches!(source, Source::Relay(_)))
             .and_then(|(_, ty)| ty)
     }
 
-    fn swap(&mut self, target: MenuFor, kind: ColumnKind, cx: &mut Context<Self>) {
+    fn swap(&mut self, target: FeedTarget, kind: ColumnKind, cx: &mut Context<Self>) {
         match target {
-            MenuFor::Home => self.swap_home(kind, cx),
-            MenuFor::Column(i) => {
+            FeedTarget::Home => self.swap_home(kind, cx),
+            FeedTarget::Column(i) => {
                 // A drill over the workspace closes, so the change shows.
                 while !self.stack.is_empty() {
                     self.back(cx);
@@ -1314,32 +1345,32 @@ impl Shell {
         }
     }
 
+    /// A pane for `kind`: the stashed one, or a new one.
+    fn pane_for(
+        &mut self,
+        stashed: Option<Pane>,
+        kind: &ColumnKind,
+        cx: &mut Context<Self>,
+    ) -> Pane {
+        stashed.unwrap_or_else(|| {
+            let pane = self.build_pane(kind, cx);
+            self.subscribe_pane(&pane, cx);
+            pane
+        })
+    }
+
     /// Put `kind` in column `i`, from its stash when it was there before
     /// (so the reader is back where they were), and stash what it had.
     fn swap_column(&mut self, i: usize, kind: ColumnKind, cx: &mut Context<Self>) {
         if self.columns.get(i).is_none_or(|c| c.kind == kind) {
             return;
         }
-        let stashed = {
-            let stash = &mut self.columns[i].stash;
-            stash
-                .iter()
-                .position(|(k, _)| *k == kind)
-                .map(|at| stash.remove(at).1)
-        };
-        let pane = stashed.unwrap_or_else(|| {
-            let pane = self.build_pane(&kind, cx);
-            self.subscribe_pane(&pane, cx);
-            pane
-        });
+        let stashed = self.columns[i].stash.take(&kind);
+        let pane = self.pane_for(stashed, &kind, cx);
         let col = &mut self.columns[i];
         let old_kind = std::mem::replace(&mut col.kind, kind);
         let old_pane = std::mem::replace(&mut col.pane, pane);
-        col.stash.push((old_kind, old_pane));
-        if col.stash.len() > STASH_CAP {
-            let (_, dropped) = col.stash.remove(0);
-            dropped.release_media(cx);
-        }
+        col.stash.keep(old_kind, old_pane, cx);
         self.save_layout();
         cx.notify();
     }
@@ -1352,21 +1383,11 @@ impl Shell {
         if self.home == kind || self.stack.is_empty() {
             return;
         }
-        let pane = match self.home_stash.iter().position(|(k, _)| *k == kind) {
-            Some(at) => self.home_stash.remove(at).1,
-            None => {
-                let pane = self.build_pane(&kind, cx);
-                self.subscribe_pane(&pane, cx);
-                pane
-            }
-        };
+        let stashed = self.home_stash.take(&kind);
+        let pane = self.pane_for(stashed, &kind, cx);
         let old_pane = std::mem::replace(&mut self.stack[0], pane);
         let old_kind = std::mem::replace(&mut self.home, kind);
-        self.home_stash.push((old_kind, old_pane));
-        if self.home_stash.len() > STASH_CAP {
-            let (_, dropped) = self.home_stash.remove(0);
-            dropped.release_media(cx);
-        }
+        self.home_stash.keep(old_kind, old_pane, cx);
         crate::prefs::save_home_choice(&self.home.pref(None));
         cx.notify();
     }
@@ -1412,9 +1433,9 @@ impl Shell {
     /// the source menu below it. Long names get the whole width. `color`
     /// is the name's ink (a column dims it when another column has
     /// focus). None for surfaces without a source.
-    fn feed_title(&self, target: MenuFor, color: u32, cx: &mut Context<Self>) -> Option<Div> {
+    fn feed_title(&self, target: FeedTarget, color: u32, cx: &mut Context<Self>) -> Option<Div> {
         let (source, _) = self.choice_for(target)?;
-        let key = menu_key(target);
+        let key = target_key(target);
         let open = self.header_menu == Some(target);
         let label = source.label();
         let button = div()
@@ -1473,13 +1494,13 @@ impl Shell {
     /// relays, which can't be filtered yet.
     fn type_tabs(
         &self,
-        target: MenuFor,
+        target: FeedTarget,
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let (source, current) = self.choice_for(target)?;
         let relay = matches!(source, Source::Relay(_));
-        let key = menu_key(target);
+        let key = target_key(target);
         let mut row = div()
             .id(SharedString::from(format!("{key}-types")))
             .flex()
@@ -1488,7 +1509,7 @@ impl Shell {
             .when(relay, |d| {
                 d.tooltip(tip("Relay feeds can't be filtered yet"))
             });
-        let types = std::iter::once(None).chain(Browse::TYPES.into_iter().map(Some));
+        let types = std::iter::once(None).chain(FeedType::TYPES.into_iter().map(Some));
         for (i, ty) in types.enumerate() {
             let on = ty == current;
             let color = if relay {
@@ -1498,7 +1519,7 @@ impl Shell {
             } else {
                 theme::muted()
             };
-            let name = ty.map(Browse::label).unwrap_or("All");
+            let name = ty.map(FeedType::label).unwrap_or("All");
             let mut tab = div()
                 .id(SharedString::from(format!("{key}-type-{i}")))
                 .a11y_toggle(name, on)
@@ -1506,7 +1527,7 @@ impl Shell {
                 .text_color(rgb(color));
             tab = if narrow {
                 let glyph = match ty {
-                    Some(which) => browse_glyph(which, color),
+                    Some(which) => type_glyph(which, color),
                     None => icons::browse_icon(color).into_any_element(),
                 };
                 tab.pb(px(2.0))
@@ -1585,7 +1606,12 @@ impl Shell {
 
     /// The source menu: Follows, the hashtags and relays picked before,
     /// and fields for a new one.
-    fn source_menu_card(&self, target: MenuFor, current: &Source, cx: &mut Context<Self>) -> Div {
+    fn source_menu_card(
+        &self,
+        target: FeedTarget,
+        current: &Source,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut card = Self::header_card().w(px(280.0));
         let mut sources = vec![Source::Follows];
         for source in crate::prefs::recent_sources()
@@ -1724,8 +1750,9 @@ impl Shell {
         if i >= self.columns.len() {
             return;
         }
-        let col = self.columns.remove(i);
+        let mut col = self.columns.remove(i);
         col.pane.release_media(cx);
+        col.stash.release(cx);
         // The columns after `i` move left one: the focus follows its
         // column, and per-index state is dropped.
         if i < self.focused_col {
@@ -1748,7 +1775,7 @@ impl Shell {
     /// affordance; j/k's cursor lives in the pane).
     fn column_to_top(&self, i: usize, cx: &mut Context<Self>) {
         match self.columns.get(i).map(|c| &c.pane) {
-            Some(Pane::Feed(v)) | Some(Pane::Browse(v)) | Some(Pane::Hashtag(v)) => {
+            Some(Pane::Feed(v)) | Some(Pane::Typed(v)) | Some(Pane::Hashtag(v)) => {
                 v.update(cx, |feed, _| feed.scroll_top());
             }
             Some(Pane::Notifications(v)) => {
@@ -2038,7 +2065,7 @@ impl Shell {
         // The workspace up: the cursor steps the FOCUSED column's feed.
         if self.workspace_up() {
             match self.focused_stream().cloned() {
-                Some(Pane::Feed(view)) | Some(Pane::Browse(view)) | Some(Pane::Hashtag(view)) => {
+                Some(Pane::Feed(view)) | Some(Pane::Typed(view)) | Some(Pane::Hashtag(view)) => {
                     view.update(cx, |feed, _| feed.key_nav(delta));
                 }
                 _ => {}
@@ -2046,7 +2073,7 @@ impl Shell {
             return;
         }
         match self.stack.last().cloned() {
-            Some(Pane::Feed(view)) | Some(Pane::Browse(view)) | Some(Pane::Hashtag(view)) => {
+            Some(Pane::Feed(view)) | Some(Pane::Typed(view)) | Some(Pane::Hashtag(view)) => {
                 view.update(cx, |feed, _| feed.key_nav(delta));
             }
             _ => {}
@@ -2060,7 +2087,7 @@ impl Shell {
         // The workspace up: the FOCUSED column's carousel steps.
         if self.workspace_up() {
             match self.focused_stream().cloned() {
-                Some(Pane::Feed(view)) | Some(Pane::Browse(view)) | Some(Pane::Hashtag(view)) => {
+                Some(Pane::Feed(view)) | Some(Pane::Typed(view)) | Some(Pane::Hashtag(view)) => {
                     view.update(cx, |feed, cx| {
                         feed.carousel_nav(delta, cx);
                     });
@@ -2070,7 +2097,7 @@ impl Shell {
             return;
         }
         match self.stack.last().cloned() {
-            Some(Pane::Feed(view)) | Some(Pane::Browse(view)) | Some(Pane::Hashtag(view)) => {
+            Some(Pane::Feed(view)) | Some(Pane::Typed(view)) | Some(Pane::Hashtag(view)) => {
                 view.update(cx, |feed, cx| {
                     feed.carousel_nav(delta, cx);
                 });
@@ -2199,7 +2226,7 @@ impl Shell {
     fn title(&self, cx: &App) -> SharedString {
         match self.stack.last() {
             Some(Pane::Feed(_)) => "Feed".into(),
-            Some(Pane::Browse(f)) => f.read(cx).header().into(),
+            Some(Pane::Typed(f)) => f.read(cx).header().into(),
             Some(Pane::Bookmarks(_)) => "Bookmarks".into(),
             Some(Pane::Drafts(_)) => "Drafts".into(),
             Some(Pane::Lists(_)) => "Lists".into(),
@@ -2265,7 +2292,7 @@ impl Shell {
     fn active_spot(&self, cx: &App) -> Option<Spot> {
         if self.workspace_up() {
             return match self.focused_stream() {
-                Some(Pane::Feed(_)) | Some(Pane::Browse(_)) => Some(Spot::Feed),
+                Some(Pane::Feed(_)) | Some(Pane::Typed(_)) => Some(Spot::Feed),
                 Some(Pane::Search(_)) => Some(Spot::Search),
                 Some(Pane::Notifications(_)) => Some(Spot::Notif),
                 _ => None,
@@ -2276,7 +2303,7 @@ impl Shell {
             return Some(Spot::Feed);
         }
         match self.stack.last() {
-            Some(Pane::Feed(_)) | Some(Pane::Browse(_)) => Some(Spot::Feed),
+            Some(Pane::Feed(_)) | Some(Pane::Typed(_)) => Some(Spot::Feed),
             Some(Pane::Search(_)) => Some(Spot::Search),
             Some(Pane::Notifications(_)) => Some(Spot::Notif),
             Some(Pane::Composer(_)) => Some(Spot::Compose),
@@ -2314,7 +2341,7 @@ impl Shell {
         }
         match self.stack.last().cloned() {
             Some(Pane::Feed(view))
-            | Some(Pane::Browse(view))
+            | Some(Pane::Typed(view))
             | Some(Pane::Hashtag(view))
             | Some(Pane::Bookmarks(view)) => {
                 view.update(cx, |feed, _| feed.scroll_top());
@@ -2795,7 +2822,7 @@ impl Render for Shell {
                     // `a`: the open feed's Articles (D161).
                     if ev.keystroke.key == "a" {
                         let target = shell.focused_target();
-                        shell.choose_type(target, Some(Browse::Articles), cx);
+                        shell.choose_type(target, Some(FeedType::Articles), cx);
                     }
                     // No GTK accel — same CSD story: the header Settings seal
                     // needs a keyboard way in.
@@ -2885,7 +2912,7 @@ impl Shell {
             // The home's source as its title, and its type tabs (D162).
             .when(depth == 1 && !self.columns_on, |d| {
                 d.children(
-                    self.feed_title(MenuFor::Home, theme::ink(), cx)
+                    self.feed_title(FeedTarget::Home, theme::ink(), cx)
                         .map(|title| {
                             div()
                                 .flex()
@@ -2896,7 +2923,7 @@ impl Shell {
                                 .border_b_1()
                                 .border_color(rgb(theme::hairline()))
                                 .child(title)
-                                .children(self.type_tabs(MenuFor::Home, false, cx))
+                                .children(self.type_tabs(FeedTarget::Home, false, cx))
                         }),
                 )
             })
@@ -3083,7 +3110,7 @@ impl Shell {
                                 };
                                 // A feed column's name is its source, a
                                 // menu (D162).
-                                match self.feed_title(MenuFor::Column(i), color, cx) {
+                                match self.feed_title(FeedTarget::Column(i), color, cx) {
                                     Some(header) => header.into_any_element(),
                                     None => div()
                                         .text_size(px(theme::T_UI))
@@ -3115,7 +3142,7 @@ impl Shell {
                     )
                     // The column's type tabs, under its header (D162).
                     .children(
-                        self.type_tabs(MenuFor::Column(i), col_w < TABS_AS_ICONS_BELOW, cx)
+                        self.type_tabs(FeedTarget::Column(i), col_w < TABS_AS_ICONS_BELOW, cx)
                             .map(|tabs| div().px_2().pb(px(8.0)).child(tabs)),
                     )
                     .child(element)
@@ -3720,7 +3747,7 @@ impl Shell {
     fn pane_element(pane: &Pane) -> AnyElement {
         match pane {
             Pane::Feed(view) => view.clone().into_any_element(),
-            Pane::Browse(view) => view.clone().into_any_element(),
+            Pane::Typed(view) => view.clone().into_any_element(),
             Pane::Bookmarks(view) => view.clone().into_any_element(),
             Pane::Drafts(view) => view.clone().into_any_element(),
             Pane::Lists(view) => view.clone().into_any_element(),
@@ -4184,22 +4211,22 @@ mod source_tests {
         let relay = Source::Relay("wss://relay.example.com".into());
         for (source, ty) in [
             (Source::Follows, None),
-            (Source::Follows, Some(Browse::Notes)),
-            (Source::Follows, Some(Browse::Articles)),
+            (Source::Follows, Some(FeedType::Notes)),
+            (Source::Follows, Some(FeedType::Articles)),
             (tag.clone(), None),
-            (tag.clone(), Some(Browse::Photos)),
+            (tag.clone(), Some(FeedType::Photos)),
         ] {
             let kind = ColumnKind::of_choice(&source, ty);
             assert_eq!(kind.choice(), Some((source, ty)));
         }
         // The follows feed of one type is its own feed.
         assert!(
-            ColumnKind::of_choice(&Source::Follows, Some(Browse::Polls))
-                == ColumnKind::Browse(Browse::Polls)
+            ColumnKind::of_choice(&Source::Follows, Some(FeedType::Polls))
+                == ColumnKind::Typed(FeedType::Polls)
         );
         // Relays can't be filtered yet.
         assert_eq!(
-            ColumnKind::of_choice(&relay, Some(Browse::Videos)).choice(),
+            ColumnKind::of_choice(&relay, Some(FeedType::Videos)).choice(),
             Some((relay, None))
         );
         assert!(ColumnKind::Notifications.choice().is_none());
@@ -4209,9 +4236,9 @@ mod source_tests {
     fn columns_and_the_home_are_saved_with_their_type() {
         for kind in [
             ColumnKind::Feed,
-            ColumnKind::Browse(Browse::Notes),
+            ColumnKind::Typed(FeedType::Notes),
             ColumnKind::Hashtag("nostr".into(), None),
-            ColumnKind::Hashtag("nostr".into(), Some(Browse::Videos)),
+            ColumnKind::Hashtag("nostr".into(), Some(FeedType::Videos)),
             ColumnKind::Relay("wss://relay.example.com".into()),
         ] {
             let back = Shell::kind_from_pref(&kind.pref(None));

@@ -26,9 +26,9 @@ use crate::{icons, media, theme};
 /// type are the old Browse pages (D126), kept as their own feeds so each
 /// type keeps its place. Photos and Videos
 /// are the dedicated kinds only, not notes that carry media. "All" is no
-/// type (`None` where a feed's type is an `Option<Browse>`).
+/// type (`None` where a feed's type is an `Option<FeedType>`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub(crate) enum Browse {
+pub(crate) enum FeedType {
     /// Notes and reposts of notes; quotes are notes too (Android's
     /// `FeedContentFilter.NOTES_ONLY`).
     Notes,
@@ -38,34 +38,34 @@ pub(crate) enum Browse {
     Polls,
 }
 
-impl Browse {
+impl FeedType {
     /// The type filter's order (Android's list, after All).
-    pub(crate) const TYPES: [Browse; 5] = [
-        Browse::Notes,
-        Browse::Articles,
-        Browse::Photos,
-        Browse::Videos,
-        Browse::Polls,
+    pub(crate) const TYPES: [FeedType; 5] = [
+        FeedType::Notes,
+        FeedType::Articles,
+        FeedType::Photos,
+        FeedType::Videos,
+        FeedType::Polls,
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Browse::Notes => "Notes",
-            Browse::Articles => "Articles",
-            Browse::Photos => "Photos",
-            Browse::Videos => "Videos",
-            Browse::Polls => "Polls",
+            FeedType::Notes => "Notes",
+            FeedType::Articles => "Articles",
+            FeedType::Photos => "Photos",
+            FeedType::Videos => "Videos",
+            FeedType::Polls => "Polls",
         }
     }
 
     /// Its saved-column key. "articles" is older than Browse: keep it.
     pub(crate) fn key(self) -> &'static str {
         match self {
-            Browse::Notes => "notes",
-            Browse::Articles => "articles",
-            Browse::Photos => "photos",
-            Browse::Videos => "videos",
-            Browse::Polls => "polls",
+            FeedType::Notes => "notes",
+            FeedType::Articles => "articles",
+            FeedType::Photos => "photos",
+            FeedType::Videos => "videos",
+            FeedType::Polls => "polls",
         }
     }
 
@@ -78,11 +78,11 @@ impl Browse {
         // (6969), which Android counts as polls but desktop can't draw
         // yet: they would show as unknown-kind cards.
         let kinds: &[u16] = match self {
-            Browse::Notes => &[1, 6],
-            Browse::Articles => &[30023],
-            Browse::Photos => &[20],
-            Browse::Videos => &[21, 22],
-            Browse::Polls => &[1068],
+            FeedType::Notes => &[1, 6],
+            FeedType::Articles => &[30023],
+            FeedType::Photos => &[20],
+            FeedType::Videos => &[21, 22],
+            FeedType::Polls => &[1068],
         };
         kinds.iter().map(|k| Kind::Custom(*k)).collect()
     }
@@ -95,8 +95,8 @@ impl Browse {
 #[derive(Clone, PartialEq)]
 pub(crate) enum FeedMode {
     Timeline,
-    Browse(Browse),
-    Hashtag(String, Option<Browse>),
+    Typed(FeedType),
+    Hashtag(String, Option<FeedType>),
     /// One author's notes — the profile page's Notes tab (an embedded Feed
     /// entity; the profile view only renders the header + media strips).
     Profile(PublicKey),
@@ -139,7 +139,7 @@ impl FeedMode {
             | FeedMode::Profile(_)
             | FeedMode::Bookmarks => satori_core::store::visible_kinds(),
             // Asked for by name, so the content prefs don't apply.
-            FeedMode::Browse(which) | FeedMode::Hashtag(_, Some(which)) => which.kinds(),
+            FeedMode::Typed(which) | FeedMode::Hashtag(_, Some(which)) => which.kinds(),
         }
     }
 }
@@ -240,7 +240,7 @@ pub struct Feed {
     /// scroll handler only fires on wheel ticks, which stop at the cap).
     last_visible_end: usize,
     /// The round back-to-top button (#101, D161), on every feed.
-    top_pill: super::top_pill::TopPill,
+    back_to_top: super::back_to_top::BackToTop,
     /// The reader scrolled since the last render: only their own scroll
     /// to the top shows the new posts (D164).
     wheeled: bool,
@@ -322,8 +322,8 @@ impl Feed {
 
     /// Follows of one type (D161): same follows, same paging, one type of
     /// post.
-    pub(crate) fn browse(core: Arc<Core>, which: Browse, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(core, FeedMode::Browse(which), cx)
+    pub(crate) fn typed(core: Arc<Core>, which: FeedType, cx: &mut Context<Self>) -> Self {
+        Self::with_mode(core, FeedMode::Typed(which), cx)
     }
 
     /// The hashtag timeline (Phase 2 §4.2): the `#t` filter, any author —
@@ -336,16 +336,16 @@ impl Feed {
     pub(crate) fn hashtag_of(
         core: Arc<Core>,
         tag: String,
-        ty: Option<Browse>,
+        ty: Option<FeedType>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self::with_mode(core, FeedMode::Hashtag(tag, ty), cx)
     }
 
     /// The feed's type (#129): None is All.
-    pub(crate) fn feed_type(&self) -> Option<Browse> {
+    pub(crate) fn feed_type(&self) -> Option<FeedType> {
         match self.mode {
-            FeedMode::Browse(which) | FeedMode::Hashtag(_, Some(which)) => Some(which),
+            FeedMode::Typed(which) | FeedMode::Hashtag(_, Some(which)) => Some(which),
             _ => None,
         }
     }
@@ -438,7 +438,7 @@ impl Feed {
             // scroll event, so mouse and keys never disagree for long.
             cursor: 0,
             viewport_gen: 0,
-            top_pill: Default::default(),
+            back_to_top: Default::default(),
             wheeled: false,
             reveal_until: None,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
@@ -459,7 +459,7 @@ impl Feed {
                     // j/k's cursor rides the scroll stream: keys move it one
                     // row, the wheel re-anchors it to the top visible row.
                     feed.cursor = ev.visible_range.start;
-                    if feed.top_pill.scrolled(ev.visible_range.start) {
+                    if feed.back_to_top.scrolled(ev.visible_range.start) {
                         cx.notify();
                     }
                     feed.wheeled = true;
@@ -495,7 +495,7 @@ impl Feed {
                                 // and its typed pages (#129), whose store
                                 // read keeps only their type. Not hashtag,
                                 // author or bookmark feeds.
-                                if !matches!(feed.mode, FeedMode::Timeline | FeedMode::Browse(_)) {
+                                if !matches!(feed.mode, FeedMode::Timeline | FeedMode::Typed(_)) {
                                     return;
                                 }
                                 feed.want_latest(cx);
@@ -558,7 +558,7 @@ impl Feed {
         match &self.mode {
             FeedMode::Hashtag(tag, _) => format!("#{tag}"),
             FeedMode::Timeline => "Feed".into(),
-            FeedMode::Browse(which) => which.label().into(),
+            FeedMode::Typed(which) => which.label().into(),
             FeedMode::Bookmarks => "Bookmarks".into(),
             // Author feeds nest inside the profile pane, which carries its
             // own header — this title never renders.
@@ -580,7 +580,7 @@ impl Feed {
         self.reveal_until = Some(std::time::Instant::now() + REVEAL_FOR);
         self.last_visible_end = 0;
         self.cursor = 0;
-        self.top_pill.jump_to_top(&self.list);
+        self.back_to_top.jump_to_top(&self.list);
     }
 
     /// WS2: j/k moves the cursor within the buffer — the window is
@@ -1142,7 +1142,7 @@ impl Feed {
             }
             // Notes (#129): a repost shows the original post, so only
             // reposted notes belong (Android's NOTES_ONLY).
-            if self.feed_type() == Some(Browse::Notes)
+            if self.feed_type() == Some(FeedType::Notes)
                 && u16::from(note.kind) == 6
                 && content::repost_inner_cached(&note).is_none_or(|i| i.kind != Kind::TextNote)
             {
@@ -1932,7 +1932,7 @@ impl Render for Feed {
             });
         }
         // The round back-to-top button (#101, D161), on every feed.
-        let show_top_pill = self.top_pill.observe(&self.list);
+        let show_top_pill = self.back_to_top.observe(&self.list);
         // Scrolling to the top shows the new posts and clears the count
         // (#94). Only the reader's own scroll: sitting at the top while
         // posts arrive keeps them behind the pill (D164).
@@ -2157,7 +2157,7 @@ impl Render for Feed {
                     }),
             )
             .when(show_top_pill, |d| {
-                d.child(super::top_pill::pill("feed-top", move |_, cx| {
+                d.child(super::back_to_top::button("feed-top", move |_, cx| {
                     top_handle.update(cx, |feed, cx| {
                         feed.scroll_top();
                         cx.notify();
@@ -2732,22 +2732,22 @@ mod tests {
 }
 
 #[cfg(test)]
-mod browse_tests {
+mod type_tests {
     use super::*;
 
     #[test]
     fn saved_columns_reopen_on_their_page() {
-        for which in Browse::TYPES {
-            assert_eq!(Browse::from_key(which.key()), Some(which));
+        for which in FeedType::TYPES {
+            assert_eq!(FeedType::from_key(which.key()), Some(which));
             // Each page's posts are kinds the timeline knows how to draw.
             for kind in which.kinds() {
                 assert!(satori_core::store::FEED_KINDS.contains(&kind));
             }
         }
         // Saved by every release before Browse.
-        assert_eq!(Browse::from_key("articles"), Some(Browse::Articles));
-        assert_eq!(Browse::from_key("from-a-later-release"), None);
+        assert_eq!(FeedType::from_key("articles"), Some(FeedType::Articles));
+        assert_eq!(FeedType::from_key("from-a-later-release"), None);
         // Android's order, after All.
-        assert_eq!(Browse::TYPES[0], Browse::Notes);
+        assert_eq!(FeedType::TYPES[0], FeedType::Notes);
     }
 }

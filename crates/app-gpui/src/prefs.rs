@@ -62,7 +62,7 @@ pub struct ColumnPref {
     /// Column width px; None = the flexible default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f32>,
-    /// A hashtag column's type (#129): a Browse key, None for All. A
+    /// A hashtag column's type (#129): a type's key (`FeedType::key`), None for All. A
     /// follows column's type is its kind (`feed`, `notes`, `articles`…).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ty: Option<String>,

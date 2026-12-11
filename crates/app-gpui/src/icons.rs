@@ -154,7 +154,7 @@ fn bolt(b: &mut PathBuilder, g: &Grid) {
     b.close();
 }
 
-// Browse: four tiles, one per kind of post.
+// All types: four tiles, one per kind of post (the type tabs' All).
 fn browse(b: &mut PathBuilder, g: &Grid) {
     for (x, y) in [(3.5, 3.5), (13.5, 3.5), (3.5, 13.5), (13.5, 13.5)] {
         rect(b, g, x, y, 7.0, 7.0);

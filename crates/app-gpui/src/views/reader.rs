@@ -24,7 +24,7 @@ use crate::{markdown, media, theme};
 pub struct ArticleView {
     core: Arc<Core>,
     /// The round back-to-top button (#101, D161).
-    top_pill: super::top_pill::TopPill,
+    back_to_top: super::back_to_top::BackToTop,
     ev: Event,
     data: article::ArticleData,
     profiles: HashMap<PublicKey, Profile>,
@@ -63,7 +63,7 @@ impl ArticleView {
         let blocks: std::sync::Arc<[markdown::Block]> = markdown::blocks(&ev.content).into();
         let view = Self {
             core,
-            top_pill: Default::default(),
+            back_to_top: Default::default(),
             ev,
             data,
             profiles: HashMap::new(),
@@ -86,7 +86,7 @@ impl ArticleView {
         view.list
             .set_scroll_handler(move |ev: &ListScrollEvent, _w, cx| {
                 let _ = this.update(cx, |r, cx| {
-                    if r.top_pill.scrolled(ev.visible_range.start) {
+                    if r.back_to_top.scrolled(ev.visible_range.start) {
                         cx.notify();
                     }
                     r.vis_start = ev.visible_range.start;
@@ -675,7 +675,7 @@ impl Render for ArticleView {
             })
             .collect();
         let reply_ev = self.ev.clone();
-        let show_pill = self.top_pill.observe(&self.list);
+        let show_pill = self.back_to_top.observe(&self.list);
         let pill_handle = cx.entity();
 
         div()
@@ -887,7 +887,7 @@ impl Render for ArticleView {
                 ),
             )
             .when(show_pill, |d| {
-                d.child(super::top_pill::pill("article-top", move |_, cx| {
+                d.child(super::back_to_top::button("article-top", move |_, cx| {
                     pill_handle.update(cx, |view, cx| view.scroll_top(cx));
                 }))
             })
@@ -897,7 +897,7 @@ impl Render for ArticleView {
 impl ArticleView {
     /// Back to the title (#101): the round button, or the Home key.
     pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
-        self.top_pill.jump_to_top(&self.list);
+        self.back_to_top.jump_to_top(&self.list);
         cx.notify();
     }
 }

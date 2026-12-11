@@ -301,9 +301,9 @@ fn the_post_being_read_can_be_edited_under_the_reader(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_back_to_top_button_shows_a_few_rows_down(cx: &mut TestAppContext) {
-    use crate::views::top_pill::TopPill;
+    use crate::views::back_to_top::BackToTop;
     let mut h = Harness::new(cx, thread(0., 400., 100..120), 300.);
-    let mut button = TopPill::default();
+    let mut button = BackToTop::default();
     assert!(!button.observe(&h.state));
     // A row or two down: not yet.
     h.scroll_to(2, 0.);

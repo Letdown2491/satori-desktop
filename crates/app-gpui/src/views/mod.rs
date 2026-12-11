@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod back_to_top;
 pub mod cards;
 pub mod composer;
 pub mod content;
@@ -24,7 +25,6 @@ pub mod settings;
 pub mod shell;
 pub mod states;
 pub mod thread;
-pub mod top_pill;
 pub mod wallet;
 pub mod wire;
 pub mod zap;

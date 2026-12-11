@@ -259,7 +259,7 @@ pub struct NotificationsView {
     engagement: engagement::Engagement,
     list: ListState,
     /// The round back-to-top button (#101, D161).
-    top_pill: super::top_pill::TopPill,
+    back_to_top: super::back_to_top::BackToTop,
     /// The scroll stream's visible window: the fetch/pin sweep covers only
     /// these rows (the feed's window discipline — a full-page sweep queued
     /// every row's media through the six-slot gate).
@@ -300,7 +300,7 @@ impl NotificationsView {
             receipts_open: false,
             engagement,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
-            top_pill: Default::default(),
+            back_to_top: Default::default(),
             first_visible_start: 0,
             last_visible_end: 0,
             pump_gen: 0,
@@ -312,7 +312,7 @@ impl NotificationsView {
                 let _ = this.update(cx, |n, cx| {
                     n.first_visible_start = ev.visible_range.start;
                     n.last_visible_end = ev.visible_range.end;
-                    if n.top_pill.scrolled(ev.visible_range.start) {
+                    if n.back_to_top.scrolled(ev.visible_range.start) {
                         cx.notify();
                     }
                     // The window moved: re-pin its media (the rows' fetches
@@ -330,7 +330,7 @@ impl NotificationsView {
     /// Back to the top (the bell's re-click reload, a column header): home
     /// is item zero (feed.rs scroll_top — no paging anchor to reset here).
     pub fn scroll_top(&mut self) {
-        self.top_pill.jump_to_top(&self.list);
+        self.back_to_top.jump_to_top(&self.list);
     }
 
     /// Re-gather in place (D113): the bell clicked while this pane is
@@ -1281,7 +1281,7 @@ impl Render for NotificationsView {
                 )
             })
             .collect();
-        let show_top = self.top_pill.observe(&self.list);
+        let show_top = self.back_to_top.observe(&self.list);
         let top_handle = handle.clone();
 
         div()
@@ -1504,12 +1504,15 @@ impl Render for NotificationsView {
                 d.child(strip)
             })
             .when(show_top, |d| {
-                d.child(super::top_pill::pill("notifications-top", move |_, cx| {
-                    top_handle.update(cx, |n, cx| {
-                        n.scroll_top();
-                        cx.notify();
-                    });
-                }))
+                d.child(super::back_to_top::button(
+                    "notifications-top",
+                    move |_, cx| {
+                        top_handle.update(cx, |n, cx| {
+                            n.scroll_top();
+                            cx.notify();
+                        });
+                    },
+                ))
             })
     }
 }

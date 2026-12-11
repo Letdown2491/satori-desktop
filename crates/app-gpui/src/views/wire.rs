@@ -72,7 +72,7 @@ pub struct WireView {
     status: String,
     list: ListState,
     /// The round back-to-top button (#101, D161).
-    top_pill: super::top_pill::TopPill,
+    back_to_top: super::back_to_top::BackToTop,
     /// The render snapshot rebuilds on the next render after this.
     snap_dirty: bool,
     snap: Option<WireSnap>,
@@ -102,14 +102,14 @@ impl WireView {
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             snap_dirty: true,
             snap: None,
-            top_pill: Default::default(),
+            back_to_top: Default::default(),
         };
         view.pump(cx);
         let this = cx.entity().downgrade();
         view.list
             .set_scroll_handler(move |ev: &gpui::ListScrollEvent, _w, cx| {
                 let _ = this.update(cx, |w, cx| {
-                    if w.top_pill.scrolled(ev.visible_range.start) {
+                    if w.back_to_top.scrolled(ev.visible_range.start) {
                         cx.notify();
                     }
                 });
@@ -121,7 +121,7 @@ impl WireView {
 
     /// Back to the top (a column header click).
     pub fn scroll_top(&mut self) {
-        self.top_pill.jump_to_top(&self.list);
+        self.back_to_top.jump_to_top(&self.list);
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) {
@@ -436,7 +436,7 @@ impl Render for WireView {
         let host = self.relay.clone();
         let reduced_motion = actions::reduced_motion(cx);
         let core = self.core.clone();
-        let show_top = self.top_pill.observe(&self.list);
+        let show_top = self.back_to_top.observe(&self.list);
         let top_handle = handle.clone();
 
         div()
@@ -520,7 +520,7 @@ impl Render for WireView {
                     }),
             )
             .when(show_top, |d| {
-                d.child(super::top_pill::pill("wire-top", move |_, cx| {
+                d.child(super::back_to_top::button("wire-top", move |_, cx| {
                     top_handle.update(cx, |w, cx| {
                         w.scroll_top();
                         cx.notify();

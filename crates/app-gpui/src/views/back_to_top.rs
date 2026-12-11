@@ -20,11 +20,11 @@ pub(crate) const DEEP_AT: usize = 3;
 
 /// One list's button state.
 #[derive(Default)]
-pub struct TopPill {
+pub struct BackToTop {
     shown: bool,
 }
 
-impl TopPill {
+impl BackToTop {
     /// At render: read where the list is. Returns whether the button
     /// shows.
     pub fn observe(&mut self, list: &ListState) -> bool {
@@ -60,14 +60,7 @@ pub(crate) fn deep(top_row: usize) -> bool {
 /// click falls through to the post beneath (the owner saw a thread open
 /// instead). 44px, not 38: a round target this small catches edge misses
 /// on the card under it.
-pub fn pill(
-    id: impl Into<gpui::ElementId>,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    button(id, on_click)
-}
-
-fn button(
+pub fn button(
     id: impl Into<gpui::ElementId>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<gpui::Div> {

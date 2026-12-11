@@ -66,7 +66,7 @@ pub struct ProfileView {
     notes_feed: Entity<Feed>,
     /// The photo and video tabs' round back-to-top button (#101); the posts
     /// tab's is the child feed's.
-    top_pill: super::top_pill::TopPill,
+    back_to_top: super::back_to_top::BackToTop,
     /// Endless scroll for the media strips (the feed's pattern): a page in
     /// flight, whether relays may hold more, the paging anchor (the oldest
     /// timestamp EVER absorbed — `notes` is newest-first, so its last row),
@@ -129,7 +129,7 @@ impl ProfileView {
             tab: ProfileTab::Notes,
             profiles: HashMap::new(),
             notes_feed,
-            top_pill: Default::default(),
+            back_to_top: Default::default(),
             has_more: true,
             paging: false,
             oldest_ts: None,
@@ -159,7 +159,7 @@ impl ProfileView {
                 let _ = this.update(cx, |this, cx| {
                     this.first_visible_start = ev.visible_range.start;
                     this.last_visible_end = ev.visible_range.end;
-                    if this.top_pill.scrolled(ev.visible_range.start) {
+                    if this.back_to_top.scrolled(ev.visible_range.start) {
                         cx.notify();
                     }
                     this.maybe_older(this.last_visible_end, cx);
@@ -267,7 +267,7 @@ impl ProfileView {
                 feed.scroll_top();
                 cx.notify();
             }),
-            _ => self.top_pill.jump_to_top(&self.list),
+            _ => self.back_to_top.jump_to_top(&self.list),
         }
         cx.notify();
     }
@@ -674,7 +674,7 @@ impl Render for ProfileView {
         // The photo and video tabs' pill (#101); the posts tab's is the
         // child feed's.
         let strip_pill =
-            !matches!(self.tab, ProfileTab::Notes) && self.top_pill.observe(&self.list);
+            !matches!(self.tab, ProfileTab::Notes) && self.back_to_top.observe(&self.list);
         let pill_handle = handle.clone();
         let follow_handle = handle.clone();
         let edit_handle = handle.clone();
@@ -1212,9 +1212,12 @@ impl Render for ProfileView {
                         .into_any_element()
                     })
                     .when(strip_pill, |d| {
-                        d.child(super::top_pill::pill("profile-media-top", move |_, cx| {
-                            pill_handle.update(cx, |view, cx| view.scroll_top(cx));
-                        }))
+                        d.child(super::back_to_top::button(
+                            "profile-media-top",
+                            move |_, cx| {
+                                pill_handle.update(cx, |view, cx| view.scroll_top(cx));
+                            },
+                        ))
                     })
                     .into_any_element(),
             })
