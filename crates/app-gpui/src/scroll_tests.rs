@@ -334,20 +334,19 @@ fn two_loads_of_one_refresh_dont_move_the_reader(cx: &mut TestAppContext) {
     assert_eq!(h.top(), (10, 5.));
 }
 
-/// GPUI anchors row 0 to its post once the reader has scrolled, so a
-/// reader back at the top would have new posts hidden above them. The
-/// feed puts them back at the top explicitly (`Feed::insert_rows`).
+/// At a fresh top (no scroll yet) GPUI shows rows spliced in at 0, so
+/// the feed puts the reader back on their post (`Feed::insert_rows`) and
+/// the pill counts the new ones (D164).
 #[gpui::test]
-fn a_reader_back_at_the_top_is_put_back_on_the_newest(cx: &mut TestAppContext) {
+fn a_reader_at_the_top_stays_on_their_post(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, rows(0..50, 20.), 100.);
-    h.scroll_by(205.);
-    h.scroll_to(0, 0.);
     h.insert(0, rows(100..103, 20.));
-    assert_eq!(
-        h.top(),
-        (0, 0.),
-        "GPUI kept the reader on the old first post"
-    );
-    h.scroll_to(0, 0.);
-    assert_eq!(h.top(), (100, 0.));
+    assert_eq!(h.top(), (100, 0.), "GPUI shows the new rows");
+    h.scroll_to(3, 0.);
+    assert_eq!(h.top(), (0, 0.));
+    // Once scrolled, GPUI keeps the reader on their post by itself.
+    h.scroll_by(30.);
+    h.scroll_to(3, 0.);
+    h.insert(0, rows(200..202, 20.));
+    assert_eq!(h.top(), (0, 0.));
 }

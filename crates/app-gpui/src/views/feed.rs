@@ -242,6 +242,13 @@ pub struct Feed {
     /// The "Back to top" pill (#101), on a profile's posts only: feeds
     /// have the new posts pill there instead (D152).
     top_pill: super::top_pill::TopPill,
+    /// The reader scrolled since the last render: only their own scroll
+    /// to the top shows the new posts (D164).
+    wheeled: bool,
+    /// The reader just asked for the newest posts (the pill, Home, the
+    /// back-to-top button): until then, posts the relays send for that
+    /// ask show at the top instead of starting a new count.
+    reveal_until: Option<std::time::Instant>,
     /// j/k's row cursor (key_nav); the scroll handler re-anchors it.
     cursor: usize,
     /// WS2 viewport debounce: bumps on every scroll/nav/landing; the
@@ -433,6 +440,8 @@ impl Feed {
             cursor: 0,
             viewport_gen: 0,
             top_pill: Default::default(),
+            wheeled: false,
+            reveal_until: None,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             pinned: Arc::new(Vec::new()),
             versions: Default::default(),
@@ -454,6 +463,7 @@ impl Feed {
                     if feed.top_pill.scrolled(ev.visible_range.start) {
                         cx.notify();
                     }
+                    feed.wheeled = true;
                     feed.maybe_older(feed.last_visible_end, cx);
                     // The trim can only fire once the reader is back above the
                     // trim line — the scroll stream is where that happens.
@@ -566,6 +576,8 @@ impl Feed {
     /// home is item zero. The remembered scroll end resets too, or the next
     /// landing page would chain a prefetch for a reader sitting at the top.
     pub fn scroll_top(&mut self) {
+        const REVEAL_FOR: std::time::Duration = std::time::Duration::from_secs(8);
+        self.reveal_until = Some(std::time::Instant::now() + REVEAL_FOR);
         self.last_visible_end = 0;
         self.cursor = 0;
         self.top_pill.jump_to_top(&self.list);
@@ -981,17 +993,28 @@ impl Feed {
         let mut above = 0;
         for (at, len) in runs {
             self.list.splice(at..at, len);
-            if !at_top && at <= anchor {
+            if at <= anchor {
                 above += len;
                 anchor += len;
             }
         }
-        // At the top new posts show at once. Once the reader has scrolled,
-        // GPUI anchors row 0 to its post like any other, so put them back
-        // at the top explicitly.
-        if at_top {
+        // New posts never show by themselves, at the top either (D164):
+        // the pill counts them. GPUI keeps a scrolled reader on their
+        // post, but at a fresh top (no anchor yet) row 0 stays row 0 and
+        // the new rows would show, so keep the reader on their post.
+        let revealing = self
+            .reveal_until
+            .is_some_and(|until| std::time::Instant::now() < until);
+        if at_top && revealing {
+            // The reader asked for the newest: show what that ask brought.
             self.list.scroll_to(ListOffset {
                 item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            above = 0;
+        } else if at_top && above > 0 {
+            self.list.scroll_to(ListOffset {
+                item_ix: above,
                 offset_in_item: px(0.),
             });
         }
@@ -1036,7 +1059,8 @@ impl Feed {
     /// timeline, so it waits for the pill or the top (#92's rule kept).
     fn on_latest(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
         match ev {
-            FeedEvent::Restart(page) if !self.at_top() => {
+            // Held at the top too (D164), unless there's nothing to keep.
+            FeedEvent::Restart(page) if !self.notes.is_empty() => {
                 let newest = self.notes.first().map(|n| self.order_ts(n));
                 let fresh = page
                     .notes
@@ -1057,7 +1081,10 @@ impl Feed {
         self.new_above = 0;
         self.pill_menu = false;
         match self.held_restart.take() {
-            Some(page) => self.on_event(FeedEvent::Restart(page), cx),
+            Some(page) => {
+                self.on_event(FeedEvent::Restart(page), cx);
+                self.scroll_top();
+            }
             None => self.scroll_top(),
         }
         cx.notify();
@@ -1903,8 +1930,11 @@ impl Render for Feed {
         }
         // The round back-to-top button (#101, D161), on every feed.
         let show_top_pill = self.top_pill.observe(&self.list);
-        // Reaching the top shows the new posts and clears the count (#94).
-        if self.at_top() {
+        // Scrolling to the top shows the new posts and clears the count
+        // (#94). Only the reader's own scroll: sitting at the top while
+        // posts arrive keeps them behind the pill (D164).
+        let wheeled = std::mem::take(&mut self.wheeled);
+        if wheeled && self.at_top() {
             self.new_above = 0;
             if self.held_restart.is_some() {
                 cx.defer_in(_window, |feed, _, cx| feed.show_newest(cx));
