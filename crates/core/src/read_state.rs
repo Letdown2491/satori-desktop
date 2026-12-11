@@ -23,6 +23,10 @@ pub struct ReadState {
     /// Newest note seen at the last home view (home-dot marker).
     #[serde(default)]
     pub feed_seen: u64,
+    /// When each direct-message conversation was last read (UNIX secs):
+    /// account (hex) to peer (hex). Times only, never message text.
+    #[serde(default)]
+    pub dm_read: std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
 }
 
 pub fn load() -> ReadState {

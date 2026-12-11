@@ -38,6 +38,8 @@ use zeroize::Zeroizing;
 mod details;
 pub use details::{EngagementDetails, Reaction, Zap};
 pub use lists::BookmarkSet;
+mod dms;
+pub use dms::DmEvent;
 mod drafts;
 pub use drafts::PrivateRelayList;
 mod feed;
@@ -1036,6 +1038,14 @@ pub struct Core {
     own_reactions: Mutex<HashMap<EventId, Vec<OwnReaction>>>,
     /// Own reposts (NIP-18 kind 6/16) — same shape as own_liked.
     own_reposted: Mutex<HashSet<EventId>>,
+    /// Direct messages, decrypted, for the signed-in account only (#134).
+    /// In memory: the teardown clears it, and nothing writes it to disk.
+    dms: Mutex<crate::dms::Mailbox>,
+    /// One DM sync at a time.
+    dm_sync_lock: tokio::sync::Mutex<()>,
+    /// When the last DM sync started, and for whom: the next one asks
+    /// relays only for wraps since then (less the NIP-59 backdating).
+    dm_synced_at: Mutex<Option<(PublicKey, u64)>>,
     own_bookmarked: Mutex<HashSet<EventId>>,
     /// Own pinned posts (NIP-51 kind 10001), in list order: oldest pin
     /// first, as the list keeps them.
@@ -1170,6 +1180,9 @@ impl Core {
             own_liked: Mutex::new(HashSet::new()),
             own_reactions: Mutex::new(HashMap::new()),
             own_reposted: Mutex::new(HashSet::new()),
+            dms: Mutex::new(crate::dms::Mailbox::default()),
+            dm_sync_lock: tokio::sync::Mutex::new(()),
+            dm_synced_at: Mutex::new(None),
             own_bookmarked: Mutex::new(HashSet::new()),
             own_pinned: Mutex::new(Vec::new()),
             own_drafts: Mutex::new(drafts::DraftStash::default()),
@@ -1430,6 +1443,8 @@ impl Core {
         self.own_liked.lock().clear();
         self.own_reactions.lock().clear();
         self.own_reposted.lock().clear();
+        self.dms.lock().clear();
+        *self.dm_synced_at.lock() = None;
         self.own_bookmarked.lock().clear();
         self.own_pinned.lock().clear();
         // Drafts no relay has yet must be on disk before they're forgotten.

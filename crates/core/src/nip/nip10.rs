@@ -6,9 +6,8 @@ use nostr::prelude::*;
 
 /// The ids this event `q`-quotes (NIP-18) — references, NOT the thing being
 /// replied to (tags.ts quotedIds).
-fn quoted_ids(ev: &Event) -> HashSet<String> {
-    ev.tags
-        .iter()
+fn quoted_ids(tags: &Tags) -> HashSet<String> {
+    tags.iter()
         .filter_map(|t| {
             let v = t.clone().to_vec();
             match v.first().map(String::as_str) {
@@ -22,10 +21,10 @@ fn quoted_ids(ev: &Event) -> HashSet<String> {
 /// The e-tags that answer "what does this reply to": `e`-tagged, non-empty,
 /// and not references — "mention"-marked tags and quoted ids (`q`) point at
 /// things the note TALKS ABOUT, not things it answers.
-fn reply_e_tags(ev: &Event) -> Vec<Vec<String>> {
-    let quoted = quoted_ids(ev);
+fn reply_e_tags(tags: &Tags) -> Vec<Vec<String>> {
+    let quoted = quoted_ids(tags);
     let mut e_tags: Vec<Vec<String>> = Vec::new();
-    for tag in ev.tags.clone().to_vec() {
+    for tag in tags.clone().to_vec() {
         let parts = tag.as_slice();
         if parts.first().map(String::as_str) != Some("e") {
             continue;
@@ -52,7 +51,13 @@ fn relay_hint(tag: &[String]) -> Vec<String> {
 /// "reply"-marked e-tag, else "root", else (legacy, no markers) the last
 /// unmarked e-tag.
 pub fn reply_parent(ev: &Event) -> Option<(String, Vec<String>)> {
-    let e_tags = reply_e_tags(ev);
+    reply_parent_in(&ev.tags)
+}
+
+/// [`reply_parent`] from a tag list, for an event that isn't signed (a
+/// private reply's rumor, NIP-17).
+pub fn reply_parent_in(tags: &Tags) -> Option<(String, Vec<String>)> {
+    let e_tags = reply_e_tags(tags);
     let pick = |marker: &str| {
         e_tags
             .iter()
@@ -85,7 +90,7 @@ pub fn reply_root(ev: &Event) -> Option<(String, Vec<String>)> {
         }
         return None;
     }
-    let e_tags = reply_e_tags(ev);
+    let e_tags = reply_e_tags(&ev.tags);
     let pick = |marker: &str| {
         e_tags
             .iter()

@@ -37,6 +37,15 @@ pub enum BrowserOp {
     Nip44Encrypt { peer: PublicKey, plaintext: String },
     /// `window.nostr.nip44.decrypt`; answer with the plaintext.
     Nip44Decrypt { peer: PublicKey, payload: String },
+    /// `window.nostr.nip04.decrypt` (old direct messages, read only);
+    /// answer with the plaintext.
+    Nip04Decrypt { peer: PublicKey, payload: String },
+    /// Many `nip44.decrypt` calls in one round trip (hext.js's
+    /// `nip44_decrypt_batch`); answer with its `results` array as JSON:
+    /// `[{"ok": true, "value": "…"}, {"ok": false}, …]`, one per item.
+    Nip44DecryptBatch(Vec<(PublicKey, String)>),
+    /// [`BrowserOp::Nip44DecryptBatch`] for `nip04.decrypt`.
+    Nip04DecryptBatch(Vec<(PublicKey, String)>),
 }
 
 /// One request for the web app to carry to the browser. `id` goes back
@@ -152,6 +161,66 @@ impl BrowserSigner {
         })
         .await
     }
+
+    pub async fn nip04_decrypt(
+        &self,
+        peer: &PublicKey,
+        payload: &str,
+    ) -> std::result::Result<String, SignFailure> {
+        self.ask(BrowserOp::Nip04Decrypt {
+            peer: *peer,
+            payload: payload.to_owned(),
+        })
+        .await
+    }
+
+    /// Decrypt many NIP-44 payloads in one round trip.
+    pub async fn nip44_decrypt_batch(
+        &self,
+        items: &[(PublicKey, String)],
+    ) -> std::result::Result<Vec<Option<String>>, SignFailure> {
+        let json = self
+            .ask(BrowserOp::Nip44DecryptBatch(items.to_vec()))
+            .await?;
+        batch_results(&json, items.len())
+    }
+
+    /// Decrypt many NIP-04 payloads in one round trip.
+    pub async fn nip04_decrypt_batch(
+        &self,
+        items: &[(PublicKey, String)],
+    ) -> std::result::Result<Vec<Option<String>>, SignFailure> {
+        let json = self
+            .ask(BrowserOp::Nip04DecryptBatch(items.to_vec()))
+            .await?;
+        batch_results(&json, items.len())
+    }
+}
+
+/// A batch answer: one entry per item asked, `None` where that item
+/// failed. Anything else is a bad answer.
+fn batch_results(
+    json: &str,
+    asked: usize,
+) -> std::result::Result<Vec<Option<String>>, SignFailure> {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        ok: bool,
+        #[serde(default)]
+        value: Option<String>,
+    }
+    let items: Vec<Item> =
+        serde_json::from_str(json).map_err(|e| answered(format!("not a batch answer: {e}")))?;
+    if items.len() != asked {
+        return Err(answered(format!(
+            "the batch answer has {} results for {asked} items",
+            items.len()
+        )));
+    }
+    Ok(items
+        .into_iter()
+        .map(|i| if i.ok { i.value } else { None })
+        .collect())
 }
 
 /// The signed event must be exactly the one asked for, by us, and valid.
@@ -324,7 +393,7 @@ mod tests {
             BrowserOp::Nip44Decrypt { peer, payload } => {
                 nip44::decrypt(k.secret_key(), peer, payload).map_err(|e| e.to_string())
             }
-            BrowserOp::SignEvent(_) => Err("unexpected".into()),
+            _ => Err("unexpected".into()),
         });
         let me = keys.public_key();
         let sealed = signer
@@ -344,5 +413,72 @@ mod tests {
         let (signer, _rx) = setup(&keys, BROWSER_TIMEOUT);
         let got = signer.sign_event(note(Keys::generate().public_key())).await;
         assert!(matches!(got, Err(SignFailure::Answered(_))));
+    }
+
+    /// A browser that really decrypts, with `keys`, one result per item.
+    fn decrypting_browser(keys: Keys) -> impl Fn(&BrowserOp) -> BrowserAnswer + Send + 'static {
+        move |op| {
+            let (items, v04) = match op {
+                BrowserOp::Nip44DecryptBatch(items) => (items, false),
+                BrowserOp::Nip04DecryptBatch(items) => (items, true),
+                _ => return Err("unexpected".into()),
+            };
+            let results: Vec<serde_json::Value> = items
+                .iter()
+                .map(|(peer, payload)| {
+                    let got = if v04 {
+                        nostr::nips::nip04::decrypt(keys.secret_key(), peer, payload).ok()
+                    } else {
+                        nostr::nips::nip44::decrypt(keys.secret_key(), peer, payload).ok()
+                    };
+                    match got {
+                        Some(v) => serde_json::json!({ "ok": true, "value": v }),
+                        None => serde_json::json!({ "ok": false }),
+                    }
+                })
+                .collect();
+            Ok(serde_json::Value::Array(results).to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn decrypts_a_batch_in_one_round_trip() {
+        let me = Keys::generate();
+        let alice = Keys::generate();
+        let (signer, rx) = setup(&me, BROWSER_TIMEOUT);
+        browser(
+            rx,
+            std::sync::Arc::clone(&signer),
+            decrypting_browser(me.clone()),
+        );
+        let v2 = nostr::nips::nip44::Version::V2;
+        let good =
+            nostr::nips::nip44::encrypt(alice.secret_key(), &me.public_key(), "hi", v2).unwrap();
+        let items = vec![
+            (alice.public_key(), good),
+            (alice.public_key(), "not a payload".to_string()),
+        ];
+        let got = signer.nip44_decrypt_batch(&items).await.ok().unwrap();
+        assert_eq!(got, vec![Some("hi".to_string()), None]);
+
+        let old = nostr::nips::nip04::encrypt(alice.secret_key(), &me.public_key(), "old").unwrap();
+        let got = signer
+            .nip04_decrypt_batch(&[(alice.public_key(), old)])
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(got, vec![Some("old".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_batch_answer_of_the_wrong_length_is_refused() {
+        let keys = Keys::generate();
+        let (signer, rx) = setup(&keys, BROWSER_TIMEOUT);
+        browser(rx, std::sync::Arc::clone(&signer), |_| Ok("[]".into()));
+        let items = vec![(Keys::generate().public_key(), "x".to_string())];
+        assert!(matches!(
+            signer.nip44_decrypt_batch(&items).await,
+            Err(SignFailure::Answered(_))
+        ));
     }
 }

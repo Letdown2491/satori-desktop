@@ -109,42 +109,141 @@ impl Signer {
 
     /// NIP-44 encrypt to self (private lists — NIP-51).
     pub async fn nip44_encrypt_self(&self, me: &PublicKey, plaintext: &str) -> Result<String> {
+        self.nip44_encrypt_to(me, plaintext).await
+    }
+
+    /// NIP-44 decrypt from self.
+    pub async fn nip44_decrypt_self(&self, me: &PublicKey, payload: &str) -> Result<String> {
+        self.nip44_decrypt_from(me, payload).await
+    }
+
+    /// NIP-44 encrypt for `peer` (a NIP-17 seal's content).
+    pub async fn nip44_encrypt_to(&self, peer: &PublicKey, plaintext: &str) -> Result<String> {
         match self {
             Self::Bunker(c) => c
-                .nip44_encrypt_async(me, plaintext)
+                .nip44_encrypt_async(peer, plaintext)
                 .await
                 .map_err(|e| LoginError::Connect(e.to_string())),
             Self::Local(k) => nostr::nips::nip44::encrypt(
                 k.secret_key(),
-                me,
+                peer,
                 plaintext,
                 nostr::nips::nip44::Version::V2,
             )
             .map_err(|e| LoginError::Connect(e.to_string())),
             #[cfg(feature = "browser")]
             Self::Browser(b) => b
-                .nip44_encrypt(me, plaintext)
+                .nip44_encrypt(peer, plaintext)
                 .await
                 .map_err(SignFailure::into_error),
         }
     }
 
-    /// NIP-44 decrypt from self.
-    pub async fn nip44_decrypt_self(&self, me: &PublicKey, payload: &str) -> Result<String> {
+    /// NIP-44 decrypt a payload `peer` encrypted for us.
+    pub async fn nip44_decrypt_from(&self, peer: &PublicKey, payload: &str) -> Result<String> {
         match self {
             Self::Bunker(c) => c
-                .nip44_decrypt_async(me, payload)
+                .nip44_decrypt_async(peer, payload)
                 .await
                 .map_err(|e| LoginError::Connect(e.to_string())),
-            Self::Local(k) => nostr::nips::nip44::decrypt(k.secret_key(), me, payload)
+            Self::Local(k) => nostr::nips::nip44::decrypt(k.secret_key(), peer, payload)
                 .map_err(|e| LoginError::Connect(e.to_string())),
             #[cfg(feature = "browser")]
             Self::Browser(b) => b
-                .nip44_decrypt(me, payload)
+                .nip44_decrypt(peer, payload)
                 .await
                 .map_err(SignFailure::into_error),
         }
     }
+
+    /// NIP-04 decrypt (old direct messages, read only: Satori never sends
+    /// NIP-04).
+    pub async fn nip04_decrypt_from(&self, peer: &PublicKey, payload: &str) -> Result<String> {
+        match self {
+            Self::Bunker(c) => c
+                .nip04_decrypt_async(peer, payload)
+                .await
+                .map_err(|e| LoginError::Connect(e.to_string())),
+            Self::Local(k) => nostr::nips::nip04::decrypt(k.secret_key(), peer, payload)
+                .map_err(|e| LoginError::Connect(e.to_string())),
+            #[cfg(feature = "browser")]
+            Self::Browser(b) => b
+                .nip04_decrypt(peer, payload)
+                .await
+                .map_err(SignFailure::into_error),
+        }
+    }
+
+    /// Decrypt many NIP-44 payloads, each from its own peer. A browser gets
+    /// them in batches, one round trip each, instead of one per payload; a
+    /// bunker and local keys go one by one. A payload that won't decrypt
+    /// is `None`; an unreachable signer fails the whole call.
+    pub async fn nip44_decrypt_many(
+        &self,
+        items: &[(PublicKey, String)],
+    ) -> Result<Vec<Option<String>>> {
+        self.decrypt_many(items, Scheme::Nip44).await
+    }
+
+    /// [`Signer::nip44_decrypt_many`] for NIP-04 payloads.
+    pub async fn nip04_decrypt_many(
+        &self,
+        items: &[(PublicKey, String)],
+    ) -> Result<Vec<Option<String>>> {
+        self.decrypt_many(items, Scheme::Nip04).await
+    }
+
+    async fn decrypt_many(
+        &self,
+        items: &[(PublicKey, String)],
+        scheme: Scheme,
+    ) -> Result<Vec<Option<String>>> {
+        #[cfg(feature = "browser")]
+        if let Self::Browser(b) = self {
+            let mut out = Vec::with_capacity(items.len());
+            for chunk in items.chunks(DECRYPT_BATCH) {
+                let got = match scheme {
+                    Scheme::Nip44 => b.nip44_decrypt_batch(chunk).await,
+                    Scheme::Nip04 => b.nip04_decrypt_batch(chunk).await,
+                }
+                .map_err(SignFailure::into_error)?;
+                out.extend(got);
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for (peer, payload) in items {
+            let got = match scheme {
+                Scheme::Nip44 => self.nip44_decrypt_from(peer, payload).await,
+                Scheme::Nip04 => self.nip04_decrypt_from(peer, payload).await,
+            };
+            match got {
+                Ok(text) => out.push(Some(text)),
+                // A bunker that stopped answering fails the call, so the
+                // caller tries again later instead of skipping messages.
+                Err(e) if matches!(self, Self::Bunker(_)) && is_unreachable(&e) => return Err(e),
+                Err(_) => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scheme {
+    Nip44,
+    Nip04,
+}
+
+/// How many payloads go to the browser in one round trip (hext.js takes up
+/// to 1,024 by default; smaller batches keep each step's answer short).
+#[cfg(feature = "browser")]
+const DECRYPT_BATCH: usize = 200;
+
+/// A bunker error that means nobody answered, as opposed to a refusal.
+fn is_unreachable(e: &LoginError) -> bool {
+    let text = e.to_string().to_lowercase();
+    text.contains("timeout") || text.contains("timed out") || text.contains("not ready")
 }
 
 /// Parse an nsec (NIP-19 bech32) or hex secret key.

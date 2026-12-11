@@ -44,6 +44,7 @@ pub mod config;
 pub mod dedup;
 pub mod deletions;
 pub mod diag;
+pub mod dms;
 pub mod draft_box;
 pub mod edits;
 pub mod emoji;

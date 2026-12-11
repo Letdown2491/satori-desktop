@@ -613,6 +613,29 @@ impl Store {
         Ok(self.query(filter).await?.into_iter().collect())
     }
 
+    /// Every direct-message envelope for `me`: gift wraps addressed to
+    /// them (NIP-17, which also carry their own sent copies) and old NIP-04
+    /// messages either way. Ciphertext only; the core opens them.
+    pub async fn dm_envelopes(&self, me: PublicKey) -> NostrResult<Vec<Event>> {
+        let mut out: Vec<Event> = Vec::new();
+        for filter in [
+            Filter::new()
+                .kind(Kind::Custom(crate::dms::KIND_WRAP))
+                .pubkey(me),
+            Filter::new()
+                .kind(Kind::Custom(crate::dms::KIND_LEGACY))
+                .pubkey(me),
+            Filter::new()
+                .kind(Kind::Custom(crate::dms::KIND_LEGACY))
+                .author(me),
+        ] {
+            out.extend(self.query(filter.limit(5000)).await?);
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|ev| seen.insert(ev.id));
+        Ok(out)
+    }
+
     /// Fetch one event by id (repost target resolution).
     pub async fn event_by_id(&self, id: EventId) -> NostrResult<Option<Event>> {
         self.db.event_by_id(&id).await
