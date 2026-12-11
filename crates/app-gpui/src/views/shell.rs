@@ -416,6 +416,10 @@ struct PostMenu {
 /// How long a menu action's confirmation stays up.
 const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How long a newly added column stays highlighted, so the reader sees
+/// where the row scrolled to (D163).
+const FRESH_COLUMN_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// State of the shell's undo toast: the held token + its deadline, or the
 /// terminal whisper (undone) / sticky error.
 struct HoldToast {
@@ -493,6 +497,8 @@ pub struct Shell {
     me_menu: bool,
     /// A feed's source menu is open, and which feed's (#129, D162).
     header_menu: Option<MenuFor>,
+    /// The column just added, highlighted for a moment (D163).
+    fresh_col: Option<usize>,
     /// The single-pane home's source and type (#129): `stack[0]`'s kind.
     home: ColumnKind,
     /// The home's other recent sources and types, still alive (#129).
@@ -555,6 +561,7 @@ impl Shell {
             add_menu: false,
             me_menu: false,
             header_menu: None,
+            fresh_col: None,
             home,
             home_stash: Vec::new(),
             src_tag_input: cx.new(|cx| Input::single_line("#", cx)),
@@ -1034,6 +1041,7 @@ impl Shell {
                 self.pin_column(ColumnKind::Notifications, cx);
             }
         }
+        self.fresh_col = None;
         self.focused_col = 0;
         cx.notify();
     }
@@ -1093,6 +1101,21 @@ impl Shell {
         self.focused_col = self.columns.len() - 1;
         self.scroll_col_into_view(self.focused_col);
         self.save_layout();
+        // Adding scrolls the row to the new column; a brief highlight
+        // shows where it went, so the jump doesn't read as the columns
+        // changing (D163).
+        let fresh = self.focused_col;
+        self.fresh_col = Some(fresh);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FRESH_COLUMN_FOR).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.fresh_col == Some(fresh) {
+                    shell.fresh_col = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1683,6 +1706,13 @@ impl Shell {
         }
         let col = self.columns.remove(i);
         col.pane.release_media(cx);
+        // The columns after `i` move left one: the focus follows its
+        // column, and per-index state is dropped.
+        if i < self.focused_col {
+            self.focused_col -= 1;
+        }
+        self.header_menu = None;
+        self.fresh_col = None;
         if self.focused_col >= self.columns.len() {
             self.focused_col = self.columns.len().saturating_sub(1);
         }
@@ -2927,6 +2957,7 @@ impl Shell {
             let is_last = i + 1 == self.columns.len();
             let is_focused = i == focused;
             let is_drop_target = self.reorder_over == Some(i);
+            let is_fresh = self.fresh_col == Some(i);
             row = row.child(
                 div()
                     .relative()
@@ -2939,6 +2970,7 @@ impl Shell {
                     .when(!is_last, |d| {
                         d.border_r_1().border_color(rgb(theme::hairline()))
                     })
+                    .when(is_fresh, |d| d.bg(theme::hover_wash()))
                     // The quiet band, level with the single-pane column's.
                     .pt(px(16.0))
                     .px(px(12.0))
@@ -2971,6 +3003,8 @@ impl Shell {
                     .on_drop::<ColumnDrag>(cx.listener(move |shell, d: &ColumnDrag, _, cx| {
                         shell.reorder_over = None;
                         if d.from != i && d.from < shell.columns.len() {
+                            shell.header_menu = None;
+                            shell.fresh_col = None;
                             let col = shell.columns.remove(d.from);
                             shell.columns.insert(i, col);
                             shell.focused_col = i;
