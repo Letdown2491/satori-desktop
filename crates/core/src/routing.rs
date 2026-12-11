@@ -152,13 +152,24 @@ fn tagged_authors(ev: &Event) -> Vec<PublicKey> {
 
 /// The merge: base (already normalized, write-dead filtered with the
 /// revive rule) first, then inboxes, then seen/hints — deduped by relay
-/// key, screened (routable, non-indexer, write-alive), capped. Extras
-/// fill in even when the own-write set is empty: a reply reaching the
-/// parent's inbox despite a broken write list is exactly the point.
+/// key, capped. Only the extras are screened (routable, non-indexer,
+/// write-alive): base is the account's own write list, which a plain
+/// note uses as it stands, so a direct ws:// relay or an indexer the
+/// account writes to carries its replies too. Extras fill in even when
+/// the own-write set is empty: a reply reaching the parent's inbox
+/// despite a broken write list is exactly the point.
 fn merge(base: Vec<String>, inboxes: Vec<String>, seen: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    for u in base {
+        let k = crate::outbox::relay_key(&u);
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
+            if out.len() >= MAX_TOTAL_TARGETS {
+                return out;
+            }
+        }
+    }
     let mut acc = Vec::new();
-    acc.extend(base);
     acc.extend(inboxes);
     acc.extend(seen);
     for u in acc {
@@ -320,6 +331,21 @@ mod tests {
                 "wss://seen.example"
             ]
         );
+    }
+
+    #[test]
+    fn own_relays_reach_a_reply_even_when_another_list_would_refuse_them() {
+        // The account's own write relays are its choice: a direct ws://
+        // relay (the net_guard ledger) and an indexer it writes to both
+        // carry its replies, as they carry its plain notes. The screen is
+        // for other people's lists.
+        let base = vec![
+            "ws://home.lan:7777".to_string(),
+            "wss://relay.damus.io".to_string(),
+        ];
+        let inboxes = vec!["ws://theirs.lan:7777".to_string()];
+        let out = merge(base, inboxes, vec![]);
+        assert_eq!(out, vec!["ws://home.lan:7777", "wss://relay.damus.io"]);
     }
 
     #[test]
