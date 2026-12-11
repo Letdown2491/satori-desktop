@@ -72,23 +72,12 @@ impl Pane {
             Pane::Wire(e) => e.entity_id(),
         }
     }
-
-    /// Show the type filter at the top of a home feed or column (#129).
-    fn arm_type_bar(&self, cx: &mut Context<Shell>) {
-        match self {
-            Pane::Feed(v) | Pane::Browse(v) | Pane::Hashtag(v) => {
-                v.update(cx, |f, _| f.set_type_bar(true))
-            }
-            Pane::Wire(v) => v.update(cx, |w, _| w.set_type_bar(true)),
-            _ => {}
-        }
-    }
 }
 
 #[derive(Clone)]
 pub enum Pane {
     Feed(Entity<Feed>),
-    /// A Browse page — a second Feed entity, one type of post.
+    /// Follows of one type (D161) — a second Feed entity, one type of post.
     Browse(Entity<Feed>),
     /// A hashtag timeline — a third Feed entity in hashtag mode (Phase 2 §4.2).
     Hashtag(Entity<Feed>),
@@ -140,7 +129,7 @@ const COL_MAX_W: f32 = 960.0;
 /// base feed (single-pane stack[0]) never drops.
 const PANE_CAP: usize = 12;
 
-/// A Browse page's icon: the menu's and its column's.
+/// A type's icon: the type menu's and its column's.
 fn browse_glyph(which: Browse, color: u32) -> AnyElement {
     match which {
         Browse::Notes => icons::stream_icon(color).into_any_element(),
@@ -229,6 +218,21 @@ impl Source {
     }
 }
 
+/// Which feed a header menu belongs to (#129, D161): the single-pane
+/// home, or a column.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MenuFor {
+    Home,
+    Column(usize),
+}
+
+/// The feed header's open menu (D161).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HeaderMenu {
+    Type(MenuFor),
+    Source(MenuFor),
+}
+
 /// How many other choices a home feed or column keeps alive, so switching
 /// back returns the reader where they were (#129).
 const STASH_CAP: usize = 4;
@@ -309,9 +313,9 @@ impl ColumnKind {
         }
     }
 
-    /// The feed for a source and type. A follows feed of one type is the
-    /// Browse page of that type, so the filter and Browse lead to the
-    /// same feeds. Relays can't be filtered yet.
+    /// The feed for a source and type. A follows feed of one type is its
+    /// own feed (the old Browse page), so it keeps its place. Relays can't
+    /// be filtered yet.
     fn of_choice(source: &Source, ty: Option<Browse>) -> Self {
         match (source, ty) {
             (Source::Follows, None) => ColumnKind::Feed,
@@ -486,10 +490,8 @@ pub struct Shell {
     /// second signs out, any close disarms (a fat-finger next to
     /// Network must not cost a re-login).
     me_menu: bool,
-    /// The Browse menu is open.
-    browse_menu: bool,
-    /// The source picker's menu is open (#129).
-    source_menu: bool,
+    /// A feed header's type or source menu is open (#129, D161).
+    header_menu: Option<HeaderMenu>,
     /// The single-pane home's source and type (#129): `stack[0]`'s kind.
     home: ColumnKind,
     /// The home's other recent sources and types, still alive (#129).
@@ -551,8 +553,7 @@ impl Shell {
             focused_col: 0,
             add_menu: false,
             me_menu: false,
-            browse_menu: false,
-            source_menu: false,
+            header_menu: None,
             home,
             home_stash: Vec::new(),
             src_tag_input: cx.new(|cx| Input::single_line("#", cx)),
@@ -667,8 +668,7 @@ impl Shell {
         view: &Entity<V>,
         cx: &mut Context<Self>,
     ) {
-        cx.subscribe(view, |this, view, ev: &Nav, cx| match ev {
-            Nav::ChooseType(ty) => this.choose_type(view.entity_id(), *ty, cx),
+        cx.subscribe(view, |this, _view, ev: &Nav, cx| match ev {
             Nav::OpenThread(id) => this.open_thread(*id, cx),
             Nav::OpenThreadAddr(kind, who, d) => this.open_thread_addr(*kind, *who, d.clone(), cx),
             Nav::OpenProfile(who) => this.open_profile(*who, cx),
@@ -754,30 +754,6 @@ impl Shell {
         let view = cx.new(|cx| EditProfileView::new(self.core.clone(), who, cx));
         self.subscribe_nav(&view, cx);
         self.push_drill(Pane::EditProfile(view), cx);
-    }
-
-    /// A Browse page (the menu, or `a` for Articles): its column in
-    /// columns mode (from `a`), else a pane. The one already up goes back to the
-    /// top, and another one is replaced, so switching doesn't stack.
-    fn open_browse(&mut self, which: Browse, cx: &mut Context<Self>) {
-        self.browse_menu = false;
-        cx.notify();
-        if self.columns_on {
-            self.ensure_column(ColumnKind::Browse(which), cx);
-            return;
-        }
-        if let Some(Pane::Browse(view)) = self.stack.last() {
-            if view.read(cx).browsing() == Some(which) {
-                self.pane_to_top(cx);
-                return;
-            }
-            if let Some(old) = self.stack.pop() {
-                old.release_media(cx);
-            }
-        }
-        let view = cx.new(|cx| Feed::browse(self.core.clone(), which, cx));
-        self.subscribe_nav(&view, cx);
-        self.push_drill(Pane::Browse(view), cx);
     }
 
     /// The Bookmarks page (D38): the merged own set (private 10003 +
@@ -946,8 +922,7 @@ impl Shell {
     /// close path goes through here, so a menu reopened after a
     /// near-miss never presents an armed "Really sign out?".
     fn close_me_menu(&mut self) {
-        self.browse_menu = false;
-        self.source_menu = false;
+        self.header_menu = None;
         self.me_menu = false;
         self.me_signout_armed = false;
     }
@@ -1160,16 +1135,8 @@ impl Shell {
     }
 
     /// A column or home pane's entity, per kind (pin, restore-from-prefs,
-    /// a source or type picked). Home feeds get the type filter (#129).
+    /// a source or type picked).
     fn build_pane(&self, kind: &ColumnKind, cx: &mut Context<Self>) -> Pane {
-        let pane = self.make_pane(kind, cx);
-        if kind.choice().is_some() {
-            pane.arm_type_bar(cx);
-        }
-        pane
-    }
-
-    fn make_pane(&self, kind: &ColumnKind, cx: &mut Context<Self>) -> Pane {
         match kind {
             ColumnKind::Feed => Pane::Feed(cx.new(|cx| Feed::new(self.core.clone(), cx))),
             ColumnKind::Browse(which) => {
@@ -1247,59 +1214,60 @@ impl Shell {
         Some(kind)
     }
 
-    // --- sources and types (#129) -------------------------------------------
+    // --- sources and types (#129, D161) -------------------------------------
 
-    /// The source and type the picker shows: the focused column's in
-    /// columns mode, else the home's.
-    fn current_choice(&self) -> Option<(Source, Option<Browse>)> {
+    /// The feed the keyboard and the `a` key act on: the focused column in
+    /// columns mode, else the home.
+    fn focused_target(&self) -> MenuFor {
         if self.columns_on {
-            self.columns.get(self.focused_col)?.kind.choice()
+            MenuFor::Column(self.focused_col)
         } else {
-            self.home.choice()
+            MenuFor::Home
         }
     }
 
-    /// The type filter picked a type: swap the feed that asked (a column,
-    /// or the home), keeping its source.
-    fn choose_type(&mut self, from: gpui::EntityId, ty: Option<Browse>, cx: &mut Context<Self>) {
-        if let Some(i) = self.columns.iter().position(|c| c.pane.id() == from) {
-            if let Some((source, _)) = self.columns[i].kind.choice() {
-                self.focused_col = i;
-                self.swap_column(i, ColumnKind::of_choice(&source, ty), cx);
-            }
-        } else if self.stack.first().is_some_and(|p| p.id() == from)
-            && let Some((source, _)) = self.home.choice()
-        {
-            self.swap_home(ColumnKind::of_choice(&source, ty), cx);
+    /// A home's or column's source and type; None when it has none (a
+    /// notifications, search or author column).
+    fn choice_for(&self, target: MenuFor) -> Option<(Source, Option<Browse>)> {
+        match target {
+            MenuFor::Home => self.home.choice(),
+            MenuFor::Column(i) => self.columns.get(i)?.kind.choice(),
         }
     }
 
-    /// The picker chose a source: the focused column's (columns mode) or
-    /// the home's, keeping the type where the new source can be filtered.
-    fn choose_source(&mut self, source: Source, cx: &mut Context<Self>) {
-        self.source_menu = false;
+    /// Pick a type for a feed, keeping its source.
+    fn choose_type(&mut self, target: MenuFor, ty: Option<Browse>, cx: &mut Context<Self>) {
+        self.header_menu = None;
+        if let Some((source, _)) = self.choice_for(target) {
+            self.swap(target, ColumnKind::of_choice(&source, ty), cx);
+        }
+        cx.notify();
+    }
+
+    /// Pick a source for a feed, keeping its type where the new source can
+    /// be filtered.
+    fn choose_source(&mut self, target: MenuFor, source: Source, cx: &mut Context<Self>) {
+        self.header_menu = None;
         if let Some(pref) = source.pref() {
             crate::prefs::push_recent_source(pref, RECENT_CAP);
         }
-        let ty = self.current_choice().and_then(|(_, ty)| ty);
-        let kind = ColumnKind::of_choice(&source, ty);
-        if self.columns_on {
-            while !self.stack.is_empty() {
-                self.back(cx);
-            }
-            match self
-                .columns
-                .get(self.focused_col)
-                .map(|c| c.kind.choice().is_some())
-            {
-                Some(true) => self.swap_column(self.focused_col, kind, cx),
-                // Notifications, search or an author: a new column.
-                _ => self.pin_column(kind, cx),
-            }
-        } else {
-            self.swap_home(kind, cx);
-        }
+        let ty = self.choice_for(target).and_then(|(_, ty)| ty);
+        self.swap(target, ColumnKind::of_choice(&source, ty), cx);
         cx.notify();
+    }
+
+    fn swap(&mut self, target: MenuFor, kind: ColumnKind, cx: &mut Context<Self>) {
+        match target {
+            MenuFor::Home => self.swap_home(kind, cx),
+            MenuFor::Column(i) => {
+                // A drill over the workspace closes, so the change shows.
+                while !self.stack.is_empty() {
+                    self.back(cx);
+                }
+                self.focused_col = i;
+                self.swap_column(i, kind, cx);
+            }
+        }
     }
 
     /// Put `kind` in column `i`, from its stash when it was there before
@@ -1359,20 +1327,26 @@ impl Shell {
         cx.notify();
     }
 
-    /// The menu's hashtag field: that hashtag as the source.
+    /// The source menu's hashtag field: that hashtag as the source.
     fn source_from_tag(&mut self, cx: &mut Context<Self>) {
+        let Some(HeaderMenu::Source(target)) = self.header_menu else {
+            return;
+        };
         let raw = self.src_tag_input.read(cx).content.trim().to_string();
         let tag = raw.trim_start_matches('#').trim().to_string();
         if tag.is_empty() {
             return;
         }
         self.src_tag_input.update(cx, Input::clear);
-        self.choose_source(Source::Hashtag(tag), cx);
+        self.choose_source(target, Source::Hashtag(tag), cx);
     }
 
-    /// The menu's relay field: that relay as the source, checked like the
-    /// + menu's relay row.
+    /// The source menu's relay field: that relay as the source, checked
+    /// like the + menu's relay row.
     fn source_from_relay(&mut self, cx: &mut Context<Self>) {
+        let Some(HeaderMenu::Source(target)) = self.header_menu else {
+            return;
+        };
         let url = self.src_relay_input.read(cx).content.trim().to_string();
         if url.is_empty() {
             return;
@@ -1387,143 +1361,255 @@ impl Shell {
             return;
         }
         self.src_relay_input.update(cx, Input::clear);
-        self.choose_source(Source::Relay(url), cx);
+        self.choose_source(target, Source::Relay(url), cx);
     }
 
-    /// The source picker (#129, docs/design.md Home): at the top of the
-    /// sidebar, above Home, showing the current source's name.
-    fn source_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let source = self
-            .current_choice()
-            .map(|(source, _)| source)
-            .unwrap_or(Source::Follows);
-        let label = source.label();
-        let color = if self.source_menu {
+    /// A feed's header (D161, Android's Home header): its type, then its
+    /// source, each opening a menu below it. Centered over the home; a
+    /// column's name in its header. `color` is the source name's ink (a
+    /// column dims it when another column has focus). None for surfaces
+    /// without a source.
+    fn feed_header(&self, target: MenuFor, color: u32, cx: &mut Context<Self>) -> Option<Div> {
+        let (source, ty) = self.choice_for(target)?;
+        let key = match target {
+            MenuFor::Home => "home".to_string(),
+            MenuFor::Column(i) => format!("col-{i}"),
+        };
+        let relay = matches!(source, Source::Relay(_));
+        let type_open = self.header_menu == Some(HeaderMenu::Type(target));
+        let source_open = self.header_menu == Some(HeaderMenu::Source(target));
+
+        // The type: its glyph and a chevron. Greyed on relays, which can't
+        // be filtered yet (Android greys it the same way).
+        let type_color = if relay {
+            theme::hairline()
+        } else if type_open {
             theme::ink()
         } else {
             theme::muted()
         };
-        div()
-            .id("rail-source")
-            .cursor_pointer()
-            .w(px(52.0))
-            .py(px(6.0))
+        let type_name = ty.map(Browse::label).unwrap_or("All");
+        let glyph = match ty {
+            Some(which) => browse_glyph(which, type_color),
+            None => icons::browse_icon(type_color).into_any_element(),
+        };
+        let mut type_button = div()
+            .id(SharedString::from(format!("{key}-type")))
             .flex()
-            .flex_col()
             .items_center()
             .gap(px(2.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(theme::R_INPUT))
+            .a11y_button(format!("Type: {type_name}"))
+            .child(glyph)
+            .child(icons::chevron_icon(false, type_color));
+        if relay {
+            type_button = type_button.tooltip(tip("Relay feeds can't be filtered yet"));
+        } else {
+            type_button = type_button
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::hover_wash()))
+                .tooltip(tip("Choose a type"))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    cx.stop_propagation();
+                    shell.me_menu = false;
+                    shell.header_menu = Some(HeaderMenu::Type(target));
+                    cx.notify();
+                }));
+        }
+
+        // The source: its name, however long, and a chevron.
+        let label = source.label();
+        let source_button = div()
+            .id(SharedString::from(format!("{key}-source")))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .min_w_0()
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(theme::R_INPUT))
             .a11y_button(format!("Source: {label}"))
-            .tooltip(tip("Choose where your feed comes from"))
+            .tooltip(tip("Choose where posts come from"))
             .hover(|s| s.bg(theme::hover_wash()))
-            .on_click(cx.listener(|shell, _, _, cx| {
-                shell.browse_menu = false;
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                cx.stop_propagation();
                 shell.me_menu = false;
-                shell.source_menu = !shell.source_menu;
+                shell.header_menu = Some(HeaderMenu::Source(target));
                 cx.notify();
             }))
-            .child(source.icon(color))
             .child(
                 div()
-                    .w(px(48.0))
-                    .text_size(px(theme::T_SMALL - 1.0))
-                    .text_color(rgb(color))
-                    .text_center()
+                    .min_w_0()
+                    .max_w(px(320.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
+                    .text_size(px(theme::T_UI))
+                    .text_color(rgb(color))
                     .child(label),
             )
+            .child(icons::chevron_icon(false, theme::muted()));
+
+        // Each menu hangs below its button, above everything (deferred);
+        // the shell's catcher closes it.
+        let below = |menu: Div| {
+            deferred(
+                anchored()
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(div().mt(px(4.0)).child(menu)),
+            )
+            .with_priority(1)
+        };
+        let type_slot = div()
+            .flex()
+            .flex_col()
+            .child(type_button)
+            .when(type_open, |d| {
+                d.child(below(self.type_menu_card(target, ty, cx)))
+            });
+        let source_slot = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(source_button)
+            .when(source_open, |d| {
+                d.child(below(self.source_menu_card(target, &source, cx)))
+            });
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .min_w_0()
+            .child(type_slot)
+            .child(source_slot);
+        Some(match target {
+            MenuFor::Home => div().flex().justify_center().pb(px(8.0)).child(row),
+            MenuFor::Column(_) => row,
+        })
     }
 
-    /// The source picker's menu: Follows, the hashtags and relays picked
-    /// before, and fields for a new one.
-    fn source_menu_card(&self, cx: &mut Context<Self>) -> Div {
-        let current = self.current_choice().map(|(source, _)| source);
-        let mut layer = div().absolute().inset_0();
-        layer = layer.child(
-            div()
-                .id("source-menu-catcher")
-                .size_full()
-                .occlude()
-                .on_click(cx.listener(|shell, _, _, cx| {
-                    shell.source_menu = false;
-                    cx.notify();
-                })),
-        );
-        let mut card = div()
+    /// The card a header menu sits on.
+    fn header_card() -> Div {
+        div()
             .occlude()
-            .absolute()
-            .top(px(52.0))
-            .left(px(12.0))
             .w(px(240.0))
             .rounded(px(theme::R_EMBED))
             .border_1()
             .border_color(rgb(theme::hairline()))
             .bg(rgb(theme::washi()))
-            .py(px(4.0));
-        let mut sources = vec![Source::Follows];
-        sources.extend(
-            crate::prefs::recent_sources()
-                .iter()
-                .filter_map(Source::from_pref),
-        );
-        for (i, source) in sources.into_iter().enumerate() {
-            let on = current.as_ref() == Some(&source);
-            let label = source.label();
-            let pick = source.clone();
-            card = card.child(
+            .shadow_md()
+            .py(px(4.0))
+    }
+
+    /// One header menu row: an icon, a name, and a tick on the current one.
+    fn header_row(
+        id: String,
+        icon: AnyElement,
+        label: String,
+        on: bool,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(id))
+            .cursor_pointer()
+            .px(px(12.0))
+            .py(px(8.0))
+            .flex()
+            .items_center()
+            .gap_2()
+            .a11y_toggle(label.clone(), on)
+            .text_size(px(theme::T_UI))
+            .text_color(rgb(theme::ink()))
+            .hover(|s| s.bg(theme::hover_wash()))
+            .on_click(on_click)
+            .child(icon)
+            .child(
                 div()
-                    .id(SharedString::from(format!("source-{i}")))
-                    .cursor_pointer()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .a11y_toggle(label.clone(), on)
-                    .text_size(px(theme::T_UI))
-                    .text_color(rgb(theme::ink()))
-                    .hover(|s| s.bg(theme::hover_wash()))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        shell.choose_source(pick.clone(), cx);
-                    }))
-                    .child(source.icon(if on {
-                        theme::vermilion()
-                    } else {
-                        theme::muted()
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(label),
-                    )
-                    .when(on, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(theme::T_SMALL))
-                                .text_color(rgb(theme::vermilion()))
-                                .child("✓"),
-                        )
-                    }),
-            );
-        }
-        card = card
-            .child(Self::menu_input_row(
-                "Hashtag",
-                self.src_tag_input.clone(),
-                "source-tag-field",
-                cx.listener(|shell, _, _, cx| shell.source_from_tag(cx)),
-            ))
-            .child(Self::menu_input_row(
-                "Relay",
-                self.src_relay_input.clone(),
-                "source-relay-field",
-                cx.listener(|shell, _, _, cx| shell.source_from_relay(cx)),
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            )
+            .when(on, |d| d.child(icons::check_icon(theme::vermilion())))
+    }
+
+    /// The type menu: All and each type, as on Android.
+    fn type_menu_card(
+        &self,
+        target: MenuFor,
+        current: Option<Browse>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut card = Self::header_card();
+        let types = std::iter::once(None).chain(Browse::TYPES.into_iter().map(Some));
+        for (i, ty) in types.enumerate() {
+            let on = ty == current;
+            let color = if on {
+                theme::vermilion()
+            } else {
+                theme::muted()
+            };
+            let icon = match ty {
+                Some(which) => browse_glyph(which, color),
+                None => icons::browse_icon(color).into_any_element(),
+            };
+            card = card.child(Self::header_row(
+                format!("type-{i}"),
+                icon,
+                ty.map(Browse::label).unwrap_or("All").to_string(),
+                on,
+                cx.listener(move |shell, _, _, cx| shell.choose_type(target, ty, cx)),
             ));
-        layer.child(card)
+        }
+        card
+    }
+
+    /// The source menu: Follows, the hashtags and relays picked before,
+    /// and fields for a new one.
+    fn source_menu_card(&self, target: MenuFor, current: &Source, cx: &mut Context<Self>) -> Div {
+        let mut card = Self::header_card().w(px(280.0));
+        let mut sources = vec![Source::Follows];
+        for source in crate::prefs::recent_sources()
+            .iter()
+            .filter_map(Source::from_pref)
+        {
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        for (i, source) in sources.into_iter().enumerate() {
+            let on = &source == current;
+            let color = if on {
+                theme::vermilion()
+            } else {
+                theme::muted()
+            };
+            let label = source.label();
+            let icon = source.icon(color);
+            card = card.child(Self::header_row(
+                format!("source-{i}"),
+                icon,
+                label,
+                on,
+                cx.listener(move |shell, _, _, cx| shell.choose_source(target, source.clone(), cx)),
+            ));
+        }
+        card.child(Self::menu_input_row(
+            "Hashtag",
+            self.src_tag_input.clone(),
+            "source-tag-field",
+            cx.listener(|shell, _, _, cx| shell.source_from_tag(cx)),
+        ))
+        .child(Self::menu_input_row(
+            "Relay",
+            self.src_relay_input.clone(),
+            "source-relay-field",
+            cx.listener(|shell, _, _, cx| shell.source_from_relay(cx)),
+        ))
     }
 
     /// The layout to prefs.json (phase 2): mode flag, order, widths.
@@ -2036,7 +2122,7 @@ impl Shell {
         }
         // The me menu owns Esc while it's up (the catcher owns clicks) —
         // in either view mode, before anything pops.
-        if self.me_menu || self.browse_menu || self.source_menu {
+        if self.me_menu || self.header_menu.is_some() {
             self.close_me_menu();
             cx.notify();
             return;
@@ -2145,7 +2231,6 @@ enum Spot {
     /// profile; a visit to someone else's profile doesn't tick it.
     Profile,
     Feed,
-    Browse,
     Search,
     Notif,
     Compose,
@@ -2158,8 +2243,7 @@ impl Shell {
     fn active_spot(&self, cx: &App) -> Option<Spot> {
         if self.workspace_up() {
             return match self.focused_stream() {
-                Some(Pane::Feed(_)) => Some(Spot::Feed),
-                Some(Pane::Browse(_)) => Some(Spot::Browse),
+                Some(Pane::Feed(_)) | Some(Pane::Browse(_)) => Some(Spot::Feed),
                 Some(Pane::Search(_)) => Some(Spot::Search),
                 Some(Pane::Notifications(_)) => Some(Spot::Notif),
                 _ => None,
@@ -2170,8 +2254,7 @@ impl Shell {
             return Some(Spot::Feed);
         }
         match self.stack.last() {
-            Some(Pane::Feed(_)) => Some(Spot::Feed),
-            Some(Pane::Browse(_)) => Some(Spot::Browse),
+            Some(Pane::Feed(_)) | Some(Pane::Browse(_)) => Some(Spot::Feed),
             Some(Pane::Search(_)) => Some(Spot::Search),
             Some(Pane::Notifications(_)) => Some(Spot::Notif),
             Some(Pane::Composer(_)) => Some(Spot::Compose),
@@ -2306,7 +2389,7 @@ impl Shell {
                     // swallowed the toggle there — D80 owner report).
                     // Re-click with the menu open closes it: the catcher
                     // occludes, so the toggle never double-fires.
-                    shell.browse_menu = false;
+                    shell.header_menu = None;
                     shell.me_menu = !shell.me_menu;
                     shell.me_signout_armed = false;
                     cx.notify();
@@ -2315,8 +2398,6 @@ impl Shell {
             // The columns toggle second while the workspace is up (the
             // owner's standing order); off, it sits in its slot by the pen.
             .when(self.columns_on, |d| d.child(self.columns_toggle_button(cx)))
-            // The source picker, above Home (#129).
-            .child(self.source_button(cx))
             .when(!self.rail_hides(&ColumnKind::Feed), |d| {
                 d.child(self.rail_button(
                     "rail-feed",
@@ -2332,22 +2413,6 @@ impl Shell {
                         } else {
                             shell.go_home(cx);
                         }
-                    }),
-                ))
-            })
-            // Browse: a menu of post types. Not in columns mode, where
-            // the + menu offers the same pages as columns (D131).
-            .when(!self.columns_on, |d| {
-                d.child(self.rail_button(
-                    "rail-browse",
-                    "Browse",
-                    icons::browse_icon(ink(self.browse_menu || active == Some(Spot::Browse))),
-                    active == Some(Spot::Browse),
-                    cx.listener(move |shell, _, _, cx| {
-                        let open = !shell.browse_menu;
-                        shell.close_me_menu();
-                        shell.browse_menu = open;
-                        cx.notify();
                     }),
                 ))
             })
@@ -2705,8 +2770,10 @@ impl Render for Shell {
                     if ev.keystroke.key == "right" {
                         shell.carousel_nav(1, cx);
                     }
+                    // `a`: the open feed's Articles (D161).
                     if ev.keystroke.key == "a" {
-                        shell.open_browse(Browse::Articles, cx);
+                        let target = shell.focused_target();
+                        shell.choose_type(target, Some(Browse::Articles), cx);
                     }
                     // No GTK accel — same CSD story: the header Settings seal
                     // needs a keyboard way in.
@@ -2750,6 +2817,22 @@ impl Render for Shell {
             .when(self.post_menu.is_some(), |d| {
                 d.child(self.post_menu_layer(cx))
             })
+            // A feed header menu's catcher (D161): over everything, under
+            // the menu (which is deferred), so a click anywhere else,
+            // the menu's own button included, just closes it.
+            .when(self.header_menu.is_some(), |d| {
+                d.child(
+                    div()
+                        .id("header-menu-catcher")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.header_menu = None;
+                            cx.notify();
+                        })),
+                )
+            })
     }
 }
 
@@ -2777,6 +2860,10 @@ impl Shell {
             .when(depth > 1 || self.columns_on, |d| {
                 d.child(self.title_row(cx))
             })
+            // The home's source and type, as on Android (D161).
+            .when(depth == 1 && !self.columns_on, |d| {
+                d.children(self.feed_header(MenuFor::Home, theme::ink(), cx))
+            })
             // The outbox honesty pill (D26: a state, not an error; §4.4)
             // floats over any pane — queued notes are the SHELL's
             // news, whatever you're reading.
@@ -2800,8 +2887,6 @@ impl Shell {
             // root-level anchor can't know (the root row centers the
             // rail+content group).
             .when(self.me_menu, |d| d.child(self.me_menu_card(cx)))
-            .when(self.source_menu, |d| d.child(self.source_menu_card(cx)))
-            .when(self.browse_menu, |d| d.child(self.browse_menu_card(cx)))
     }
 
     /// The columns workspace (D68): the pinned streams side by side, each
@@ -2948,18 +3033,25 @@ impl Shell {
                                     })
                                 },
                             )
-                            .child(
-                                div()
-                                    .text_size(px(theme::T_UI))
-                                    .text_color(rgb(if is_drop_target {
-                                        theme::vermilion()
-                                    } else if is_focused {
-                                        theme::ink()
-                                    } else {
-                                        theme::muted()
-                                    }))
-                                    .child(label),
-                            )
+                            .child({
+                                let color = if is_drop_target {
+                                    theme::vermilion()
+                                } else if is_focused {
+                                    theme::ink()
+                                } else {
+                                    theme::muted()
+                                };
+                                // A feed column's name is its source and
+                                // type, each a menu (D161).
+                                match self.feed_header(MenuFor::Column(i), color, cx) {
+                                    Some(header) => header.into_any_element(),
+                                    None => div()
+                                        .text_size(px(theme::T_UI))
+                                        .text_color(rgb(color))
+                                        .child(label)
+                                        .into_any_element(),
+                                }
+                            })
                             .child(div().flex_1())
                             .when(self.columns.len() > 1, |d| {
                                 d.child(
@@ -3037,7 +3129,6 @@ impl Shell {
             // carries the other; the wrapper's left edge is the rail's
             // right edge in both modes).
             .when(self.me_menu, |d| d.child(self.me_menu_card(cx)))
-            .when(self.source_menu, |d| d.child(self.source_menu_card(cx)))
     }
 
     /// The add-column menu: the kinds not already pinned, one row each.
@@ -3271,61 +3362,6 @@ impl Shell {
         ));
         layer = layer.child(card);
         layer
-    }
-
-    /// The Browse menu, beside its sidebar button: the me menu's catcher
-    /// and card, with an icon per row. The page that's up is marked.
-    fn browse_menu_card(&self, cx: &mut Context<Self>) -> Div {
-        let current = match self.stack.last() {
-            Some(Pane::Browse(view)) => view.read(cx).browsing(),
-            _ => None,
-        };
-        // Level with the button: below the avatar and Feed. Columns mode
-        // has no Browse button (see `rail`).
-        let top = 109.0;
-        let mut card = div()
-            .absolute()
-            .top(px(top))
-            .left(px(12.0))
-            .w(px(160.0))
-            .rounded(px(theme::R_EMBED))
-            .border_1()
-            .border_color(rgb(theme::hairline()))
-            .bg(rgb(theme::washi()))
-            .py(px(4.0));
-        for which in Browse::ALL {
-            let color = if current == Some(which) {
-                theme::vermilion()
-            } else {
-                theme::ink()
-            };
-            card = card.child(
-                div()
-                    .id(which.key())
-                    .a11y_tab(which.label(), current == Some(which))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_size(px(theme::T_UI))
-                    .text_color(rgb(color))
-                    .hover(|s| s.bg(rgb(theme::hairline())))
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.open_browse(which, cx)))
-                    .child(browse_glyph(which, color))
-                    .child(which.label()),
-            );
-        }
-        let catcher = div()
-            .id("browse-menu-catcher")
-            .size_full()
-            .occlude()
-            .on_click(cx.listener(|shell, _, _, cx| {
-                shell.close_me_menu();
-                cx.notify();
-            }));
-        div().absolute().inset_0().child(catcher).child(card)
     }
 
     /// One me-menu row: text only (the + menu carries the icon duty; the
@@ -4104,7 +4140,7 @@ mod source_tests {
             let kind = ColumnKind::of_choice(&source, ty);
             assert_eq!(kind.choice(), Some((source, ty)));
         }
-        // The follows feed of one type is that Browse page.
+        // The follows feed of one type is its own feed.
         assert!(
             ColumnKind::of_choice(&Source::Follows, Some(Browse::Polls))
                 == ColumnKind::Browse(Browse::Polls)

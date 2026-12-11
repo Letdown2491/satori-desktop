@@ -86,7 +86,9 @@ impl ArticleView {
         view.list
             .set_scroll_handler(move |ev: &ListScrollEvent, _w, cx| {
                 let _ = this.update(cx, |r, cx| {
-                    r.top_pill.wheel();
+                    if r.top_pill.scrolled(ev.visible_range.start) {
+                        cx.notify();
+                    }
                     r.vis_start = ev.visible_range.start;
                     r.vis_end = ev.visible_range.end;
                     cx.notify();

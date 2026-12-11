@@ -159,7 +159,9 @@ impl ProfileView {
                 let _ = this.update(cx, |this, cx| {
                     this.first_visible_start = ev.visible_range.start;
                     this.last_visible_end = ev.visible_range.end;
-                    this.top_pill.wheel();
+                    if this.top_pill.scrolled(ev.visible_range.start) {
+                        cx.notify();
+                    }
                     this.maybe_older(this.last_visible_end, cx);
                     // The window moved: fetch + pin its tiles (the feed's
                     // scroll-handler pin).

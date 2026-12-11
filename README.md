@@ -67,11 +67,8 @@ changed in each release, including the next one.
   quotes, reposts (NIP-18) and hashtag timelines. A pill counts new notes
   while you read and loads them on click. Links get preview cards, and
   common tracking parameters are removed from them.
-- **Browse:** Articles (NIP-23), Photos (NIP-68), Videos (NIP-71) or Polls
-  (NIP-88) from people you follow. Photos and Videos show photo and video
-  posts, not notes with media attached.
-- **Columns:** Home, any Browse page, Notifications, Search, a hashtag,
-  a person or a single relay, side by side.
+- **Sources and types:** choose where your feed comes from (the people you follow, a hashtag or a relay) and what it shows: everything, or only notes, articles (NIP-23), photos (NIP-68), videos (NIP-71) or polls (NIP-88). Photos and videos are photo and video posts, not notes with media attached.
+- **Columns:** feeds, Notifications, Search or a person, side by side. Each feed column has its own source and type.
 - **More kinds of posts:** cards for podcasts, voice messages, code
   snippets, classifieds, git repositories, wiki pages, calendar events,
   highlights and zap goals.
@@ -126,7 +123,7 @@ These work when you aren't typing in a text box, except Ctrl+Enter.
 | `h` / `l` | Previous or next column |
 | `/` | Search |
 | `u` | Notifications |
-| `a` | Articles |
+| `a` | Show only articles in the open feed |
 | `s` | Settings |
 | `Ctrl+Enter` | Publish, in the composer |
 

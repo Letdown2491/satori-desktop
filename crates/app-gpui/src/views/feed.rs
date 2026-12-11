@@ -22,14 +22,15 @@ use satori_core::nip::nip10;
 use super::{actions, cards, content, engagement, nav::Nav, quotes, states};
 use crate::{icons, media, theme};
 
-/// A feed's type (#129), and the sidebar's Browse pages (D126), which
-/// are the same feeds from follows: one type of post. Photos and Videos
+/// A feed's type (#129, D161): one type of post. Follows feeds of one
+/// type are the old Browse pages (D126), kept as their own feeds so each
+/// type keeps its place. Photos and Videos
 /// are the dedicated kinds only, not notes that carry media. "All" is no
 /// type (`None` where a feed's type is an `Option<Browse>`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(crate) enum Browse {
     /// Notes and reposts of notes; quotes are notes too (Android's
-    /// `FeedContentFilter.NOTES_ONLY`). Not a Browse page.
+    /// `FeedContentFilter.NOTES_ONLY`).
     Notes,
     Articles,
     Photos,
@@ -38,14 +39,6 @@ pub(crate) enum Browse {
 }
 
 impl Browse {
-    /// Menu order.
-    pub(crate) const ALL: [Browse; 4] = [
-        Browse::Articles,
-        Browse::Photos,
-        Browse::Videos,
-        Browse::Polls,
-    ];
-
     /// The type filter's order (Android's list, after All).
     pub(crate) const TYPES: [Browse; 5] = [
         Browse::Notes,
@@ -187,8 +180,6 @@ pub struct Feed {
     held_restart: Option<satori_core::manager::FeedPage>,
     /// The pill's right-click menu is open.
     pill_menu: bool,
-    /// The type filter shows at the top (#129).
-    type_bar: bool,
     /// The optimistic engagement mirrors (engagement.rs): the action row's
     /// glyph state, seeded from core's persisted sets, mutated optimistically.
     engagement: engagement::Engagement,
@@ -323,17 +314,10 @@ impl Feed {
         Self::with_mode(core, FeedMode::Timeline, cx)
     }
 
-    /// A Browse page: same follows, same paging, one type of post.
+    /// Follows of one type (D161): same follows, same paging, one type of
+    /// post.
     pub(crate) fn browse(core: Arc<Core>, which: Browse, cx: &mut Context<Self>) -> Self {
         Self::with_mode(core, FeedMode::Browse(which), cx)
-    }
-
-    /// Which Browse page this is. None on other modes.
-    pub(crate) fn browsing(&self) -> Option<Browse> {
-        match self.mode {
-            FeedMode::Browse(which) => Some(which),
-            _ => None,
-        }
     }
 
     /// The hashtag timeline (Phase 2 §4.2): the `#t` filter, any author —
@@ -358,13 +342,6 @@ impl Feed {
             FeedMode::Browse(which) | FeedMode::Hashtag(_, Some(which)) => Some(which),
             _ => None,
         }
-    }
-
-    /// Show the type filter at the top (#129): the home feed and its
-    /// columns. The shell turns it on; it swaps the feed when a type is
-    /// picked, so each type keeps its own place.
-    pub(crate) fn set_type_bar(&mut self, on: bool) {
-        self.type_bar = on;
     }
 
     /// The hashtag feed's tag (the columns workspace pins it — the drill
@@ -429,7 +406,6 @@ impl Feed {
             latest_pending: false,
             held_restart: None,
             pill_menu: false,
-            type_bar: false,
             quotes: HashMap::new(),
             poll_tallies: HashMap::new(),
             poll_sel: HashMap::new(),
@@ -475,7 +451,9 @@ impl Feed {
                     // j/k's cursor rides the scroll stream: keys move it one
                     // row, the wheel re-anchors it to the top visible row.
                     feed.cursor = ev.visible_range.start;
-                    feed.top_pill.wheel();
+                    if feed.top_pill.scrolled(ev.visible_range.start) {
+                        cx.notify();
+                    }
                     feed.maybe_older(feed.last_visible_end, cx);
                     // The trim can only fire once the reader is back above the
                     // trim line — the scroll stream is where that happens.
@@ -1923,10 +1901,8 @@ impl Render for Feed {
                 }),
             });
         }
-        // A profile's posts get the "Back to top" pill (#101); feeds keep
-        // the new posts pill in that spot instead (D152).
-        let show_top_pill =
-            matches!(self.mode, FeedMode::Profile(_)) && self.top_pill.observe(&self.list);
+        // The round back-to-top button (#101, D161), on every feed.
+        let show_top_pill = self.top_pill.observe(&self.list);
         // Reaching the top shows the new posts and clears the count (#94).
         if self.at_top() {
             self.new_above = 0;
@@ -1944,18 +1920,6 @@ impl Render for Feed {
         let empty = snap.notes.is_empty();
         let top_handle = handle.clone();
 
-        // The type filter (#129): home feeds and their columns.
-        let type_bar = self.type_bar.then(|| {
-            let pick = handle.clone();
-            super::type_strip::strip(
-                &format!("feed-{}", handle.entity_id()),
-                self.feed_type(),
-                Some(std::rc::Rc::new(move |ty, cx: &mut gpui::App| {
-                    pick.update(cx, |_, cx| cx.emit(Nav::ChooseType(ty)));
-                })),
-            )
-        });
-
         div()
             .relative()
             .flex_1()
@@ -1968,7 +1932,6 @@ impl Render for Feed {
             .font_family(theme::sans())
             .flex()
             .flex_col()
-            .children(type_bar)
             // Relay status line — the shell header carries the title now, so
             // this only speaks when there's something to say (loading; the
             // errors have their own strip below, §4.3).
@@ -2158,7 +2121,7 @@ impl Render for Feed {
                     }),
             )
             .when(show_top_pill, |d| {
-                d.child(super::top_pill::pill("profile-posts-top", move |_, cx| {
+                d.child(super::top_pill::pill("feed-top", move |_, cx| {
                     top_handle.update(cx, |feed, cx| {
                         feed.scroll_top();
                         cx.notify();
@@ -2748,8 +2711,7 @@ mod browse_tests {
         // Saved by every release before Browse.
         assert_eq!(Browse::from_key("articles"), Some(Browse::Articles));
         assert_eq!(Browse::from_key("from-a-later-release"), None);
-        // The Browse menu has no Notes page; the type filter does.
-        assert!(!Browse::ALL.contains(&Browse::Notes));
+        // Android's order, after All.
         assert_eq!(Browse::TYPES[0], Browse::Notes);
     }
 }

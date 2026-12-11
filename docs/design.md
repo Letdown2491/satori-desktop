@@ -23,7 +23,7 @@ Desktop and Android release in pairs until both apps look, feel and work much th
 | Ready for 1.0 | 0.26 | 1.15.0 |
 | Release candidate | 1.0 | Decided later |
 
-**Shared:** everything both apps have works and reads the same. **Platform-only, on purpose:** Android's direct messages, group chats, several accounts, anonymous mode, Tor, live streams and proof of work mining (D126, D138, D149); desktop's columns (D131), and Browse until #95 decides whether Android gets it.
+**Shared:** everything both apps have works and reads the same. **Platform-only, on purpose:** Android's direct messages, group chats, several accounts, anonymous mode, Tor, live streams and proof of work mining (D126, D138, D149); desktop's columns (D131), and desktop's round back-to-top button (D161).
 
 ## Colors
 
@@ -123,10 +123,10 @@ Feeds show a long post up to about 12 lines, then fade into a "Show more" button
 
 ## Home
 
-Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set or a relay) with a source picker, and its **type** (All, Notes, Articles, Photos, Videos, Polls) with a filter. The types are desktop's Browse pages, so on desktop the filter and Browse lead to the same feeds, and #95 decides whether Browse stays.
+Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set or a relay) and its **type** (All, Notes, Articles, Photos, Videos, Polls) in a header at the top of the feed: the type's icon with a menu, then the source's name with a menu. The type menu is greyed out on relays, which can't be filtered yet. The header sits at the top because a sidebar has no room for long names like a list's or a relay's (D161).
 
 - **Android:** the header holds your avatar (D143), the type filter, the source picker and the network count.
-- **Desktop:** the source picker's button is in the sidebar, at the top above Home, showing the current source's name. The type filter sits in the column's header. Every column has its own source and type. The picker and filter ship in 0.18 with Follows, relays and single hashtags (#129, D152, D160). Lists, Extended and hashtag sets follow with #95 in 0.23. Desktop's Polls type leaves out zap polls (kind 6969) until it can draw them; Android includes them.
+- **Desktop:** the header is centered above the feed. In columns mode it is each feed column's header, so every column has its own source and type. The source menu lists Follows, the hashtags and relays picked before, and fields for a new hashtag or relay. Switching back to a source or type returns to where you were. The type pages replace Browse, which left the sidebar in 0.18. The header ships in 0.18 with Follows, relays and single hashtags (#129, D160, D161). Lists, Extended and hashtag sets follow with #95 in 0.23. Desktop's Polls type leaves out zap polls (kind 6969) until it can draw them; Android includes them.
 
 ### New posts
 
@@ -134,7 +134,10 @@ New posts never move what the reader is looking at: they load above, and scrolli
 
 ### Back to top
 
-Threads, articles and profiles show Android's "Back to top" pill at the top center while the reader scrolls up and isn't at the top. Clicking it scrolls to the top and hides it. Only the reader's own scrolling shows it: a thread opening at a reply, earlier posts loading above it, or the window resizing never do. Feeds have no pill, since the new posts pill sits there: re-tapping Android's Home tab, or clicking Home in desktop's sidebar while Home is showing, scrolls to the top, as clicking a column's header does. On desktop the Home key scrolls the open page to its top too. Desktop shipped this in 0.18 (#101, D158).
+Each app does this its own way, on purpose (D161).
+
+- **Android:** threads, articles and profiles show a "Back to top" pill at the top center while the reader scrolls up and isn't at the top. Clicking it scrolls to the top and hides it. Re-tapping the Home tab scrolls the feed to the top.
+- **Desktop:** every feed, thread, article, profile and notifications page has a round button with an up arrow at the bottom right, shown once the reader is a few posts down. Clicking it scrolls to the top. A fixed corner is easier to reach with a mouse, and scrolling up with a wheel doesn't mean "take me back" the way a flick does. It never meets the new posts pill, which sits at the top. Clicking Home while Home is showing, or the Home key, also scrolls to the top (#101, D158, D161).
 
 ## Navigation
 
@@ -144,20 +147,19 @@ Where both apps have an item, it has the same name, icon and place in the order.
 
 | Item | Desktop | Android |
 |---|---|---|
-| Source picker | Sidebar, top (0.18, #129) | Home header |
+| Source and type | Feed header (0.18, #129) | Home header |
 | Home | Sidebar | Tab 1 |
 | Search | Sidebar | Tab 2 |
 | New post | Sidebar, bottom, vermilion | Tab 3, vermilion |
 | Notifications | Sidebar | Tab 4 |
 | Messages | Not in desktop (D138) | Tab 5 |
-| Browse (Articles, Photos, Videos, Polls) | Sidebar (hidden in columns mode, D131) | Not in Android yet; #95 decides whether it comes |
 | Your menu (your avatar) | Sidebar, top | Home header, left, in place of the side menu button |
 | Profile, Bookmarks, Lists, Drafts, Wallet, Relays, Settings | Your menu | Your menu |
 | Switch account | Not in desktop (D138) | Your menu |
 
 Desktop's settings sections follow the side menu's groups and names: **Account** (profile, keys, signer), **Feed** (content, filters, muted), **Relays**, **Wallet**, **Appearance** (theme, text), **Privacy**, **About**. Each app leaves out the groups it has no features for.
 
-**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Sign out. Android's other settings moved to a Settings screen grouped as above. The source picker in desktop's sidebar comes in 0.18 (D152).
+**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Sign out. Android's other settings moved to a Settings screen grouped as above. In 0.18 desktop's feed header takes over from Browse, which leaves the sidebar (D161).
 
 ## Threads
 

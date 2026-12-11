@@ -13,8 +13,8 @@ use std::{
 };
 
 use gpui::{
-    Context, Entity, EventEmitter, ListAlignment, ListOffset, ListState, Render, SharedString,
-    Window, div, list, prelude::*, px, rgb,
+    Context, Entity, EventEmitter, ListAlignment, ListState, Render, SharedString, Window, div,
+    list, prelude::*, px, rgb,
 };
 use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, Profile};
@@ -71,9 +71,8 @@ pub struct WireView {
     /// The quiet status whisper (the failure voice).
     status: String,
     list: ListState,
-    /// The type filter shows, greyed out (#129): relay feeds can't be
-    /// filtered yet.
-    type_bar: bool,
+    /// The round back-to-top button (#101, D161).
+    top_pill: super::top_pill::TopPill,
     /// The render snapshot rebuilds on the next render after this.
     snap_dirty: bool,
     snap: Option<WireSnap>,
@@ -103,25 +102,26 @@ impl WireView {
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             snap_dirty: true,
             snap: None,
-            type_bar: false,
+            top_pill: Default::default(),
         };
         view.pump(cx);
+        let this = cx.entity().downgrade();
+        view.list
+            .set_scroll_handler(move |ev: &gpui::ListScrollEvent, _w, cx| {
+                let _ = this.update(cx, |w, cx| {
+                    if w.top_pill.scrolled(ev.visible_range.start) {
+                        cx.notify();
+                    }
+                });
+            });
         // The wallet broadcast (D20): the rows' bolts follow every zap.
         engagement::pump_wallet(&view.core, &cx.entity(), cx);
         view
     }
 
-    /// Show the greyed type filter (#129): a relay home feed or column.
-    pub(crate) fn set_type_bar(&mut self, on: bool) {
-        self.type_bar = on;
-    }
-
     /// Back to the top (a column header click).
     pub fn scroll_top(&mut self) {
-        self.list.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.),
-        });
+        self.top_pill.jump_to_top(&self.list);
     }
 
     fn pump(&mut self, cx: &mut Context<Self>) {
@@ -436,11 +436,11 @@ impl Render for WireView {
         let host = self.relay.clone();
         let reduced_motion = actions::reduced_motion(cx);
         let core = self.core.clone();
-        let type_bar = self
-            .type_bar
-            .then(|| super::type_strip::strip("wire", None, None));
+        let show_top = self.top_pill.observe(&self.list);
+        let top_handle = handle.clone();
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -449,7 +449,6 @@ impl Render for WireView {
             .font_family(theme::sans())
             .flex()
             .flex_col()
-            .children(type_bar)
             .child(
                 div()
                     .flex_1()
@@ -520,5 +519,13 @@ impl Render for WireView {
                         .into_any_element()
                     }),
             )
+            .when(show_top, |d| {
+                d.child(super::top_pill::pill("wire-top", move |_, cx| {
+                    top_handle.update(cx, |w, cx| {
+                        w.scroll_top();
+                        cx.notify();
+                    });
+                }))
+            })
     }
 }

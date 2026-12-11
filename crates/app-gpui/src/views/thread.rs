@@ -230,8 +230,9 @@ impl ThreadView {
         view.list
             .set_scroll_handler(move |ev: &ListScrollEvent, _w, cx| {
                 let _ = this.update(cx, |n, cx| {
-                    // The reader scrolled: the pill decides at render.
-                    n.top_pill.wheel();
+                    if n.top_pill.scrolled(ev.visible_range.start) {
+                        cx.notify();
+                    }
                     // Only a real window move runs the sweep: the list
                     // emits scroll events on row patches too, and the
                     // sweep per tick (fetch + LRU rotation + repin) was

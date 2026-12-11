@@ -297,39 +297,26 @@ fn the_post_being_read_can_be_edited_under_the_reader(cx: &mut TestAppContext) {
     assert_eq!(h.top(), (110, 5.), "same row, same offset, new version");
 }
 
-// --- back to top (#101): the pill follows the reader's own scrolling.
+// --- back to top (#101, D161): the round button shows a few rows down.
 
 #[gpui::test]
-fn the_back_to_top_pill_follows_the_readers_scrolling(cx: &mut TestAppContext) {
+fn the_back_to_top_button_shows_a_few_rows_down(cx: &mut TestAppContext) {
     use crate::views::top_pill::TopPill;
     let mut h = Harness::new(cx, thread(0., 400., 100..120), 300.);
-    let mut pill = TopPill::default();
-    // A thread opens at the reply, with earlier posts above it: no pill.
-    h.scroll_to(1, 0.);
-    assert!(!pill.observe(&h.state));
-    // Earlier posts land above the reader: still none.
-    h.resize(0, 500.);
-    assert!(!pill.observe(&h.state));
-    // The reader scrolls down, then up.
-    h.scroll_by(300.);
-    pill.wheel();
-    assert!(!pill.observe(&h.state));
+    let mut button = TopPill::default();
+    assert!(!button.observe(&h.state));
+    // A row or two down: not yet.
+    h.scroll_to(2, 0.);
+    assert!(!button.observe(&h.state));
+    // A few rows down, however the reader got there.
+    h.scroll_to(6, 0.);
+    assert!(button.observe(&h.state));
     h.scroll_by(-100.);
-    pill.wheel();
-    assert!(pill.observe(&h.state));
-    // A row growing under the reader leaves it as it was.
-    h.resize(5, 90.);
-    assert!(pill.observe(&h.state));
-    // Scrolling down hides it, and so does the top.
-    h.scroll_by(50.);
-    pill.wheel();
-    assert!(!pill.observe(&h.state));
-    h.scroll_by(-50.);
-    pill.wheel();
-    assert!(pill.observe(&h.state));
-    pill.jump_to_top(&h.state);
+    assert!(button.observe(&h.state));
+    // Clicking it goes to the top and hides it.
+    button.jump_to_top(&h.state);
     h.draw();
-    assert!(!pill.observe(&h.state));
+    assert!(!button.observe(&h.state));
     assert_eq!(h.top(), (0, 0.));
 }
 
