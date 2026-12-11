@@ -443,6 +443,14 @@ impl Pool {
         self.reads.lock().is_empty()
     }
 
+    /// Close every relay connection and open them again, so each is dialed
+    /// the current way (a privacy mode change, `tor.rs`). Subscriptions
+    /// carry over: each relay sends them again when it reconnects.
+    pub async fn redial(&self) {
+        self.client.disconnect().await;
+        self.client.connect().await;
+    }
+
     pub async fn connect_reads(&self, read_relays: Vec<String>) -> Result<(), SdkError> {
         self.set_reads(&read_relays).await;
         self.client.connect().await;

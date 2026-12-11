@@ -3205,6 +3205,23 @@ mod tests {
     /// newer → local stands; stamp older → remote applies; no stamp
     /// (fresh install / restore) → remote applies.
     #[test]
+    fn the_privacy_mode_is_saved_beside_the_other_prefs() {
+        let _env = crate::test_env::EnvGuard::new("privacy-mode");
+        let path = crate::config::state_file(crate::config::files::PREFS);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"undo_seconds": 7}"#).unwrap();
+        let now = 1_900_000_000;
+        write_prefs_overlay(&[("privacy_mode".into(), serde_json::json!("strict"), now)]);
+        assert_eq!(
+            crate::privacy::privacy_mode(),
+            crate::privacy::PrivacyMode::Strict
+        );
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["undo_seconds"], 7, "the other prefs stay");
+    }
+
+    #[test]
     fn prefs_overlay_defers_to_a_newer_local_edit() {
         let env = crate::test_env::EnvGuard::new("prefs-overlay");
         let _ = env;

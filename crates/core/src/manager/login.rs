@@ -650,6 +650,23 @@ impl Core {
 
     /// Live undo-window update (settings): active state + prefs.json,
     /// then NIP-78 sync of both undo keys (Phase 2 §4.1).
+    /// Save the privacy mode (`privacy.rs`) and redial the relays, so the
+    /// open connections follow it too, not only new ones.
+    pub fn set_privacy_mode(self: &Arc<Self>, mode: crate::privacy::PrivacyMode) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let Ok(value) = serde_json::to_value(mode) else {
+            return;
+        };
+        write_prefs_overlay(&[("privacy_mode".to_string(), value, now)]);
+        let pool = self.pool.lock().clone();
+        if let Some(pool) = pool {
+            self.rt.spawn(async move { pool.redial().await });
+        }
+    }
+
     pub fn set_undo(self: &Arc<Self>, enabled: bool, seconds: u32) {
         {
             let mut a = self.active.lock();
