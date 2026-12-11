@@ -161,7 +161,7 @@ enum ColumnKind {
 }
 
 /// Where a home feed's posts come from (#129, docs/design.md Home): the
-/// source picker's choices in 0.18. Lists, Extended and hashtag sets
+/// source menu's choices in 0.18. Lists, Extended and hashtag sets
 /// follow with #95.
 #[derive(Clone, PartialEq, Debug)]
 enum Source {
@@ -171,7 +171,7 @@ enum Source {
 }
 
 impl Source {
-    /// The picker's name for it: a relay by its host.
+    /// Its name in a feed's title and the source menu: a relay by its host.
     fn label(&self) -> String {
         match self {
             Source::Follows => "Follows".into(),
@@ -241,7 +241,7 @@ const TABS_AS_ICONS_BELOW: f32 = 440.0;
 /// back returns the reader where they were (#129).
 const STASH_CAP: usize = 4;
 
-/// Hashtags and relays the picker remembers.
+/// Hashtags and relays the source menu remembers.
 const RECENT_CAP: usize = 6;
 
 impl ColumnKind {
@@ -925,7 +925,7 @@ impl Shell {
         cx.emit(ShellEvent::SignedOut);
     }
 
-    /// Close the sidebar's menus (only one is ever open) and disarm the
+    /// Close the open menus (your menu, a feed's source menu) and disarm the
     /// me menu's sign-out row (D101): every
     /// close path goes through here, so a menu reopened after a
     /// near-miss never presents an armed "Really sign out?".
@@ -1275,9 +1275,29 @@ impl Shell {
         if let Some(pref) = source.pref() {
             crate::prefs::push_recent_source(pref, RECENT_CAP);
         }
-        let ty = self.choice_for(target).and_then(|(_, ty)| ty);
+        let ty = self.last_type(target);
         self.swap(target, ColumnKind::of_choice(&source, ty), cx);
         cx.notify();
+    }
+
+    /// The type a new source starts on: the feed's own, or, on a relay
+    /// (which has none), the type it had before the relay. Otherwise
+    /// Follows · Articles, then a relay, then Follows lands on All.
+    fn last_type(&self, target: MenuFor) -> Option<Browse> {
+        let (source, ty) = self.choice_for(target)?;
+        if !matches!(source, Source::Relay(_)) {
+            return ty;
+        }
+        let stash = match target {
+            MenuFor::Home => &self.home_stash,
+            MenuFor::Column(i) => &self.columns.get(i)?.stash,
+        };
+        stash
+            .iter()
+            .rev()
+            .filter_map(|(kind, _)| kind.choice())
+            .find(|(source, _)| !matches!(source, Source::Relay(_)))
+            .and_then(|(_, ty)| ty)
     }
 
     fn swap(&mut self, target: MenuFor, kind: ColumnKind, cx: &mut Context<Self>) {
@@ -2750,7 +2770,7 @@ impl Render for Shell {
                         shell.feed_nav(-1, cx);
                     }
                     // Home: the open page back to its top, the keyboard's
-                    // way to the "Back to top" pill (#101).
+                    // way to the round back-to-top button (#101).
                     if ev.keystroke.key == "home" {
                         shell.pane_to_top(cx);
                         cx.notify();
@@ -4208,7 +4228,7 @@ mod source_tests {
     }
 
     #[test]
-    fn the_picker_names_a_relay_by_its_host() {
+    fn a_source_names_a_relay_by_its_host() {
         assert_eq!(
             Source::Relay("wss://relay.example.com/".into()).label(),
             "relay.example.com"

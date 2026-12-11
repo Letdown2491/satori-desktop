@@ -64,7 +64,7 @@ pub struct ProfileView {
     /// exact rows (avatar, media, the reaction row) scoped to this author.
     /// The profile owns the header + strips; the list itself is the child's.
     notes_feed: Entity<Feed>,
-    /// The photo and video tabs' "Back to top" pill (#101); the posts
+    /// The photo and video tabs' round back-to-top button (#101); the posts
     /// tab's is the child feed's.
     top_pill: super::top_pill::TopPill,
     /// Endless scroll for the media strips (the feed's pattern): a page in
@@ -259,7 +259,7 @@ impl ProfileView {
         media::repin(cx.entity_id(), painted, cx);
     }
 
-    /// Back to the top of the open tab (the pill, the Home key). The
+    /// Back to the top of the open tab (the round button, the Home key). The
     /// posts list is the child feed's.
     pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
         match self.tab {

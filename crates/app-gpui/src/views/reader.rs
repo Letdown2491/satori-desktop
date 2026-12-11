@@ -23,7 +23,7 @@ use crate::{markdown, media, theme};
 
 pub struct ArticleView {
     core: Arc<Core>,
-    /// The "Back to top" pill (#101).
+    /// The round back-to-top button (#101, D161).
     top_pill: super::top_pill::TopPill,
     ev: Event,
     data: article::ArticleData,
@@ -895,7 +895,7 @@ impl Render for ArticleView {
 }
 
 impl ArticleView {
-    /// Back to the title (#101): the pill, or the Home key.
+    /// Back to the title (#101): the round button, or the Home key.
     pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
         self.top_pill.jump_to_top(&self.list);
         cx.notify();

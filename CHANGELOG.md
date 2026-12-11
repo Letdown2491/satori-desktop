@@ -14,7 +14,7 @@ Choose what your feed shows, as on Android. The feed's title is where its posts 
 
 Back to top everywhere. The round button at the bottom right, which feeds already had, now shows on threads, articles, profiles and relay columns too, once you're a few posts down. The Home key scrolls any page to the top.
 
-Fixes: the row under the pointer in the + menu went blank. A new column is briefly highlighted, so you can see where the row scrolled to. Removing a column to the left of the focused one moved the focus to the next column over. An edited article could show twice, once as it was and once as it is now. Satori now shows each article, and anything else its author can edit, once, as its newest version, in the place the first one held. A repost of an edited article shows it as it is now.
+Fixes: a repost could show a note its named author never wrote. Satori now checks the reposted note's signature and shows nothing if it doesn't match. The row under the pointer in the + menu went blank. A new column is briefly highlighted, so you can see where the row scrolled to. Removing a column to the left of the focused one moved the focus to the next column over. An edited article could show twice, once as it was and once as it is now. Satori now shows each article, and anything else its author can edit, once, as its newest version, in the place the first one held. A repost of an edited article shows it as it is now.
 
 ## 0.17.1 - 2026-12-10
 

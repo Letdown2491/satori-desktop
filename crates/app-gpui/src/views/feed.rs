@@ -239,8 +239,7 @@ pub struct Feed {
     /// while the reader idles at the end cap can chain the next one (the
     /// scroll handler only fires on wheel ticks, which stop at the cap).
     last_visible_end: usize,
-    /// The "Back to top" pill (#101), on a profile's posts only: feeds
-    /// have the new posts pill there instead (D152).
+    /// The round back-to-top button (#101, D161), on every feed.
     top_pill: super::top_pill::TopPill,
     /// The reader scrolled since the last render: only their own scroll
     /// to the top shows the new posts (D164).
@@ -333,7 +332,7 @@ impl Feed {
         Self::with_mode(core, FeedMode::Hashtag(tag, None), cx)
     }
 
-    /// A hashtag feed of one type (#129): the home source picker's.
+    /// A hashtag feed of one type (#129): a feed whose title is a hashtag.
     pub(crate) fn hashtag_of(
         core: Arc<Core>,
         tag: String,
@@ -572,7 +571,8 @@ impl Feed {
         self.notes.len() + 1
     }
 
-    /// Back to the top (Home re-clicked, a column header, the pills):
+    /// Back to the top (Home re-clicked, a column header, the new posts
+    /// pill, the round button):
     /// home is item zero. The remembered scroll end resets too, or the next
     /// landing page would chain a prefetch for a reader sitting at the top.
     pub fn scroll_top(&mut self) {
@@ -975,9 +975,8 @@ impl Feed {
 
     /// Tell the list about the rows a load added (#94), keeping the reader
     /// on the same post: GPUI moves its anchor along with rows spliced in
-    /// above it. At the very top the anchor is the row number, so new
-    /// posts show at once; anywhere else they wait above and the pill
-    /// counts them. The j/k cursor and the visible range move with them.
+    /// above it. New posts wait above and the pill counts them, at the
+    /// very top too (D164), unless the reader just asked for the top. The j/k cursor and the visible range move with them.
     fn insert_rows(&mut self, shown: &HashSet<EventId>) {
         let ids: Vec<EventId> = self.notes.iter().map(|n| n.id).collect();
         let runs = insert_runs(shown, &ids);
@@ -1002,10 +1001,7 @@ impl Feed {
         // the pill counts them. GPUI keeps a scrolled reader on their
         // post, but at a fresh top (no anchor yet) row 0 stays row 0 and
         // the new rows would show, so keep the reader on their post.
-        let revealing = self
-            .reveal_until
-            .is_some_and(|until| std::time::Instant::now() < until);
-        if at_top && revealing {
+        if at_top && self.revealing() {
             // The reader asked for the newest: show what that ask brought.
             self.list.scroll_to(ListOffset {
                 item_ix: 0,
@@ -1023,6 +1019,13 @@ impl Feed {
             self.cursor += above;
             self.last_visible_end += above;
         }
+    }
+
+    /// The reader just asked for the top (the pill, Home, the round
+    /// button, a column header): see `reveal_until`.
+    fn revealing(&self) -> bool {
+        self.reveal_until
+            .is_some_and(|until| std::time::Instant::now() < until)
     }
 
     /// The reader is at the very top of the timeline.
@@ -1933,8 +1936,11 @@ impl Render for Feed {
         // Scrolling to the top shows the new posts and clears the count
         // (#94). Only the reader's own scroll: sitting at the top while
         // posts arrive keeps them behind the pill (D164).
+        // Asking for the top (the round button, Home, a column header)
+        // counts as getting there too, or the pill would keep counting
+        // posts already on screen.
         let wheeled = std::mem::take(&mut self.wheeled);
-        if wheeled && self.at_top() {
+        if (wheeled || self.revealing()) && self.at_top() {
             self.new_above = 0;
             if self.held_restart.is_some() {
                 cx.defer_in(_window, |feed, _, cx| feed.show_newest(cx));

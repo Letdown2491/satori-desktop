@@ -28,7 +28,7 @@ const FIRST_REPLY: usize = 2;
 
 pub struct ThreadView {
     core: Arc<Core>,
-    /// The "Back to top" pill (#101).
+    /// The round back-to-top button (#101, D161).
     pub(crate) top_pill: super::top_pill::TopPill,
     anchor: Option<Event>,
     /// Replies flattened pre-order with their NIP-10 depth (nest_replies).
@@ -1338,7 +1338,7 @@ impl Render for ThreadView {
 }
 
 impl ThreadView {
-    /// Back to the first post Satori could load (#101): the pill, or the
+    /// Back to the first post Satori could load (#101): the round button, or the
     /// Home key.
     pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
         self.top_pill.jump_to_top(&self.list);
