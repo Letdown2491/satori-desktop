@@ -27,8 +27,9 @@
 //! addresses — and that is where the guard sits. A cap here would
 //! sever subscriptions mid-session for no security gain.
 //!
-//! TODO(port): tor.rs — the M5 transport replaces this server's
-//! direct-dial step with the tor SOCKS port; the screening stays.
+//! Under Tor (`tor.rs`, #135) the connect step goes through the Tor SOCKS
+//! proxy instead, on the host's own circuit; the direct path, including
+//! balanced mode's fallback, keeps the screen.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -113,23 +114,15 @@ async fn serve_conn(stream: tokio::net::TcpStream) {
             return;
         }
     };
-    // THE GUARD. Every refusal path replies 0x02 (not allowed by
-    // ruleset) and hangs up.
-    let dial = match screen(&target).await {
-        Ok(addr) => addr,
-        Err(_) => {
-            let _ = wr.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    let outbound = match dial(&target).await {
+        Ok(s) => s,
+        Err(refusal) => {
+            // 0x02: not allowed by ruleset; 0x05: connection refused.
+            let code = if refusal == Refusal::NotAllowed { 2 } else { 5 };
+            let _ = wr.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             return;
         }
     };
-    let outbound =
-        match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(dial)).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                let _ = wr.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                return;
-            }
-        };
     // Success: BND.ADDR/PORT are advisory — zeros are fine.
     if wr.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_err() {
         return;
@@ -144,10 +137,138 @@ async fn serve_conn(stream: tokio::net::TcpStream) {
     drop(ord);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    NotAllowed,
+    Unreachable,
+}
+
+/// Open the connection the way the Tor transport routes it (`tor.rs`):
+/// through Tor, on the host's own circuit, or directly. Balanced mode gives
+/// Tor [`crate::tor::BALANCED_TRY`] before going direct; strict and
+/// `.onion` never go direct.
+async fn dial(target: &Target) -> Result<tokio::net::TcpStream, Refusal> {
+    let (host, port) = match target {
+        Target::Ip(ip, port) => (ip.to_string(), *port),
+        Target::Domain(name, port) => (name.trim_end_matches('.').to_string(), *port),
+    };
+    let via_tor = |budget| async move {
+        tokio::time::timeout(budget, crate::tor::connect(&host, port))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    };
+    match crate::tor::route(&target.host()) {
+        crate::tor::Route::Refuse => Err(Refusal::NotAllowed),
+        crate::tor::Route::Tor => via_tor(crate::tor::TOR_CONNECT)
+            .await
+            .ok_or(Refusal::Unreachable),
+        crate::tor::Route::TorThenDirect => match via_tor(crate::tor::BALANCED_TRY).await {
+            Some(s) => Ok(s),
+            None => direct(target).await,
+        },
+        crate::tor::Route::Direct => direct(target).await,
+    }
+}
+
+/// A direct connection. THE GUARD: anything but the user's own relays is
+/// screened to public addresses first.
+async fn direct(target: &Target) -> Result<tokio::net::TcpStream, Refusal> {
+    let connect = |addr| async move {
+        match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => Ok(s),
+            _ => Err(Refusal::Unreachable),
+        }
+    };
+    // The user's own relays reach this path only through Tor's balanced
+    // fallback (otherwise they dial directly, outside this server); they
+    // keep their exemption from the screen.
+    if let Target::Domain(name, port) = target
+        && crate::net_guard::user_chosen_host(name)
+    {
+        let addr = tokio::net::lookup_host((name.trim_end_matches('.'), *port))
+            .await
+            .ok()
+            .and_then(|mut a| a.next())
+            .ok_or(Refusal::Unreachable)?;
+        return connect(addr).await;
+    }
+    if let Target::Ip(ip, port) = target
+        && crate::net_guard::user_chosen_host(&ip.to_string())
+    {
+        return connect(SocketAddr::new(*ip, *port)).await;
+    }
+    let addr = screen(target).await.map_err(|_| Refusal::NotAllowed)?;
+    connect(addr).await
+}
+
+/// The transport for server fetches under Tor (`tor.rs`): one screening
+/// server for the whole process, on its own thread, so HTTP clients can
+/// proxy through it whether or not a relay pool is open. `None` if
+/// loopback won't bind, and then nothing that needs Tor is fetched.
+pub fn shared() -> Option<SocketAddr> {
+    static SHARED: std::sync::OnceLock<Option<SocketAddr>> = std::sync::OnceLock::new();
+    *SHARED.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("satori-transport".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                rt.block_on(async move {
+                    match spawn().await {
+                        Ok(server) => {
+                            let _ = tx.send(Some(server.addr()));
+                            // Serve for the life of the process.
+                            std::future::pending::<()>().await;
+                            drop(server);
+                        }
+                        Err(_) => {
+                            let _ = tx.send(None);
+                        }
+                    }
+                });
+            })
+            .ok()?;
+        rx.recv().ok().flatten()
+    })
+}
+
+/// An HTTP client's proxy, for `reqwest::Proxy::custom`: the shared
+/// transport when the URL's host goes through Tor (Tor resolves the name),
+/// nothing when it connects directly (the client's own guarded resolver).
+pub fn http_proxy(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?;
+    if crate::tor::route(host) == crate::tor::Route::Direct {
+        return None;
+    }
+    // Without the transport a Tor-routed fetch must not go direct: point
+    // it at a closed port so it fails.
+    Some(match shared() {
+        Some(addr) => format!("socks5h://{addr}"),
+        None => "socks5h://127.0.0.1:9".into(),
+    })
+}
+
 #[derive(Debug)]
 pub(crate) enum Target {
     Ip(IpAddr, u16),
     Domain(String, u16),
+}
+
+impl Target {
+    fn host(&self) -> String {
+        match self {
+            Target::Ip(ip, _) => ip.to_string(),
+            Target::Domain(name, _) => name.trim_end_matches('.').to_string(),
+        }
+    }
 }
 
 async fn read_target(rd: &mut tokio::net::tcp::OwnedReadHalf, atyp: u8) -> Option<Target> {
@@ -287,5 +408,147 @@ mod tests {
         c.read_exact(&mut verdict).await.unwrap();
         assert_eq!(verdict[1], 7, "command refusal, got {}", verdict[1]);
         drop(c);
+    }
+
+    /// Plays Tor: a SOCKS5 proxy that takes username auth, records who
+    /// asked for what, and connects the stream to `forward_to`.
+    async fn fake_tor(
+        forward_to: SocketAddr,
+    ) -> (
+        SocketAddr,
+        std::sync::Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+    ) {
+        let asked = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&asked);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = std::sync::Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut b = [0u8; 2];
+                    s.read_exact(&mut b).await.unwrap();
+                    let mut m = vec![0u8; b[1] as usize];
+                    s.read_exact(&mut m).await.unwrap();
+                    assert!(m.contains(&2), "asks with a username");
+                    s.write_all(&[5, 2]).await.unwrap();
+                    let mut v = [0u8; 2];
+                    s.read_exact(&mut v).await.unwrap();
+                    let mut user = vec![0u8; v[1] as usize];
+                    s.read_exact(&mut user).await.unwrap();
+                    let mut pl = [0u8; 1];
+                    s.read_exact(&mut pl).await.unwrap();
+                    let mut pass = vec![0u8; pl[0] as usize];
+                    s.read_exact(&mut pass).await.unwrap();
+                    s.write_all(&[1, 0]).await.unwrap();
+                    let mut head = [0u8; 4];
+                    s.read_exact(&mut head).await.unwrap();
+                    assert_eq!(head[3], 3, "Tor gets the name, not an address");
+                    let mut len = [0u8; 1];
+                    s.read_exact(&mut len).await.unwrap();
+                    let mut name = vec![0u8; len[0] as usize];
+                    s.read_exact(&mut name).await.unwrap();
+                    let mut port = [0u8; 2];
+                    s.read_exact(&mut port).await.unwrap();
+                    log.lock().push((
+                        String::from_utf8(user).unwrap(),
+                        String::from_utf8(name).unwrap(),
+                    ));
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    let mut out = tokio::net::TcpStream::connect(forward_to).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut s, &mut out).await;
+                });
+            }
+        });
+        (addr, asked)
+    }
+
+    /// The Tor setup and modes are process-wide in tests too: one test
+    /// changes them at a time.
+    static TOR_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn under_tor_a_connection_takes_its_hosts_own_circuit() {
+        let _one = TOR_TESTS.lock().await;
+        // The far end: says hello to whoever connects.
+        let far = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let far_addr = far.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = far.accept().await {
+                let _ = s.write_all(b"hello over tor").await;
+            }
+        });
+        let (tor_addr, asked) = fake_tor(far_addr).await;
+        let proxy: &'static str = Box::leak(tor_addr.to_string().into_boxed_str());
+        *crate::tor::TEST_SETUP.lock() = Some((Some(proxy), crate::privacy::PrivacyMode::Strict));
+
+        for host in ["relay.example", "media.example", "abcdef.onion"] {
+            let mut s = dial(&Target::Domain(host.into(), 443))
+                .await
+                .expect("through Tor");
+            let mut got = vec![0u8; 14];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hello over tor");
+        }
+        let asked = asked.lock().clone();
+        assert_eq!(
+            asked,
+            vec![
+                ("h-relay.example".to_string(), "relay.example".to_string()),
+                ("h-media.example".to_string(), "media.example".to_string()),
+                ("h-abcdef.onion".to_string(), "abcdef.onion".to_string()),
+            ],
+            "each host on its own circuit, named for Tor to resolve"
+        );
+        *crate::tor::TEST_SETUP.lock() = None;
+    }
+
+    #[tokio::test]
+    async fn strict_never_goes_direct_and_onion_needs_tor() {
+        let _one = TOR_TESTS.lock().await;
+        use crate::privacy::PrivacyMode::*;
+        // Tor is set up but down: strict refuses rather than going direct.
+        *crate::tor::TEST_SETUP.lock() = Some((Some("127.0.0.1:9"), Strict));
+        assert_eq!(
+            dial(&Target::Domain("relay.example".into(), 443))
+                .await
+                .err(),
+            Some(Refusal::Unreachable)
+        );
+        // No Tor at all: an .onion can't be reached, and isn't tried.
+        *crate::tor::TEST_SETUP.lock() = Some((None, Off));
+        assert_eq!(
+            dial(&Target::Domain("abcdef.onion".into(), 80)).await.err(),
+            Some(Refusal::NotAllowed)
+        );
+        *crate::tor::TEST_SETUP.lock() = None;
+    }
+
+    #[tokio::test]
+    async fn http_fetches_use_the_transport_only_under_tor() {
+        let _one = TOR_TESTS.lock().await;
+        let url = |u: &str| url::Url::parse(u).unwrap();
+        *crate::tor::TEST_SETUP.lock() =
+            Some((Some("127.0.0.1:9050"), crate::privacy::PrivacyMode::Off));
+        assert_eq!(http_proxy(&url("https://image.example/a.png")), None);
+        assert!(
+            http_proxy(&url("http://abcdef.onion/a.png"))
+                .is_some_and(|p| p.starts_with("socks5h://"))
+        );
+        *crate::tor::TEST_SETUP.lock() = Some((
+            Some("127.0.0.1:9050"),
+            crate::privacy::PrivacyMode::Balanced,
+        ));
+        assert!(http_proxy(&url("https://image.example/a.png")).is_some());
+        assert_eq!(
+            http_proxy(&url("http://192.168.1.4/a.png")),
+            None,
+            "your own network"
+        );
+        *crate::tor::TEST_SETUP.lock() = None;
     }
 }

@@ -22,8 +22,8 @@
 //! tile to the browser link, exactly like a dead URL. Nothing falls
 //! back to an unguarded playbin dial.
 //!
-//! TODO(port): tor.rs — the origin fetch already rides media::client();
-//! when the Tor transport lands, this door tor-ifies for free.
+//! The origin fetch rides media::client(), so under Tor (tor.rs) it goes
+//! through the transport like every other server fetch.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};

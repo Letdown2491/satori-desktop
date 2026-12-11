@@ -415,6 +415,12 @@ pub fn disallow_direct_relay(host: &str) {
     write_ledger_file(&direct_hosts().read().clone());
 }
 
+/// Is this host one of the user's own relays (exempt from screening)? The
+/// host form of [`user_chosen_relay`], for the transport's direct path.
+pub fn user_chosen_host(host: &str) -> bool {
+    direct_hosts().read().contains(&normalize_host(host))
+}
+
 /// Does this relay URL belong to the user-chosen set (direct dial)?
 /// Anything NOT in the set must ride the screening transport.
 pub fn user_chosen_relay(url: &str) -> bool {

@@ -352,9 +352,12 @@ impl Pool {
             .authenticator(PoolAuthenticator(identity.clone()))
             .proxy(Proxy::custom(move |url| {
                 // User-entered relays dial direct (the exemption is BY
-                // NAME and remote data can never join it — net_guard);
-                // everything else rides the screening transport.
-                if crate::net_guard::user_chosen_relay(url.as_str()) {
+                // NAME and remote data can never join it — net_guard),
+                // unless Tor carries them (tor.rs); everything else rides
+                // the screening transport, which also decides Tor.
+                if crate::net_guard::user_chosen_relay(url.as_str())
+                    && !crate::tor::through_transport(url.as_str())
+                {
                     None
                 } else {
                     Some(socks_addr)

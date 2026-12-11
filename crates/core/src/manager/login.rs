@@ -142,8 +142,13 @@ impl Core {
 
         let client_keys = Keys::generate();
         let connect = Arc::new(
-            NostrConnect::new(parsed, client_keys.clone(), LOGIN_TIMEOUT, None)
-                .map_err(|e| LoginError::Connect(e.to_string()))?,
+            NostrConnect::new(
+                parsed,
+                client_keys.clone(),
+                LOGIN_TIMEOUT,
+                Some(crate::tor::relay_options()),
+            )
+            .map_err(|e| LoginError::Connect(e.to_string()))?,
         );
         let relays: Vec<String> = connect.relays().iter().map(|r| r.to_string()).collect();
         crate::dlog!(
@@ -300,8 +305,13 @@ impl Core {
         let _ = tx.send(ConnectEvent::Uri(uri_str));
 
         let connect = Arc::new(
-            NostrConnect::new(uri, client_keys.clone(), LOGIN_TIMEOUT, None)
-                .map_err(|e| LoginError::Connect(e.to_string()))?,
+            NostrConnect::new(
+                uri,
+                client_keys.clone(),
+                LOGIN_TIMEOUT,
+                Some(crate::tor::relay_options()),
+            )
+            .map_err(|e| LoginError::Connect(e.to_string()))?,
         );
         crate::dlog!("nostrconnect: client built, awaiting signer…");
         self.retire_pending();
@@ -511,8 +521,13 @@ impl Core {
                 }
                 let parsed =
                     NostrConnectUri::parse(&uri).map_err(|e| LoginError::Resume(e.to_string()))?;
-                let connect = NostrConnect::new(parsed, client_keys, LOGIN_TIMEOUT, None)
-                    .map_err(|e| LoginError::Resume(e.to_string()))?;
+                let connect = NostrConnect::new(
+                    parsed,
+                    client_keys,
+                    LOGIN_TIMEOUT,
+                    Some(crate::tor::relay_options()),
+                )
+                .map_err(|e| LoginError::Resume(e.to_string()))?;
                 Ok(Signer::Bunker(Arc::new(connect)))
             }
             SessionMode::Local => {

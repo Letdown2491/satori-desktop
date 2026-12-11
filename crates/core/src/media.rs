@@ -20,7 +20,8 @@
 //! HEADER before any pixel allocation, so a 20MB compressed bomb never
 //! becomes 1.6GB of RGBA.
 //!
-//! TODO(port): remaining SSRF set — Tor transport, NIP-B7 healing (M2/M4).
+//! TODO(port): remaining SSRF set — NIP-B7 healing (M2/M4). The Tor
+//! transport is in (tor.rs): under Tor the client proxies through it.
 //! DNS-rebinding-safe resolution LANDED (issue #3 WS4): SafeResolver filters
 //! every connection's address list to global IPs (the guard moved from the
 //! URL string to the resolved addresses). Per-redirect re-validation
@@ -159,6 +160,9 @@ fn http() -> &'static reqwest::Client {
             // connection — first party, every redirect hop, every retry —
             // re-walks it, so a rebinding rotation between hops re-runs
             // the check.
+            // Under Tor (tor.rs) the transport carries the fetch and Tor
+            // resolves the name; otherwise the guarded resolver below does.
+            .proxy(reqwest::Proxy::custom(crate::socks::http_proxy))
             .dns_resolver(std::sync::Arc::new(SafeResolver))
             // F5 (four-lens review): reqwest's DEFAULT policy follows up to
             // ten redirects with no re-validation — a friendly CDN 302-ing

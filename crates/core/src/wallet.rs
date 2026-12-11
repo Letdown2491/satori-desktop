@@ -517,6 +517,7 @@ impl Wallet {
         let client = Arc::new(
             NostrWalletConnect::builder(parsed)
                 .timeout(PAY_TIMEOUT)
+                .relay(crate::tor::relay_options())
                 .build(),
         );
         match probe(&client).await {
@@ -588,6 +589,7 @@ impl Wallet {
         let client = Arc::new(
             NostrWalletConnect::builder(uri)
                 .timeout(PAY_TIMEOUT)
+                .relay(crate::tor::relay_options())
                 .build(),
         );
         match probe(&client).await {

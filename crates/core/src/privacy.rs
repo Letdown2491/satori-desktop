@@ -4,13 +4,10 @@
 //! `balanced` 5s Tor attempt, then fail-open direct
 //! `strict`   fail-closed: Tor-only, never leaks (doubled timeouts apply)
 //!
-//! HONESTY NOTE (audit security H3, Nov 2026): the Tor TRANSPORT is still
-//! the M5 stub — nothing here proxies sockets yet. Today the mode only
-//! gates what the UI does with media (strict keeps poster sniffs off and
-//! inline video out); every network path (relays, media fetches, NIP-05,
-//! LNURL) still connects DIRECTLY, and this module's "never leaks" claim
-//! is not yet true. The claims above describe the port's target behavior;
-//! wire the SOCKS5/Tor transport before trusting them.
+//! The modes take effect through the Tor transport (`tor.rs`, #135) when
+//! `TOR_SOCKS` names a Tor proxy: relays, the bunker and wallet relays and
+//! every server fetch follow them. Without a proxy they're inert except
+//! for what the UI keeps off in strict (poster sniffs, inline video).
 
 use serde::{Deserialize, Serialize};
 
