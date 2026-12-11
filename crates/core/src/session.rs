@@ -32,6 +32,10 @@ pub enum SessionMode {
     /// Opt-in local key (DESIGN.md D2). The secret lives in the secret store,
     /// keyed by `secrets::NSEC`.
     Local,
+    /// NIP-07 through the user's browser (satori-web, #132). Never saved:
+    /// it can't resume without the browser page that signs.
+    #[cfg(feature = "browser")]
+    Browser,
 }
 
 fn path() -> std::path::PathBuf {

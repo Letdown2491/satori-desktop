@@ -34,6 +34,44 @@ impl Core {
         rx
     }
 
+    /// Sign in with the user's browser extension (NIP-07, satori-web, #132).
+    /// The web app has already asked the extension for its public key and
+    /// built `signer` with it. Resolves on the returned channel: Approved
+    /// or Failed. The session is never saved (`SessionMode::Browser`).
+    #[cfg(feature = "browser")]
+    pub fn sign_in_browser(
+        self: &Arc<Self>,
+        signer: Arc<crate::browser_signer::BrowserSigner>,
+    ) -> ConnectRx {
+        let seq = self.login_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let this = Arc::clone(self);
+        self.rt.spawn(async move {
+            let pk = signer.public_key();
+            let session = Session {
+                pubkey: pk.to_string(),
+                mode: SessionMode::Browser,
+            };
+            let built = this
+                .build_active(&session, Some(Signer::Browser(signer)))
+                .await;
+            match built {
+                // A newer sign-in or a cancel took over meanwhile.
+                Ok(_) if this.login_seq.load(Ordering::SeqCst) != seq => {
+                    let _ = tx.send(ConnectEvent::Failed("sign-in was cancelled".into()));
+                }
+                Ok(active) => {
+                    *this.active.lock() = Some(active);
+                    let _ = tx.send(ConnectEvent::Approved(pk));
+                }
+                Err(e) => {
+                    let _ = tx.send(ConnectEvent::Failed(e.to_string()));
+                }
+            }
+        });
+        rx
+    }
+
     /// Abandon an in-flight bunker connect (best-effort shutdown).
     pub fn cancel_login(&self) {
         self.login_seq.fetch_add(1, Ordering::SeqCst);
@@ -462,6 +500,10 @@ impl Core {
                     .ok_or(LoginError::CredentialGone("local key"))?;
                 Ok(Signer::Local(signer::parse_local_secret(&secret)?))
             }
+            #[cfg(feature = "browser")]
+            SessionMode::Browser => Err(LoginError::Resume(
+                "a browser session can't resume without the browser".into(),
+            )),
         }
     }
 
