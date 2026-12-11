@@ -339,14 +339,11 @@ impl ColumnKind {
         }
     }
 
-    /// The fixed kinds, menu order — the add-column menu walks this and
-    /// offers the ones not already pinned (hashtag pins elsewhere).
-    const ALL: [ColumnKind; 7] = [
+    /// The + menu's kinds, in order (D163). A feed column can be added
+    /// any number of times, since each picks its own source and type in
+    /// its title; Notifications and Search once each.
+    const MENU: [ColumnKind; 3] = [
         ColumnKind::Feed,
-        ColumnKind::Browse(Browse::Articles),
-        ColumnKind::Browse(Browse::Photos),
-        ColumnKind::Browse(Browse::Videos),
-        ColumnKind::Browse(Browse::Polls),
         ColumnKind::Notifications,
         ColumnKind::Search,
     ];
@@ -3141,15 +3138,20 @@ impl Shell {
             .border_color(rgb(theme::hairline()))
             .bg(rgb(theme::washi()))
             .py(px(4.0));
-        for kind in ColumnKind::ALL {
-            if pinned.contains(&kind) {
+        for kind in ColumnKind::MENU {
+            if kind != ColumnKind::Feed && pinned.contains(&kind) {
                 continue;
             }
+            let label: SharedString = if kind == ColumnKind::Feed {
+                "New feed column".into()
+            } else {
+                kind.label()
+            };
             let kind = kind.clone();
             let menu_kind = kind.clone();
             card = card.child(
                 div()
-                    .id(SharedString::from(format!("col-add-{}", kind.label())))
+                    .id(SharedString::from(format!("col-add-{}", kind.key())))
                     .cursor_pointer()
                     .px(px(12.0))
                     .py(px(8.0))
@@ -3158,30 +3160,32 @@ impl Shell {
                     .gap_2()
                     .text_size(px(theme::T_UI))
                     .text_color(rgb(theme::ink()))
-                    .hover(|s| s.bg(rgb(theme::ink())))
+                    // A wash, as in every menu: an ink fill hid the ink
+                    // text of the row under the pointer.
+                    .hover(|s| s.bg(theme::hover_wash()))
                     .on_click(cx.listener(move |shell, _, _, cx| {
                         shell.add_menu = false;
                         shell.pin_column(menu_kind.clone(), cx);
                     }))
                     .child(kind.icon(theme::muted()))
-                    .child(kind.label()),
+                    .child(label),
             );
         }
-        // The kind expansion's input rows (owner call): a hashtag and a
-        // relay URL typed straight into the menu — no drill to visit
-        // first. The relay column is the live wire (v1): since-launch
-        // traffic from that one relay, no history.
+        // A new feed column with a hashtag or relay as its source, typed
+        // straight in (the title's source menu changes it later). The
+        // relay column is the live wire: since-launch traffic from that
+        // one relay, no history.
         let tag_input = self.tag_input.clone();
         let relay_input = self.relay_input.clone();
         card = card
             .child(Self::menu_input_row(
-                "Hashtag column",
+                "Hashtag",
                 tag_input,
                 "col-tag-field",
                 cx.listener(move |shell, _, _, cx| shell.add_tag_column(cx)),
             ))
             .child(Self::menu_input_row(
-                "Relay wire",
+                "Relay",
                 relay_input,
                 "col-relay-field",
                 cx.listener(move |shell, _, _, cx| shell.add_relay_column(cx)),
