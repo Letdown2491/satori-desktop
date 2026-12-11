@@ -114,7 +114,7 @@ async fn serve_conn(stream: tokio::net::TcpStream) {
             return;
         }
     };
-    let outbound = match dial(&target).await {
+    let (outbound, via_tor) = match dial(&target).await {
         Ok(s) => s,
         Err(refusal) => {
             // 0x02: not allowed by ruleset; 0x05: connection refused.
@@ -127,14 +127,73 @@ async fn serve_conn(stream: tokio::net::TcpStream) {
     if wr.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_err() {
         return;
     }
+    // Registered while it lives, so a privacy mode change can close it.
+    let (live, closed) = Live::register(target.host(), via_tor);
     let (mut ord, mut owr) = outbound.into_split();
     // tokio's split halves are unidirectional — no copy_bidirectional;
     // two opposing copies, joined.
     let up = tokio::io::copy(&mut rd, &mut owr);
     let down = tokio::io::copy(&mut ord, &mut wr);
-    let _ = tokio::join!(up, down);
+    tokio::select! {
+        _ = async { tokio::join!(up, down) } => {}
+        // Its route changed: hang up, and the client dials again the new way.
+        _ = closed => {}
+    }
+    drop(live);
     let _ = owr.shutdown().await;
     drop(ord);
+}
+
+/// The connections the transport carries, with the way each was dialed.
+static LIVE: parking_lot::Mutex<Vec<LiveConn>> = parking_lot::Mutex::new(Vec::new());
+static NEXT_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct LiveConn {
+    id: u64,
+    host: String,
+    via_tor: bool,
+    close: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// One connection's place in [`LIVE`], given up when it ends.
+struct Live(u64);
+
+impl Live {
+    fn register(host: String, via_tor: bool) -> (Live, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = NEXT_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LIVE.lock().push(LiveConn {
+            id,
+            host,
+            via_tor,
+            close: Some(tx),
+        });
+        (Live(id), rx)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.lock().retain(|c| c.id != self.0);
+    }
+}
+
+/// After a privacy mode change: close every connection that no longer
+/// goes the way the mode says, through Tor or not. Relays and HTTP
+/// clients reconnect on their own, through the transport, the new way.
+/// Returns how many it closed.
+pub fn reroute() -> usize {
+    let mut closed = 0;
+    for c in LIVE.lock().iter_mut() {
+        let wants_tor = crate::tor::route(&c.host) != crate::tor::Route::Direct;
+        if wants_tor != c.via_tor
+            && let Some(tx) = c.close.take()
+        {
+            let _ = tx.send(());
+            closed += 1;
+        }
+    }
+    closed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +206,8 @@ enum Refusal {
 /// through Tor, on the host's own circuit, or directly. Balanced mode gives
 /// Tor [`crate::tor::BALANCED_TRY`] before going direct; strict and
 /// `.onion` never go direct.
-async fn dial(target: &Target) -> Result<tokio::net::TcpStream, Refusal> {
+/// Also says whether the connection went through Tor.
+async fn dial(target: &Target) -> Result<(tokio::net::TcpStream, bool), Refusal> {
     let (host, port) = match target {
         Target::Ip(ip, port) => (ip.to_string(), *port),
         Target::Domain(name, port) => (name.trim_end_matches('.').to_string(), *port),
@@ -158,16 +218,18 @@ async fn dial(target: &Target) -> Result<tokio::net::TcpStream, Refusal> {
             .ok()
             .and_then(Result::ok)
     };
+    let direct = || async { direct(target).await.map(|s| (s, false)) };
     match crate::tor::route(&target.host()) {
         crate::tor::Route::Refuse => Err(Refusal::NotAllowed),
         crate::tor::Route::Tor => via_tor(crate::tor::TOR_CONNECT)
             .await
+            .map(|s| (s, true))
             .ok_or(Refusal::Unreachable),
         crate::tor::Route::TorThenDirect => match via_tor(crate::tor::BALANCED_TRY).await {
-            Some(s) => Ok(s),
-            None => direct(target).await,
+            Some(s) => Ok((s, true)),
+            None => direct().await,
         },
-        crate::tor::Route::Direct => direct(target).await,
+        crate::tor::Route::Direct => direct().await,
     }
 }
 
@@ -180,9 +242,8 @@ async fn direct(target: &Target) -> Result<tokio::net::TcpStream, Refusal> {
             _ => Err(Refusal::Unreachable),
         }
     };
-    // The user's own relays reach this path only through Tor's balanced
-    // fallback (otherwise they dial directly, outside this server); they
-    // keep their exemption from the screen.
+    // The user's own relays (and the house indexers) keep their exemption
+    // from the screen: they may live on your own network.
     if let Target::Domain(name, port) = target
         && crate::net_guard::user_chosen_host(name)
     {
@@ -240,16 +301,12 @@ pub fn shared() -> Option<SocketAddr> {
     })
 }
 
-/// An HTTP client's proxy, for `reqwest::Proxy::custom`: the shared
-/// transport when the URL's host goes through Tor (Tor resolves the name),
-/// nothing when it connects directly (the client's own guarded resolver).
-pub fn http_proxy(url: &url::Url) -> Option<String> {
-    let host = url.host_str()?;
-    if crate::tor::route(host) == crate::tor::Route::Direct {
-        return None;
-    }
-    // Without the transport a Tor-routed fetch must not go direct: point
-    // it at a closed port so it fails.
+/// An HTTP client's proxy, for `reqwest::Proxy::custom`: always the shared
+/// transport, which screens direct connections as the client's resolver
+/// would, takes Tor's when the mode says so (Tor resolves the name), and
+/// can close a kept-alive connection when the mode changes.
+pub fn http_proxy(_url: &url::Url) -> Option<String> {
+    // Without the transport nothing is fetched: a closed port fails.
     Some(match shared() {
         Some(addr) => format!("socks5h://{addr}"),
         None => "socks5h://127.0.0.1:9".into(),
@@ -487,9 +544,10 @@ mod tests {
         *crate::tor::TEST_SETUP.lock() = Some((Some(proxy), crate::privacy::PrivacyMode::Strict));
 
         for host in ["relay.example", "media.example", "abcdef.onion"] {
-            let mut s = dial(&Target::Domain(host.into(), 443))
+            let (mut s, via_tor) = dial(&Target::Domain(host.into(), 443))
                 .await
                 .expect("through Tor");
+            assert!(via_tor);
             let mut got = vec![0u8; 14];
             s.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"hello over tor");
@@ -529,25 +587,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_fetches_use_the_transport_only_under_tor() {
+    async fn a_mode_change_closes_the_connections_that_went_the_old_way() {
         let _one = TOR_TESTS.lock().await;
-        let url = |u: &str| url::Url::parse(u).unwrap();
-        *crate::tor::TEST_SETUP.lock() =
-            Some((Some("127.0.0.1:9050"), crate::privacy::PrivacyMode::Off));
-        assert_eq!(http_proxy(&url("https://image.example/a.png")), None);
+        use crate::privacy::PrivacyMode::*;
+        *crate::tor::TEST_SETUP.lock() = Some((Some("127.0.0.1:9050"), Off));
+        let (direct, mut direct_closed) = Live::register("relay.example".into(), false);
+        let (onion, mut onion_closed) = Live::register("abcdef.onion".into(), true);
+        let (home, mut home_closed) = Live::register("192.168.1.4".into(), false);
+        assert_eq!(reroute(), 0, "nothing changed");
+        *crate::tor::TEST_SETUP.lock() = Some((Some("127.0.0.1:9050"), Strict));
+        reroute();
         assert!(
-            http_proxy(&url("http://abcdef.onion/a.png"))
-                .is_some_and(|p| p.starts_with("socks5h://"))
+            direct_closed.try_recv().is_ok(),
+            "a direct relay goes through Tor now"
         );
-        *crate::tor::TEST_SETUP.lock() = Some((
-            Some("127.0.0.1:9050"),
-            crate::privacy::PrivacyMode::Balanced,
-        ));
-        assert!(http_proxy(&url("https://image.example/a.png")).is_some());
-        assert_eq!(
-            http_proxy(&url("http://192.168.1.4/a.png")),
-            None,
-            "your own network"
+        assert!(
+            onion_closed.try_recv().is_err(),
+            "an onion was already on Tor"
+        );
+        assert!(
+            home_closed.try_recv().is_err(),
+            "your own network stays direct"
+        );
+        drop((direct, onion, home));
+        assert!(
+            !LIVE.lock().iter().any(|c| c.host == "relay.example"),
+            "gone once it ends"
         );
         *crate::tor::TEST_SETUP.lock() = None;
     }

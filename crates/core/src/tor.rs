@@ -135,30 +135,19 @@ fn route_with(host: &str, tor: bool, mode: PrivacyMode) -> Route {
     }
 }
 
-/// The host of a URL, for [`route`].
-pub fn host_of(url: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
+/// The proxy for relay connections outside the pool (the bunker's, the
+/// wallet's, the nostrconnect probe's): the shared transport, like every
+/// other connection, so the mode and its changes reach them too.
+pub fn relay_proxy() -> nostr_sdk::prelude::Proxy {
+    // Without the transport nothing connects: a closed port fails.
+    nostr_sdk::prelude::Proxy::custom(|_| {
+        Some(crate::socks::shared().unwrap_or_else(|| ([127, 0, 0, 1], 9).into()))
+    })
 }
 
-/// Whether a connection to `url` must pass through the transport (Tor, or
-/// Tor then direct) instead of dialing directly.
-pub fn through_transport(url: &str) -> bool {
-    host_of(url).is_some_and(|h| route(&h) != Route::Direct)
-}
-
-/// Relay options for the connections outside the pool (the bunker's and
-/// the wallet's relays): through the transport when Tor carries the relay,
-/// directly otherwise, as they always have.
+/// [`relay_proxy`] as relay options, for the bunker and wallet clients.
 pub fn relay_options() -> nostr_sdk::prelude::RelayOptions {
-    nostr_sdk::prelude::RelayOptions::default().proxy(nostr_sdk::prelude::Proxy::custom(|url| {
-        if through_transport(url.as_str()) {
-            crate::socks::shared()
-        } else {
-            None
-        }
-    }))
+    nostr_sdk::prelude::RelayOptions::default().proxy(relay_proxy())
 }
 
 /// Open a TCP stream to `host:port` through Tor, on `host`'s own circuit.

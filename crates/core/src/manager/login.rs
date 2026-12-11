@@ -411,7 +411,9 @@ impl Core {
         // user-chosen class, dials direct like the rest of the
         // exemptions (M5 WP2's policy boundary).
         crate::net_guard::allow_direct_url(&relay);
-        let probe = nostr_sdk::client::ClientBuilder::new().build();
+        let probe = nostr_sdk::client::ClientBuilder::new()
+            .proxy(crate::tor::relay_proxy())
+            .build();
         if let Err(e) = probe.add_relay(&relay).await {
             crate::dlog!("nostrconnect probe: relay add failed: {e}");
             return;
@@ -650,8 +652,8 @@ impl Core {
 
     /// Live undo-window update (settings): active state + prefs.json,
     /// then NIP-78 sync of both undo keys (Phase 2 §4.1).
-    /// Save the privacy mode (`privacy.rs`) and redial the relays, so the
-    /// open connections follow it too, not only new ones.
+    /// Save the privacy mode (`privacy.rs`). Open connections that went
+    /// the old way close, and their relays and servers reconnect the new.
     pub fn set_privacy_mode(self: &Arc<Self>, mode: crate::privacy::PrivacyMode) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -661,10 +663,8 @@ impl Core {
             return;
         };
         write_prefs_overlay(&[("privacy_mode".to_string(), value, now)]);
-        let pool = self.pool.lock().clone();
-        if let Some(pool) = pool {
-            self.rt.spawn(async move { pool.redial().await });
-        }
+        let closed = crate::socks::reroute();
+        crate::dlog!("privacy mode now {mode:?}: {closed} connection(s) rerouted");
     }
 
     pub fn set_undo(self: &Arc<Self>, enabled: bool, seconds: u32) {

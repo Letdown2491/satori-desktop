@@ -350,19 +350,11 @@ impl Pool {
         let client = ClientBuilder::new()
             .database(store.database())
             .authenticator(PoolAuthenticator(identity.clone()))
-            .proxy(Proxy::custom(move |url| {
-                // User-entered relays dial direct (the exemption is BY
-                // NAME and remote data can never join it — net_guard),
-                // unless Tor carries them (tor.rs); everything else rides
-                // the screening transport, which also decides Tor.
-                if crate::net_guard::user_chosen_relay(url.as_str())
-                    && !crate::tor::through_transport(url.as_str())
-                {
-                    None
-                } else {
-                    Some(socks_addr)
-                }
-            }))
+            // Every relay rides the screening transport. It screens all but
+            // the user's own relays (the exemption is BY NAME and remote
+            // data can never join it — net_guard), decides Tor (tor.rs),
+            // and closes what a privacy mode change reroutes.
+            .proxy(Proxy::custom(move |_| Some(socks_addr)))
             .build();
         // The house indexers are constants the app chose — same trust
         // class as user entries; they dial direct, as they always have.
@@ -441,14 +433,6 @@ impl Pool {
     /// early dial runs only then; later surfaces find the pool live).
     pub fn reads_empty(&self) -> bool {
         self.reads.lock().is_empty()
-    }
-
-    /// Close every relay connection and open them again, so each is dialed
-    /// the current way (a privacy mode change, `tor.rs`). Subscriptions
-    /// carry over: each relay sends them again when it reconnects.
-    pub async fn redial(&self) {
-        self.client.disconnect().await;
-        self.client.connect().await;
     }
 
     pub async fn connect_reads(&self, read_relays: Vec<String>) -> Result<(), SdkError> {
