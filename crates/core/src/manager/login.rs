@@ -72,6 +72,17 @@ impl Core {
         rx
     }
 
+    /// Only accounts `gate` admits may sign in: checked after the signer
+    /// approves, before anything is saved or the active account changes.
+    pub fn set_sign_in_gate(&self, gate: SignInGate) {
+        *self.sign_in_gate.lock() = Some(gate);
+    }
+
+    fn admits(&self, pk: &PublicKey) -> bool {
+        let gate = self.sign_in_gate.lock().clone();
+        gate.is_none_or(|g| g(pk))
+    }
+
     /// Abandon an in-flight bunker connect (best-effort shutdown).
     pub fn cancel_login(&self) {
         self.login_seq.fetch_add(1, Ordering::SeqCst);
@@ -154,6 +165,11 @@ impl Core {
         if self.login_seq.load(Ordering::SeqCst) != seq {
             crate::dlog!("bunker: login superseded mid-handshake; dropping");
             return Err(LoginError::Connect("superseded".into()));
+        }
+        if !self.admits(&pk) {
+            crate::dlog!("bunker: the sign-in gate refused {pk}");
+            self.retire_pending();
+            return Err(LoginError::NotAllowed);
         }
 
         secrets::store(
@@ -318,6 +334,11 @@ impl Core {
         if self.login_seq.load(Ordering::SeqCst) != seq {
             crate::dlog!("nostrconnect: login superseded mid-handshake; dropping");
             return Err(LoginError::Connect("superseded".into()));
+        }
+        if !self.admits(&user_pk) {
+            crate::dlog!("nostrconnect: the sign-in gate refused {user_pk}");
+            self.retire_pending();
+            return Err(LoginError::NotAllowed);
         }
 
         secrets::store(
@@ -667,6 +688,19 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sign-in gate (#132): none admits everyone, as on desktop; a
+    /// gate admits only the accounts it names.
+    #[test]
+    fn the_sign_in_gate_decides_who_may_sign_in() {
+        let _env = crate::test_env::EnvGuard::new("sign-in-gate");
+        let core = Core::new();
+        let (owner, stranger) = (Keys::generate().public_key(), Keys::generate().public_key());
+        assert!(core.admits(&stranger), "no gate admits everyone");
+        core.set_sign_in_gate(Arc::new(move |pk: &PublicKey| *pk == owner));
+        assert!(core.admits(&owner));
+        assert!(!core.admits(&stranger));
+    }
 
     fn saved_pairing(core: &Core) -> Option<String> {
         core.rt

@@ -230,6 +230,9 @@ pub enum FeedEvent {
 
 pub type FeedRx = mpsc::UnboundedReceiver<FeedEvent>;
 
+/// Decides whether an account may sign in (`Core::set_sign_in_gate`).
+pub type SignInGate = Arc<dyn Fn(&PublicKey) -> bool + Send + Sync>;
+
 // --- Notification tier + receipts (issue #2 WS4) --------------------------------
 
 /// One notification the WoT tier suppressed — a receipt, never a silent
@@ -1011,6 +1014,11 @@ pub struct Core {
     /// a session the UI (or a newer attempt) no longer expects — the
     /// core-side twin of the login view's generation guard.
     login_seq: AtomicU64,
+    /// Who may sign in, asked right after a signer approves and before
+    /// anything is saved or the active account changes. None (desktop)
+    /// admits everyone. satori-web sets its owner check here, so a stranger
+    /// with their own bunker can't replace the owner's session (#132).
+    sign_in_gate: Mutex<Option<SignInGate>>,
     /// ONE pool for the process: the LMDB write lock must not survive a
     /// logout (a second env open on the same path deadlocks). The profile
     /// service's debouncer is session-scoped (Weak handle — it exits when
@@ -1156,6 +1164,7 @@ impl Core {
             outbox_started: std::sync::atomic::AtomicBool::new(false),
             scheduled_started: std::sync::atomic::AtomicBool::new(false),
             login_seq: AtomicU64::new(1),
+            sign_in_gate: Mutex::new(None),
             pool: Mutex::new(None),
             preopen: Mutex::new(None),
             own_liked: Mutex::new(HashSet::new()),
