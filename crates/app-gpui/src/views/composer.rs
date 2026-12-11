@@ -250,7 +250,7 @@ pub struct Composer {
     mention_scanned: Option<String>,
     /// The `:`-emoji typeahead (WS4): the table hits for the token under
     /// the caret, the token, the arrow-key selection.
-    emoji_suggest: Vec<&'static crate::emoji::Emoji>,
+    emoji_suggest: Vec<&'static satori_core::emoji::Emoji>,
     emoji_token: Option<String>,
     emoji_sel: usize,
     reply_to: Option<Event>,
@@ -1045,7 +1045,7 @@ impl Composer {
         let token = self.emoji_under_caret(cx);
         match &token {
             Some(t) => {
-                self.emoji_suggest = crate::emoji::candidates(t);
+                self.emoji_suggest = satori_core::emoji::candidates(t);
                 self.emoji_token = Some(t.clone());
                 // Emoji wins the buffer tail: both typeaheads watch the
                 // same text, and a strip showing @names over a `:token`
