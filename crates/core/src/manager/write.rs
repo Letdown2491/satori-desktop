@@ -820,6 +820,7 @@ impl Core {
                             core.mirror_hold(&PublishEvent::Failed { token, error: e.to_string() });
                             let _ = tx.send(PublishEvent::Failed { token, error: e.to_string() });
                         } else {
+                            core.note_own_published(&active, &event);
                             core.mirror_hold(&PublishEvent::Committed { token });
                             let _ = tx.send(PublishEvent::Committed { token });
                         }

@@ -936,11 +936,70 @@ impl Core {
                         )
                         .await;
                     }
-                    None => Self::commit(active, &signed, tx).await?,
+                    None => {
+                        Self::commit(active, &signed, tx).await?;
+                        core.note_own_published(active, &signed);
+                    }
                 }
                 Ok(())
             })
         })
+    }
+
+    /// Take back your repost of `target`: one NIP-09 deletion naming each
+    /// of your reposts of it, as `unreact` does for reactions. Fails if
+    /// you have none.
+    pub fn unrepost(self: &Arc<Self>, target: EventId) -> PublishRx {
+        let core = Arc::clone(self);
+        self.publish_task(move |active, tx| {
+            Box::pin(async move {
+                let mine: Vec<Event> = active
+                    .pool
+                    .store
+                    .own_reposts(active.me())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|ev| !deletions::is_deleted(ev))
+                    .collect();
+                let (ids, kinds) = reposts_of(&mine, target);
+                if ids.is_empty() {
+                    return Err(crate::error::LoginError::Other(
+                        "There's no repost of yours to take back.".into(),
+                    ));
+                }
+                let mut tags: Vec<Tag> = ids.iter().map(|id| Tag::event(*id)).collect();
+                for k in kinds {
+                    tags.push(Tag::custom("k", [k.to_string()]));
+                }
+                let unsigned = UnsignedEvent::new(
+                    active.me(),
+                    Timestamp::now(),
+                    Kind::EventDeletion,
+                    tags,
+                    "",
+                );
+                let signed = active.sign_report(unsigned).await?;
+                Self::commit(active, &signed, tx).await?;
+                deletions::record(&signed, true);
+                for id in &ids {
+                    let _ = active.pool.store.delete_event(*id).await;
+                }
+                let _ = core.with_session(active, |_| core.own_reposted.lock().remove(&target));
+                Ok(())
+            })
+        })
+    }
+
+    /// Remember what one of your events did once it has gone out, so a
+    /// reposted post reads as reposted without waiting for a relay to echo
+    /// the repost back (the live subscription's own-event branch, early).
+    pub(super) fn note_own_published(&self, active: &Active, event: &Event) {
+        if matches!(u16::from(event.kind), 6 | 16)
+            && let Some(target) = event.tags.event_ids().next()
+        {
+            let _ = self.with_session(active, |_| self.own_reposted.lock().insert(target));
+        }
     }
 
     /// Resolve a note/nevent bech32 to its event (embed/quote previews).
@@ -1336,6 +1395,24 @@ impl Core {
     }
 }
 
+/// Your reposts of `target` (the repost's first `e` tag names what it
+/// reposts, as load_own_sets reads it), and the kinds they are, for the
+/// deletion's `k` tags.
+fn reposts_of(mine: &[Event], target: EventId) -> (Vec<EventId>, Vec<u16>) {
+    let mut ids = Vec::new();
+    let mut kinds = Vec::new();
+    for ev in mine {
+        if ev.tags.event_ids().next() == Some(target) {
+            ids.push(ev.id);
+            let k = u16::from(ev.kind);
+            if !kinds.contains(&k) {
+                kinds.push(k);
+            }
+        }
+    }
+    (ids, kinds)
+}
+
 #[cfg(test)]
 mod poll_tests {
     use super::super::drafts::tests::{finish, signed_in};
@@ -1419,6 +1496,90 @@ mod poll_tests {
             panic!("our own ballot is among them");
         };
         assert_eq!(mine, [(poll.id, vec!["n".to_string()])]);
+        finish(core, active).await;
+    }
+}
+
+#[cfg(test)]
+mod repost_tests {
+    use super::super::drafts::tests::{finish, signed_in};
+    use super::*;
+    use crate::test_relay::pool_with_mock;
+
+    #[test]
+    fn only_your_reposts_of_that_post_are_named() {
+        let keys = Keys::generate();
+        let target = EventId::from_byte_array([7; 32]);
+        let other = EventId::from_byte_array([8; 32]);
+        let repost = |kind: Kind, of: EventId| {
+            keys.sign_event(UnsignedEvent::new(
+                keys.public_key(),
+                Timestamp::now(),
+                kind,
+                [Tag::event(of)],
+                "",
+            ))
+            .unwrap()
+        };
+        let a = repost(Kind::Repost, target);
+        let b = repost(Kind::Custom(16), target);
+        let c = repost(Kind::Repost, other);
+        let (ids, kinds) = reposts_of(&[a.clone(), b.clone(), c], target);
+        assert_eq!(ids, vec![a.id, b.id]);
+        assert_eq!(kinds, vec![6, 16]);
+    }
+
+    async fn ends(mut rx: PublishRx) -> Vec<PublishEvent> {
+        let mut seen = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            seen.push(ev);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_repost_reads_as_reposted_once_sent_and_can_be_taken_back() {
+        let (_guard, mock, pool, url) = pool_with_mock("repost-and-back").await;
+        let (core, active) = signed_in(pool, &url, &Keys::generate());
+        core.active.lock().as_mut().unwrap().undo.set_seconds(1);
+        let author = Keys::generate();
+        let note = UnsignedEvent::new(
+            author.public_key(),
+            Timestamp::now(),
+            Kind::TextNote,
+            [],
+            "worth sharing",
+        );
+        let note = author.sign_event(note).unwrap();
+
+        let sent = ends(core.repost(&note)).await;
+        assert!(
+            matches!(sent.last(), Some(PublishEvent::Committed { .. })),
+            "{sent:?}"
+        );
+        let reposts = mock.stored(Kind::Repost);
+        assert_eq!(reposts.len(), 1, "the repost reached the account's relay");
+        assert!(
+            core.reposted_set().contains(&note.id),
+            "reposted without waiting for an echo"
+        );
+
+        let back = ends(core.unrepost(note.id)).await;
+        assert!(
+            matches!(back.last(), Some(PublishEvent::Committed { .. })),
+            "{back:?}"
+        );
+        let deletion = mock.stored(Kind::EventDeletion);
+        assert_eq!(deletion.len(), 1);
+        assert!(deletion[0].tags.event_ids().any(|id| id == reposts[0].id));
+        assert!(deletion[0].tags.iter().any(|t| t.as_slice() == ["k", "6"]));
+        assert!(!core.reposted_set().contains(&note.id));
+
+        let again = ends(core.unrepost(note.id)).await;
+        assert!(
+            matches!(again.last(), Some(PublishEvent::Failed { .. })),
+            "{again:?}"
+        );
         finish(core, active).await;
     }
 }
