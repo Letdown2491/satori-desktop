@@ -67,6 +67,13 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace
 
+      # satori-web's Browser signer (#132) is behind a feature desktop never
+      # turns on, so the steps above don't build it.
+      - name: Clippy and tests, core with the browser feature
+        run: |
+          cargo clippy -p satori-core --features browser --all-targets --locked -- -D warnings
+          cargo test -p satori-core --features browser --locked --lib browser_signer
+
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2 branch head
         with:

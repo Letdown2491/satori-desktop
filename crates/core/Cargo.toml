@@ -34,6 +34,11 @@ unicode-script = { workspace = true }
 # Strings that ride through load() don't linger in freed heap.
 zeroize = "1"
 
+[features]
+# NIP-07 signing through a browser, for satori-web (D155, #132). Desktop
+# never enables it (D17).
+browser = []
+
 [dev-dependencies]
 # The NIP-45 fixture probe only: raw COUNT frames to a live relay (the SDK's
 # count_events returns a bare usize; fixtures need the wire JSON).

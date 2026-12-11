@@ -21,6 +21,10 @@ pub enum LoginError {
     /// (relay down at launch, transient store trouble), the session should
     /// be forgotten and the user signs in again.
     CredentialGone(&'static str),
+    /// The browser extension failed, refused or didn't answer
+    /// (satori-web's NIP-07 signer, #132).
+    #[cfg(feature = "browser")]
+    Browser(String),
     Other(String),
 }
 
@@ -36,6 +40,8 @@ impl fmt::Display for LoginError {
             Self::Store(s) => write!(f, "secret store: {s}"),
             Self::Resume(s) => write!(f, "session resume failed: {s}"),
             Self::CredentialGone(what) => write!(f, "{what} is gone from the secret store"),
+            #[cfg(feature = "browser")]
+            Self::Browser(s) => write!(f, "browser signer: {s}"),
             Self::Other(s) => write!(f, "{s}"),
         }
     }

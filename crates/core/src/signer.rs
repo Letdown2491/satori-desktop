@@ -1,9 +1,11 @@
 //! Signing — port of `src/data/signer.ts` semantics, minus everything the
-//! browser forced. Two modes (DESIGN.md D2):
+//! browser forced. Two modes on desktop (DESIGN.md D2), and a third for the web:
 //!
 //! - `Bunker`: NIP-46 remote signing via the nostr-connect client. The app
 //!   never sees the user's key; only its own ephemeral client keypair does.
 //! - `Local`: opt-in nsec, sealed in the secret store.
+//! - `Browser`: NIP-07 through the user's browser, for satori-web only
+//!   (D155, #132; behind the `browser` feature, so desktop never has it).
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,6 +19,8 @@ use crate::error::{LoginError, Result};
 pub enum Signer {
     Bunker(Arc<NostrConnect>),
     Local(Keys),
+    #[cfg(feature = "browser")]
+    Browser(Arc<crate::browser_signer::BrowserSigner>),
 }
 
 /// The verdict of a bunker sign round-trip (D103): a transport-class
@@ -30,6 +34,14 @@ pub enum SignFailure {
     Transport(LoginError),
 }
 
+impl SignFailure {
+    pub fn into_error(self) -> LoginError {
+        match self {
+            Self::Answered(e) | Self::Transport(e) => e,
+        }
+    }
+}
+
 impl Signer {
     pub async fn public_key(&self) -> Result<PublicKey> {
         match self {
@@ -38,14 +50,15 @@ impl Signer {
                 .await
                 .map_err(|e| LoginError::Connect(e.to_string())),
             Self::Local(k) => Ok(k.public_key()),
+            #[cfg(feature = "browser")]
+            Self::Browser(b) => Ok(b.public_key()),
         }
     }
 
     pub async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<Event> {
-        match self.sign_event_classified(unsigned).await {
-            Ok(ev) => Ok(ev),
-            Err(SignFailure::Answered(e)) | Err(SignFailure::Transport(e)) => Err(e),
-        }
+        self.sign_event_classified(unsigned)
+            .await
+            .map_err(SignFailure::into_error)
     }
 
     /// The classified sign: the one the shell's signer bar rides
@@ -82,6 +95,8 @@ impl Signer {
             Self::Local(k) => k
                 .sign_event(unsigned)
                 .map_err(|e| SignFailure::Answered(LoginError::Connect(e.to_string()))),
+            #[cfg(feature = "browser")]
+            Self::Browser(b) => b.sign_event(unsigned).await,
         }
     }
 
@@ -106,6 +121,11 @@ impl Signer {
                 nostr::nips::nip44::Version::V2,
             )
             .map_err(|e| LoginError::Connect(e.to_string())),
+            #[cfg(feature = "browser")]
+            Self::Browser(b) => b
+                .nip44_encrypt(me, plaintext)
+                .await
+                .map_err(SignFailure::into_error),
         }
     }
 
@@ -118,6 +138,11 @@ impl Signer {
                 .map_err(|e| LoginError::Connect(e.to_string())),
             Self::Local(k) => nostr::nips::nip44::decrypt(k.secret_key(), me, payload)
                 .map_err(|e| LoginError::Connect(e.to_string())),
+            #[cfg(feature = "browser")]
+            Self::Browser(b) => b
+                .nip44_decrypt(me, payload)
+                .await
+                .map_err(SignFailure::into_error),
         }
     }
 }
