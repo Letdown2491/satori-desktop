@@ -190,6 +190,13 @@ impl Store {
         limit: usize,
         kinds: Vec<Kind>,
     ) -> NostrResult<Vec<Event>> {
+        // NIP-01: an empty list can never match. The store's query reads
+        // an empty author list as no limit, so an account that follows no
+        // one would get every post the store holds (threads it opened,
+        // profiles it visited) as its feed.
+        if authors.is_empty() {
+            return Ok(Vec::new());
+        }
         // D117: windowed first. The authors x kinds index scan reads up
         // to `limit` event bodies PER PAIR before trimming to the newest
         // `limit`: with 258 follows that is thousands of random reads,
@@ -1861,6 +1868,34 @@ mod tests {
                 content,
             ))
             .unwrap()
+    }
+
+    /// Following no one is an empty feed, not every post in the store
+    /// (NIP-01: an empty author list never matches).
+    #[test]
+    fn a_feed_of_no_one_is_empty() {
+        let _env = EnvGuard::new("store-no-follows");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = rt.block_on(Store::open()).unwrap();
+        let (followed, stranger) = (Keys::generate(), Keys::generate());
+        let now = Timestamp::now().as_secs();
+        for ev in [
+            note(&followed, "followed", now - 60),
+            note(&stranger, "a stranger's", now - 30),
+        ] {
+            rt.block_on(store.save(&ev)).unwrap();
+        }
+        let page = |authors: Vec<PublicKey>| {
+            rt.block_on(store.feed_page_kinds(&authors, None, 10, vec![Kind::TextNote]))
+                .unwrap()
+        };
+        assert!(page(vec![]).is_empty(), "no follows, no posts");
+        let followed_only = page(vec![followed.public_key()]);
+        assert_eq!(followed_only.len(), 1);
+        assert_eq!(followed_only[0].content, "followed");
     }
 
     /// The vacuum's contract: every event survives into a fresh env,
