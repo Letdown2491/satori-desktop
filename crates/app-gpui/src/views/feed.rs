@@ -2176,21 +2176,21 @@ fn new_posts_pill(n: usize, menu: bool, handle: Entity<Feed>) -> impl IntoElemen
             div()
                 .id("new-posts-pill")
                 .a11y_button(new_notes_label(n))
-                .mt_2()
+                // A filled chip floating clear of the feed header: drawn
+                // in the page's own washi it read as a tag stuck on the
+                // post under it (owner report).
+                .mt_3()
                 .cursor_pointer()
                 .flex_none()
                 .px_4()
                 .py_1p5()
                 .rounded_full()
-                .border_1()
-                .border_color(rgb(theme::hairline()))
-                .bg(rgb(theme::washi()))
-                .text_size(px(theme::T_SMALL))
-                .text_color(rgb(theme::vermilion()))
-                .hover(|s| {
-                    s.border_color(rgb(theme::vermilion()))
-                        .text_color(rgb(theme::ink()))
-                })
+                .bg(rgb(theme::vermilion()))
+                .shadow_md()
+                .text_size(px(theme::T_UI))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::washi()))
+                .hover(|s| s.opacity(0.88))
                 .tooltip(super::shell::tip("Show new posts · right-click to hide"))
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
