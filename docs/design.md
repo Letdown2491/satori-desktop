@@ -123,10 +123,10 @@ Feeds show a long post up to about 12 lines, then fade into a "Show more" button
 
 ## Home
 
-Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set or a relay) and its **type** (All, Notes, Articles, Photos, Videos, Polls) in a header at the top of the feed: the type's icon with a menu, then the source's name with a menu. The type menu is greyed out on relays, which can't be filtered yet. The header sits at the top because a sidebar has no room for long names like a list's or a relay's (D161).
+Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set or a relay) and its **type** (All, Notes, Articles, Photos, Videos, Polls) at the top of the feed. The choices sit at the top because a sidebar has no room for long names like a list's or a relay's (D161). Relays can't be filtered by type yet, so the type control is greyed out there.
 
 - **Android:** the header holds your avatar (D143), the type filter, the source picker and the network count.
-- **Desktop:** the header is centered above the feed. In columns mode it is each feed column's header, so every column has its own source and type. The source menu lists Follows, the hashtags and relays picked before, and fields for a new hashtag or relay. Switching back to a source or type returns to where you were. The type pages replace Browse, which left the sidebar in 0.18. The header ships in 0.18 with Follows, relays and single hashtags (#129, D160, D161). Lists, Extended and hashtag sets follow with #95 in 0.23. Desktop's Polls type leaves out zap polls (kind 6969) until it can draw them; Android includes them.
+- **Desktop:** the source's name is the feed's title, with a menu, and the types are tabs under it, drawn like a profile's tabs, since a desktop window has room to show all six (D162). In columns mode the title is the column's header and the tabs sit under it, as icons when the column is narrow, so every column has its own source and type. The source menu lists Follows, the hashtags and relays picked before, and fields for a new hashtag or relay. Switching back to a source or type returns to where you were. The type pages replace Browse, which left the sidebar in 0.18. The header ships in 0.18 with Follows, relays and single hashtags (#129, D160, D161). Lists, Extended and hashtag sets follow with #95 in 0.23. Desktop's Polls type leaves out zap polls (kind 6969) until it can draw them; Android includes them.
 
 ### New posts
 
@@ -147,7 +147,7 @@ Where both apps have an item, it has the same name, icon and place in the order.
 
 | Item | Desktop | Android |
 |---|---|---|
-| Source and type | Feed header (0.18, #129) | Home header |
+| Source and type | Feed title and tabs (0.18, #129) | Home header |
 | Home | Sidebar | Tab 1 |
 | Search | Sidebar | Tab 2 |
 | New post | Sidebar, bottom, vermilion | Tab 3, vermilion |
@@ -159,7 +159,7 @@ Where both apps have an item, it has the same name, icon and place in the order.
 
 Desktop's settings sections follow the side menu's groups and names: **Account** (profile, keys, signer), **Feed** (content, filters, muted), **Relays**, **Wallet**, **Appearance** (theme, text), **Privacy**, **About**. Each app leaves out the groups it has no features for.
 
-**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Sign out. Android's other settings moved to a Settings screen grouped as above. In 0.18 desktop's feed header takes over from Browse, which leaves the sidebar (D161).
+**Changes.** Desktop: New post at the bottom, settings regrouped, and Settings, Wallet and Relays move into your menu, so Settings leaves the sidebar. Android: your avatar in the Home header opens your menu, which on Android is the side menu, holding the items above in the same order, then Switch account, Tor and Sign out. Android's other settings moved to a Settings screen grouped as above. In 0.18 desktop's type tabs take over from Browse, which leaves the sidebar (D161).
 
 ## Threads
 

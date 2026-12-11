@@ -129,7 +129,7 @@ const COL_MAX_W: f32 = 960.0;
 /// base feed (single-pane stack[0]) never drops.
 const PANE_CAP: usize = 12;
 
-/// A type's icon: the type menu's and its column's.
+/// A type's icon: a narrow column's type tab, and the + menu's.
 fn browse_glyph(which: Browse, color: u32) -> AnyElement {
     match which {
         Browse::Notes => icons::stream_icon(color).into_any_element(),
@@ -226,12 +226,16 @@ enum MenuFor {
     Column(usize),
 }
 
-/// The feed header's open menu (D161).
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum HeaderMenu {
-    Type(MenuFor),
-    Source(MenuFor),
+/// The element ids of a feed's header controls.
+fn menu_key(target: MenuFor) -> String {
+    match target {
+        MenuFor::Home => "home".to_string(),
+        MenuFor::Column(i) => format!("col-{i}"),
+    }
 }
+
+/// Columns narrower than this show the type tabs as icons (D162).
+const TABS_AS_ICONS_BELOW: f32 = 440.0;
 
 /// How many other choices a home feed or column keeps alive, so switching
 /// back returns the reader where they were (#129).
@@ -490,8 +494,8 @@ pub struct Shell {
     /// second signs out, any close disarms (a fat-finger next to
     /// Network must not cost a re-login).
     me_menu: bool,
-    /// A feed header's type or source menu is open (#129, D161).
-    header_menu: Option<HeaderMenu>,
+    /// A feed's source menu is open, and which feed's (#129, D162).
+    header_menu: Option<MenuFor>,
     /// The single-pane home's source and type (#129): `stack[0]`'s kind.
     home: ColumnKind,
     /// The home's other recent sources and types, still alive (#129).
@@ -1329,7 +1333,7 @@ impl Shell {
 
     /// The source menu's hashtag field: that hashtag as the source.
     fn source_from_tag(&mut self, cx: &mut Context<Self>) {
-        let Some(HeaderMenu::Source(target)) = self.header_menu else {
+        let Some(target) = self.header_menu else {
             return;
         };
         let raw = self.src_tag_input.read(cx).content.trim().to_string();
@@ -1344,7 +1348,7 @@ impl Shell {
     /// The source menu's relay field: that relay as the source, checked
     /// like the + menu's relay row.
     fn source_from_relay(&mut self, cx: &mut Context<Self>) {
-        let Some(HeaderMenu::Source(target)) = self.header_menu else {
+        let Some(target) = self.header_menu else {
             return;
         };
         let url = self.src_relay_input.read(cx).content.trim().to_string();
@@ -1364,131 +1368,133 @@ impl Shell {
         self.choose_source(target, Source::Relay(url), cx);
     }
 
-    /// A feed's header (D161, Android's Home header): its type, then its
-    /// source, each opening a menu below it. Centered over the home; a
-    /// column's name in its header. `color` is the source name's ink (a
-    /// column dims it when another column has focus). None for surfaces
-    /// without a source.
-    fn feed_header(&self, target: MenuFor, color: u32, cx: &mut Context<Self>) -> Option<Div> {
-        let (source, ty) = self.choice_for(target)?;
-        let key = match target {
-            MenuFor::Home => "home".to_string(),
-            MenuFor::Column(i) => format!("col-{i}"),
-        };
-        let relay = matches!(source, Source::Relay(_));
-        let type_open = self.header_menu == Some(HeaderMenu::Type(target));
-        let source_open = self.header_menu == Some(HeaderMenu::Source(target));
-
-        // The type: its glyph and a chevron. Greyed on relays, which can't
-        // be filtered yet (Android greys it the same way).
-        let type_color = if relay {
-            theme::hairline()
-        } else if type_open {
-            theme::ink()
-        } else {
-            theme::muted()
-        };
-        let type_name = ty.map(Browse::label).unwrap_or("All");
-        let glyph = match ty {
-            Some(which) => browse_glyph(which, type_color),
-            None => icons::browse_icon(type_color).into_any_element(),
-        };
-        let mut type_button = div()
-            .id(SharedString::from(format!("{key}-type")))
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .px(px(6.0))
-            .py(px(4.0))
-            .rounded(px(theme::R_INPUT))
-            .a11y_button(format!("Type: {type_name}"))
-            .child(glyph)
-            .child(icons::chevron_icon(false, type_color));
-        if relay {
-            type_button = type_button.tooltip(tip("Relay feeds can't be filtered yet"));
-        } else {
-            type_button = type_button
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::hover_wash()))
-                .tooltip(tip("Choose a type"))
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    cx.stop_propagation();
-                    shell.me_menu = false;
-                    shell.header_menu = Some(HeaderMenu::Type(target));
-                    cx.notify();
-                }));
-        }
-
-        // The source: its name, however long, and a chevron.
+    /// A feed's title (D162): its source's name with a chevron, opening
+    /// the source menu below it. Long names get the whole width. `color`
+    /// is the name's ink (a column dims it when another column has
+    /// focus). None for surfaces without a source.
+    fn feed_title(&self, target: MenuFor, color: u32, cx: &mut Context<Self>) -> Option<Div> {
+        let (source, _) = self.choice_for(target)?;
+        let key = menu_key(target);
+        let open = self.header_menu == Some(target);
         let label = source.label();
-        let source_button = div()
+        let button = div()
             .id(SharedString::from(format!("{key}-source")))
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(4.0))
             .min_w_0()
-            .px(px(6.0))
-            .py(px(4.0))
-            .rounded(px(theme::R_INPUT))
             .a11y_button(format!("Source: {label}"))
             .tooltip(tip("Choose where posts come from"))
-            .hover(|s| s.bg(theme::hover_wash()))
             .on_click(cx.listener(move |shell, _, _, cx| {
                 cx.stop_propagation();
                 shell.me_menu = false;
-                shell.header_menu = Some(HeaderMenu::Source(target));
+                shell.header_menu = Some(target);
                 cx.notify();
             }))
             .child(
                 div()
                     .min_w_0()
-                    .max_w(px(320.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_size(px(theme::T_UI))
+                    .text_size(px(theme::T_NAME))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(color))
                     .child(label),
             )
-            .child(icons::chevron_icon(false, theme::muted()));
+            .child(icons::chevron_icon(open, theme::muted()));
+        // The menu hangs below the title, above everything (deferred); the
+        // shell's catcher closes it.
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(button)
+                .when(open, |d| {
+                    d.child(
+                        deferred(
+                            anchored().snap_to_window_with_margin(px(8.0)).child(
+                                div()
+                                    .mt(px(6.0))
+                                    .child(self.source_menu_card(target, &source, cx)),
+                            ),
+                        )
+                        .with_priority(1),
+                    )
+                }),
+        )
+    }
 
-        // Each menu hangs below its button, above everything (deferred);
-        // the shell's catcher closes it.
-        let below = |menu: Div| {
-            deferred(
-                anchored()
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(div().mt(px(4.0)).child(menu)),
-            )
-            .with_priority(1)
-        };
-        let type_slot = div()
-            .flex()
-            .flex_col()
-            .child(type_button)
-            .when(type_open, |d| {
-                d.child(below(self.type_menu_card(target, ty, cx)))
-            });
-        let source_slot = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .child(source_button)
-            .when(source_open, |d| {
-                d.child(below(self.source_menu_card(target, &source, cx)))
-            });
-        let row = div()
+    /// A feed's type tabs (D162), drawn like the profile's: All and each
+    /// type, the current one ink and underlined. A narrow column shows
+    /// each type's icon instead, named in its tooltip. Greyed out on
+    /// relays, which can't be filtered yet.
+    fn type_tabs(
+        &self,
+        target: MenuFor,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let (source, current) = self.choice_for(target)?;
+        let relay = matches!(source, Source::Relay(_));
+        let key = menu_key(target);
+        let mut row = div()
+            .id(SharedString::from(format!("{key}-types")))
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .min_w_0()
-            .child(type_slot)
-            .child(source_slot);
-        Some(match target {
-            MenuFor::Home => div().flex().justify_center().pb(px(8.0)).child(row),
-            MenuFor::Column(_) => row,
-        })
+            .gap(px(if narrow { 12.0 } else { 16.0 }))
+            .when(relay, |d| {
+                d.tooltip(tip("Relay feeds can't be filtered yet"))
+            });
+        let types = std::iter::once(None).chain(Browse::TYPES.into_iter().map(Some));
+        for (i, ty) in types.enumerate() {
+            let on = ty == current;
+            let color = if relay {
+                theme::hairline()
+            } else if on {
+                theme::ink()
+            } else {
+                theme::muted()
+            };
+            let name = ty.map(Browse::label).unwrap_or("All");
+            let mut tab = div()
+                .id(SharedString::from(format!("{key}-type-{i}")))
+                .a11y_toggle(name, on)
+                .text_size(px(theme::T_UI))
+                .text_color(rgb(color));
+            tab = if narrow {
+                let glyph = match ty {
+                    Some(which) => browse_glyph(which, color),
+                    None => icons::browse_icon(color).into_any_element(),
+                };
+                tab.pb(px(2.0))
+                    .border_b_2()
+                    .border_color(rgb(if on && !relay {
+                        theme::ink()
+                    } else {
+                        theme::washi()
+                    }))
+                    .child(glyph)
+            } else {
+                tab.when(on && !relay, |d| d.underline()).child(name)
+            };
+            if !relay {
+                tab = tab
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(theme::ink())))
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        cx.stop_propagation();
+                        shell.choose_type(target, ty, cx);
+                    }));
+                if narrow {
+                    tab = tab.tooltip(tip(name));
+                }
+            }
+            row = row.child(tab);
+        }
+        Some(row)
     }
 
     /// The card a header menu sits on.
@@ -1535,37 +1541,6 @@ impl Shell {
                     .child(label),
             )
             .when(on, |d| d.child(icons::check_icon(theme::vermilion())))
-    }
-
-    /// The type menu: All and each type, as on Android.
-    fn type_menu_card(
-        &self,
-        target: MenuFor,
-        current: Option<Browse>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut card = Self::header_card();
-        let types = std::iter::once(None).chain(Browse::TYPES.into_iter().map(Some));
-        for (i, ty) in types.enumerate() {
-            let on = ty == current;
-            let color = if on {
-                theme::vermilion()
-            } else {
-                theme::muted()
-            };
-            let icon = match ty {
-                Some(which) => browse_glyph(which, color),
-                None => icons::browse_icon(color).into_any_element(),
-            };
-            card = card.child(Self::header_row(
-                format!("type-{i}"),
-                icon,
-                ty.map(Browse::label).unwrap_or("All").to_string(),
-                on,
-                cx.listener(move |shell, _, _, cx| shell.choose_type(target, ty, cx)),
-            ));
-        }
-        card
     }
 
     /// The source menu: Follows, the hashtags and relays picked before,
@@ -2860,9 +2835,23 @@ impl Shell {
             .when(depth > 1 || self.columns_on, |d| {
                 d.child(self.title_row(cx))
             })
-            // The home's source and type, as on Android (D161).
+            // The home's source as its title, and its type tabs (D162).
             .when(depth == 1 && !self.columns_on, |d| {
-                d.children(self.feed_header(MenuFor::Home, theme::ink(), cx))
+                d.children(
+                    self.feed_title(MenuFor::Home, theme::ink(), cx)
+                        .map(|title| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .px_4()
+                                .pb(px(10.0))
+                                .border_b_1()
+                                .border_color(rgb(theme::hairline()))
+                                .child(title)
+                                .children(self.type_tabs(MenuFor::Home, false, cx))
+                        }),
+                )
             })
             // The outbox honesty pill (D26: a state, not an error; §4.4)
             // floats over any pane — queued notes are the SHELL's
@@ -3041,9 +3030,9 @@ impl Shell {
                                 } else {
                                     theme::muted()
                                 };
-                                // A feed column's name is its source and
-                                // type, each a menu (D161).
-                                match self.feed_header(MenuFor::Column(i), color, cx) {
+                                // A feed column's name is its source, a
+                                // menu (D162).
+                                match self.feed_title(MenuFor::Column(i), color, cx) {
                                     Some(header) => header.into_any_element(),
                                     None => div()
                                         .text_size(px(theme::T_UI))
@@ -3072,6 +3061,11 @@ impl Shell {
                                         .child("×"),
                                 )
                             }),
+                    )
+                    // The column's type tabs, under its header (D162).
+                    .children(
+                        self.type_tabs(MenuFor::Column(i), col_w < TABS_AS_ICONS_BELOW, cx)
+                            .map(|tabs| div().px_2().pb(px(8.0)).child(tabs)),
                     )
                     .child(element)
                     // The width drag handle: a thin hit strip straddling
