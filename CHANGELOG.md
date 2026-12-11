@@ -6,15 +6,17 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
-## 0.18.0 - unreleased
+## 0.18.0 - 2026-12-10
 
 Keep your place. New posts no longer move what you're reading. They load above you as they arrive, and a pill at the top says how many are waiting, even when you're at the top, so the feed never changes while you look away. Click it to jump to the newest, or scroll up to reach them. Right-click the pill to hide it until you restart Satori, or for good; Settings, Feed brings it back. Before, any refresh that added posts could jump the timeline.
 
-Choose what your feed shows, as on Android. The feed's title is where its posts come from, the people you follow, a hashtag or a relay: click it to choose another. Tabs under it pick the type: All, Notes, Articles, Photos, Videos or Polls. In columns mode each feed column's header does the same, and hashtag and relay columns now work like any other feed. The + button adds a new feed column as often as you like, so you can keep Follows on All beside Follows on Articles. Satori remembers your choices, and switching back to one returns you to where you were. Browse has left the sidebar, since the tabs show the same posts, and the `a` key now shows only articles in the feed you're on.
+Choose what your feed shows, as on Android. The feed's title is where its posts come from, the people you follow, a hashtag or a relay: click it to choose another. Tabs under it pick the type: All, Notes, Articles, Photos, Videos or Polls. Satori remembers your choices, and switching back to one returns you to where you were. Browse has left the sidebar, since the tabs show the same posts, and the `a` key now shows only articles in the feed you're on.
+
+Columns work the same way. Each feed column's header is its title and tabs, and hashtag and relay columns are now feeds like any other. The + button adds a new feed column as often as you like, so you can keep Follows on All beside Follows on Articles, and a new column is briefly highlighted so you can see where it went.
 
 Back to top everywhere. The round button at the bottom right, which feeds already had, now shows on threads, articles, profiles and relay columns too, once you're a few posts down. The Home key scrolls any page to the top.
 
-Fixes: a repost could show a note its named author never wrote. Satori now checks the reposted note's signature and shows nothing if it doesn't match. The row under the pointer in the + menu went blank. A new column is briefly highlighted, so you can see where the row scrolled to. Removing a column to the left of the focused one moved the focus to the next column over. An edited article could show twice, once as it was and once as it is now. Satori now shows each article, and anything else its author can edit, once, as its newest version, in the place the first one held. A repost of an edited article shows it as it is now.
+Fixes: an edited article could show twice, once as it was and once as it is now. Satori now shows each article, and anything else its author can edit, once, as its newest version, in the place the first one held, and a repost of an edited article shows it as it is now. A repost could show a note its named author never wrote; Satori now checks the reposted note's signature and shows nothing if it doesn't match. The row under the pointer in the + menu went blank. Removing a column to the left of the focused one moved the focus to the next column over.
 
 ## 0.17.1 - 2026-12-10
 
