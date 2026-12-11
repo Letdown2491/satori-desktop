@@ -268,6 +268,7 @@ impl Core {
                 let me = active.me();
                 let stored =
                     Self::latest_list_event(active, me, Kind::Custom(30003), Some(&d)).await;
+                let next_at = super::write::newer_than(stored.as_ref());
                 let (tags, content) = match stored {
                     Some(ev) => (ev.tags.clone().to_vec(), ev.content.clone()),
                     None => (vec![Tag::identifier(d.clone())], String::new()),
@@ -275,8 +276,7 @@ impl Core {
                 // The relay hint, as Android adds it.
                 let entry = add.then(|| crate::seen::hint_tag(id, &author));
                 let tags = bookmark_set_tags(tags, id, entry);
-                let unsigned =
-                    UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(30003), tags, content);
+                let unsigned = UnsignedEvent::new(me, next_at, Kind::Custom(30003), tags, content);
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await
             })

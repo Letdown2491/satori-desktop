@@ -1070,6 +1070,7 @@ impl Core {
                     // even when the mirror has not been refreshed.
                     let stored =
                         Self::latest_list_event(active, me, Kind::Custom(10003), None).await;
+                    let next_at = newer_than(stored.as_ref());
                     let mirror: Vec<String> = core
                         .own_bookmarked
                         .lock()
@@ -1093,7 +1094,7 @@ impl Core {
                     let content = active.signer.nip44_encrypt_self(&me, &plain).await?;
                     let unsigned = UnsignedEvent::new(
                         me,
-                        Timestamp::now(),
+                        next_at,
                         Kind::Custom(10003),
                         stored
                             .map(|ev| ev.tags.clone().to_vec())
@@ -1111,6 +1112,7 @@ impl Core {
                     let stored =
                         Self::latest_list_event(active, me, Kind::Custom(30001), Some("bookmarks"))
                             .await;
+                    let next_at = newer_than(stored.as_ref());
                     let mut raw: Vec<Tag> = stored
                         .map(|ev| ev.tags.clone().to_vec())
                         .unwrap_or_default();
@@ -1121,8 +1123,7 @@ impl Core {
                     if !present {
                         raw.push(Tag::event(target.id));
                     }
-                    let unsigned =
-                        UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(30001), raw, "");
+                    let unsigned = UnsignedEvent::new(me, next_at, Kind::Custom(30001), raw, "");
                     let signed = active.sign_report(unsigned).await?;
                     Self::commit(active, &signed, tx).await?;
                 }
@@ -1146,6 +1147,7 @@ impl Core {
                 // cold-start wire fetch guards a fresh install's first
                 // un-bookmark, same as bookmark's.)
                 let stored = Self::latest_list_event(active, me, Kind::Custom(10003), None).await;
+                let next_at = newer_than(stored.as_ref());
                 if let Some(ev) = stored {
                     // A decrypt failure aborts: it used to read as an
                     // empty list and publish that, wiping the private
@@ -1173,13 +1175,8 @@ impl Core {
                         // (plain e-tags from another client, client marks).
                         let mut raw: Vec<Tag> = ev.tags.clone().to_vec();
                         raw.retain(|t| !(t.kind() == "e" && t.content() == Some(hex.as_str())));
-                        let unsigned = UnsignedEvent::new(
-                            me,
-                            Timestamp::now(),
-                            Kind::Custom(10003),
-                            raw,
-                            content,
-                        );
+                        let unsigned =
+                            UnsignedEvent::new(me, next_at, Kind::Custom(10003), raw, content);
                         let signed = active.sign_report(unsigned).await?;
                         Self::commit(active, &signed, tx).await?;
                     }
@@ -1190,13 +1187,14 @@ impl Core {
                 let stored =
                     Self::latest_list_event(active, me, Kind::Custom(30001), Some("bookmarks"))
                         .await;
+                let next_at = newer_than(stored.as_ref());
                 if let Some(ev) = stored {
                     let mut raw: Vec<Tag> = ev.tags.clone().to_vec();
                     let before = raw.len();
                     raw.retain(|t| !(t.kind() == "e" && t.content() == Some(hex.as_str())));
                     if raw.len() < before {
                         let unsigned =
-                            UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(30001), raw, "");
+                            UnsignedEvent::new(me, next_at, Kind::Custom(30001), raw, "");
                         let signed = active.sign_report(unsigned).await?;
                         Self::commit(active, &signed, tx).await?;
                     }
@@ -1299,6 +1297,7 @@ impl Core {
                     let me = active.me();
                     let stored =
                         Self::latest_list_event(active, me, Kind::Custom(10001), None).await;
+                    let next_at = newer_than(stored.as_ref());
                     let mut raw: Vec<Tag> = stored
                         .map(|ev| ev.tags.clone().to_vec())
                         .unwrap_or_default();
@@ -1307,8 +1306,7 @@ impl Core {
                     if pin {
                         raw.push(Tag::event(id));
                     }
-                    let unsigned =
-                        UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(10001), raw, "");
+                    let unsigned = UnsignedEvent::new(me, next_at, Kind::Custom(10001), raw, "");
                     let signed = active.sign_report(unsigned).await?;
                     Self::commit(active, &signed, tx).await?;
                     let ids = super::pinned_ids(&signed);
@@ -1642,6 +1640,7 @@ impl Core {
             Box::pin(async move {
                 let me = active.me();
                 let stored = Self::latest_list_event(active, me, Kind::ContactList, None).await;
+                let next_at = newer_than(stored.as_ref());
                 let tags: Vec<Tag> = stored
                     .as_ref()
                     .map(|ev| ev.tags.clone().to_vec())
@@ -1653,8 +1652,7 @@ impl Core {
                 let Some(tags) = contact_list_tags(tags, &active.follows, who, follow) else {
                     return Ok(()); // the refusal rule: nothing to publish
                 };
-                let unsigned =
-                    UnsignedEvent::new(me, Timestamp::now(), Kind::ContactList, tags, content);
+                let unsigned = UnsignedEvent::new(me, next_at, Kind::ContactList, tags, content);
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await?;
                 let _ = core.with_session(active, |a| {
@@ -1686,6 +1684,7 @@ impl Core {
                 let me = active.me();
                 let hex = who.to_string();
                 let stored = Self::latest_list_event(active, me, Kind::Custom(10000), None).await;
+                let next_at = newer_than(stored.as_ref());
                 let mut mirror: Vec<String> = core.with_session(active, |_| {
                     core.muted.lock().iter().map(PublicKey::to_hex).collect()
                 })?;
@@ -1726,7 +1725,7 @@ impl Core {
                 let plain = list_json(&entries);
                 let content = active.signer.nip44_encrypt_self(&me, &plain).await?;
                 let unsigned =
-                    UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(10000), tags, content);
+                    UnsignedEvent::new(me, next_at, Kind::Custom(10000), tags, content);
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await?;
                 // The mirror becomes the published key set (D89 audit): it
@@ -1787,6 +1786,7 @@ impl Core {
                 let res: Result<()> = async {
                 let me = active.me();
                 let stored = Self::latest_list_event(active, me, Kind::Custom(10000), None).await;
+                let next_at = newer_than(stored.as_ref());
                 let mut tags: Vec<Tag> = stored
                     .as_ref()
                     .map(|ev| ev.tags.clone().to_vec())
@@ -1822,7 +1822,7 @@ impl Core {
                 let plain = list_json(&entries);
                 let content = active.signer.nip44_encrypt_self(&me, &plain).await?;
                 let unsigned =
-                    UnsignedEvent::new(me, Timestamp::now(), Kind::Custom(10000), tags, content);
+                    UnsignedEvent::new(me, next_at, Kind::Custom(10000), tags, content);
                 let signed = active.sign_report(unsigned).await?;
                 Self::commit(active, &signed, tx).await?;
                 let (words, hashtags, threads) = mute_list_rules(&entries, &signed);
@@ -2137,5 +2137,42 @@ impl Core {
             let _ = pool.client().unsubscribe(output.id()).await;
         });
         rx
+    }
+}
+
+/// A list's next version: now, or a second past the version it replaces
+/// when that is as new (two edits in one second, or a clock running
+/// behind). Relays keep only the newer of two versions and refuse a tie,
+/// so the second edit would be lost.
+pub(super) fn newer_than(prev: Option<&Event>) -> Timestamp {
+    let now = Timestamp::now().as_secs();
+    Timestamp::from(prev.map_or(now, |ev| now.max(ev.created_at.as_secs() + 1)))
+}
+
+#[cfg(test)]
+mod newer_than_tests {
+    use super::*;
+
+    fn list_at(secs: u64) -> Event {
+        let keys = Keys::generate();
+        let unsigned = UnsignedEvent::new(
+            keys.public_key(),
+            Timestamp::from(secs),
+            Kind::Custom(10000),
+            [],
+            "",
+        );
+        keys.sign_event(unsigned).unwrap()
+    }
+
+    #[test]
+    fn a_list_edit_is_always_newer_than_the_list_it_replaces() {
+        let now = Timestamp::now().as_secs();
+        assert!(newer_than(None).as_secs() >= now);
+        // Edited this second: the next version is a second later.
+        assert_eq!(newer_than(Some(&list_at(now + 5))).as_secs(), now + 6);
+        // An old list: the next version is now.
+        let next = newer_than(Some(&list_at(now - 600))).as_secs();
+        assert!(next >= now && next < now + 5);
     }
 }
