@@ -271,29 +271,79 @@ pub fn toggle_reaction<H: Host>(host: &mut H, ev: &Event, content: &str, cx: &mu
     cx.notify();
 }
 
-/// Optimistic repost (NIP-18 kind 6): the glyph flips vermilion now, the
-/// event waits out the undo window in core (the shell's toast carries
-/// Undo), and a failure — or an undo — rolls the glyph back.
+/// Reposts still waiting out the undo window, by the post they repost:
+/// the hold's token, so "Undo repost" can cancel one from any view (you
+/// can repost in the feed and open the thread before it goes out).
+static REPOST_HOLDS: std::sync::LazyLock<parking_lot::Mutex<HashMap<EventId, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Repost `ev`, or take your repost back (NIP-18 kind 6). Optimistic: the
+/// glyph changes now and a failure puts it back. A new repost waits out
+/// the undo window in core (the shell's toast carries Undo too); taking it
+/// back cancels the hold while it waits, or asks your relays to delete it
+/// once it has gone out.
 pub fn toggle_repost<H: Host>(host: &mut H, ev: &Event, cx: &mut Context<H>) {
     let id = ev.id;
-    if !host.engagement().reposted.insert(id) {
+    if host.engagement().reposted.contains(&id) {
+        undo_repost(host, id, cx);
         return;
     }
+    host.engagement().reposted.insert(id);
     host.touched();
     let mut rx = host.core().repost(ev);
     cx.spawn(async move |this, cx| {
         while let Some(pv) = rx.recv().await {
             match pv {
+                PublishEvent::Held { token, .. } => {
+                    REPOST_HOLDS.lock().insert(id, token);
+                }
+                PublishEvent::Committed { .. } => {
+                    REPOST_HOLDS.lock().remove(&id);
+                    return;
+                }
                 PublishEvent::Failed { .. } | PublishEvent::Undone { .. } => {
+                    REPOST_HOLDS.lock().remove(&id);
+                    let failed = matches!(pv, PublishEvent::Failed { .. });
                     let _ = this.update(cx, |host, cx| {
                         host.engagement().reposted.remove(&id);
-                        host.whisper("That repost didn't go through. Try again.".into());
+                        if failed {
+                            host.whisper("That repost didn't go through. Try again.".into());
+                        }
                         host.touched();
                         cx.notify();
                     });
                     return;
                 }
                 _ => {}
+            }
+        }
+    })
+    .detach();
+    cx.notify();
+}
+
+/// "Undo repost": cancel the hold if the repost is still waiting, or
+/// delete the one that went out (core's `unrepost`, a kind 5 with its `k`).
+fn undo_repost<H: Host>(host: &mut H, id: EventId, cx: &mut Context<H>) {
+    host.engagement().reposted.remove(&id);
+    host.touched();
+    if let Some(token) = REPOST_HOLDS.lock().remove(&id) {
+        // The repost's own listener sees Undone and settles the rest.
+        host.core().undo(token);
+        cx.notify();
+        return;
+    }
+    let mut rx = host.core().unrepost(id);
+    cx.spawn(async move |this, cx| {
+        while let Some(pv) = rx.recv().await {
+            if let PublishEvent::Failed { .. } = pv {
+                let _ = this.update(cx, |host, cx| {
+                    host.engagement().reposted.insert(id);
+                    host.whisper("That repost couldn't be taken back. Try again.".into());
+                    host.touched();
+                    cx.notify();
+                });
+                return;
             }
         }
     })
