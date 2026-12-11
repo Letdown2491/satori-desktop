@@ -1296,8 +1296,9 @@ impl Core {
                     let fetched = active.pool.get(filter).await.unwrap_or_default();
                     // Addressable events: newest replaces (NIP-01). Relays
                     // can answer with several versions, and the set is
-                    // ordered by id, not date (#104).
-                    ev = crate::edits::newest(fetched);
+                    // ordered by id, not date (#104). Only events at the
+                    // address asked for count.
+                    ev = crate::edits::newest_at(fetched, kind, &author, &identifier);
                 }
                 // (no explicit save: the SDK persists what it receives)
                 let profile = match &ev {

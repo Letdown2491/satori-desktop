@@ -54,6 +54,23 @@ pub fn newest(events: impl IntoIterator<Item = Event>) -> Option<Event> {
         .reduce(|best, ev| if newer(&ev, &best) { ev } else { best })
 }
 
+/// The newest of `events` at one address (`kind`, `author`, `d`). The
+/// rest are dropped: the client doesn't check that relays answer what was
+/// asked, so a relay could send someone else's post, dated later, to take
+/// its place.
+pub fn newest_at(
+    events: impl IntoIterator<Item = Event>,
+    kind: u16,
+    author: &PublicKey,
+    d: &str,
+) -> Option<Event> {
+    newest(events.into_iter().filter(|ev| {
+        u16::from(ev.kind) == kind
+            && ev.pubkey == *author
+            && ev.tags.identifier().unwrap_or_default() == d
+    }))
+}
+
 /// What [`Versions::admit`] decided for an incoming event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admit {
@@ -241,5 +258,24 @@ mod tests {
         assert_eq!(v.admit(&new), Admit::Replaces(old.id));
         v.forget(&old.id);
         assert_eq!(v.len(), 1);
+    }
+
+    #[test]
+    fn only_events_at_the_address_count() {
+        let me = Keys::generate();
+        let other = Keys::generate();
+        let mine = ev(&me, 30023, Some("a"), 10, "mine");
+        // A relay answers with someone else's post, and one of mine at
+        // another address, both dated later.
+        let theirs = ev(&other, 30023, Some("a"), 99, "theirs");
+        let elsewhere = ev(&me, 30023, Some("b"), 99, "elsewhere");
+        let got = newest_at(
+            [theirs, elsewhere, mine.clone()],
+            30023,
+            &me.public_key(),
+            "a",
+        );
+        assert_eq!(got.map(|e| e.id), Some(mine.id));
+        assert!(newest_at([], 30023, &me.public_key(), "a").is_none());
     }
 }

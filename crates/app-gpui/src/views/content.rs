@@ -1191,8 +1191,13 @@ pub(crate) fn time_toggle(id: impl Into<SharedString>, time: String) -> gpui::St
 
 /// The note a kind-6/16 repost carries (Amethyst's repost guard: a repost
 /// is not content of its own — the body is the boosted note's card).
+///
+/// The inner note is only JSON in the repost's content, so its id and
+/// signature are checked: otherwise anyone could "repost" a note its named
+/// author never wrote, and it would show under their name.
 pub(crate) fn repost_inner(ev: &Event) -> Option<Event> {
     let inner = serde_json::from_str::<Event>(&ev.content).ok()?;
+    inner.verify().ok()?;
     (inner.kind == Kind::TextNote || super::cards::is_feed_kind(inner.kind)).then_some(inner)
 }
 
@@ -2716,6 +2721,26 @@ pub(crate) fn compact_card<V: EventEmitter<Nav> + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repost's inner note shows only if its author signed it.
+    #[test]
+    fn a_repost_of_a_forged_note_shows_nothing() {
+        let author = Keys::generate();
+        let reposter = Keys::generate();
+        let real = EventBuilder::new(Kind::TextNote, "I wrote this")
+            .finalize(&author)
+            .expect("signs");
+        let repost = |content: String| {
+            EventBuilder::new(Kind::Repost, content)
+                .finalize(&reposter)
+                .expect("signs")
+        };
+        let honest = repost(real.as_json());
+        assert_eq!(repost_inner(&honest).map(|e| e.id), Some(real.id));
+        // The same note with its words changed: the signature no longer fits.
+        let forged = real.as_json().replace("I wrote this", "I never wrote this");
+        assert!(repost_inner(&repost(forged)).is_none());
+    }
 
     /// An extension-less blossom URL alone on a line classifies as a
     /// picture (the byte-sniff fallback path), so the gallery section
