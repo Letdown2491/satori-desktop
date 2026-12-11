@@ -121,6 +121,15 @@ impl Core {
         self.publish_task(move |active, _tx| {
             Box::pin(async move {
                 let me = active.me;
+                // Where it goes first: no point asking the signer for a
+                // message that can't be delivered.
+                let peer_relays = Self::dm_publish_relays(active, peer).await;
+                if peer_relays.is_empty() {
+                    return Err(LoginError::Other(
+                        "They haven't said where they receive messages, so it can't be delivered."
+                            .into(),
+                    ));
+                }
                 let rumor = dms::rumor(me, peer, &text, reply_to);
                 let json = rumor.as_json();
                 let to_peer = active.signer.nip44_encrypt_to(&peer, &json).await?;
@@ -135,13 +144,6 @@ impl Core {
                 let wrap_peer = dms::wrap(&seal_peer, peer).map_err(bad)?;
                 let wrap_self = dms::wrap(&seal_self, me).map_err(bad)?;
 
-                let peer_relays = Self::dm_publish_relays(active, peer).await;
-                if peer_relays.is_empty() {
-                    return Err(LoginError::Other(
-                        "They haven't said where they receive messages, so it can't be delivered."
-                            .into(),
-                    ));
-                }
                 let report = active.pool.publish(&wrap_peer, &peer_relays).await;
                 if !report.accepted() {
                     return Err(LoginError::Other(
