@@ -14,6 +14,10 @@
 //! no install id and were shared: [`load`] copies them into this
 //! install's entry and leaves them in place, because another install may
 //! still need them.
+//!
+//! Server mode (#133, satori-web in a container, D155) skips the keyring
+//! entirely: there's no Secret Service there, so every secret goes
+//! straight to its 0600 file and no call waits out the keyring deadline.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -180,6 +184,19 @@ fn path_hash(dir: &std::path::Path) -> String {
     )
 }
 
+static FILES_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Server mode: keep every secret in its 0600 file and never touch the
+/// keyring (#133). Call once at startup, before any sign-in; desktop
+/// never calls it.
+pub fn use_files_only() {
+    FILES_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn files_only() -> bool {
+    FILES_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// This install's keyring user name for a slot.
 fn user(name: &str) -> String {
     format!("{name}:{}", install_id())
@@ -216,6 +233,9 @@ pub async fn store(name: &'static str, secret: &str) -> Result<()> {
     let name = name.to_string();
     // Zeroized on drop: our copy of the secret never lingers in freed heap.
     let secret = Zeroizing::new(secret.to_string());
+    if files_only() {
+        return file_store(&name, &secret);
+    }
     let stored: bool = {
         let (u, v) = (user(&name), secret.clone());
         with_deadline(move || vault::set(SERVICE, &u, &v).map(|_| true))
@@ -240,6 +260,9 @@ pub async fn store(name: &'static str, secret: &str) -> Result<()> {
 /// The round-trip copy is `Zeroizing`: dropped memory is wiped (#31
 /// hardening).
 pub async fn load(name: &str) -> Result<Option<Zeroizing<String>>> {
+    if files_only() {
+        return file_load(name);
+    }
     let own: Option<Zeroizing<String>> = {
         let u = user(name);
         with_deadline(move || Ok(vault::get(SERVICE, &u)?.map(Zeroizing::new)))
@@ -296,7 +319,9 @@ pub fn delete(name: &'static str) {
         if !ticket_live(name, ticket) {
             return; // superseded: a newer store or delete owns this slot
         }
-        let _ = vault::delete(SERVICE, &own);
+        if !files_only() {
+            let _ = vault::delete(SERVICE, &own);
+        }
         if ticket_live(name, ticket) {
             let _ = std::fs::remove_file(&file);
         }
@@ -528,5 +553,38 @@ mod tests {
         vault::set(SERVICE, NWC_SECRET, "someone-elses").unwrap();
         assert_eq!(load_now(&rt, NWC_SECRET).as_deref(), Some("from-file"));
         vault::delete(SERVICE, NWC_SECRET).unwrap();
+    }
+
+    /// Server mode (#133): secrets live only in the file, even with a
+    /// working keyring, and a keyring entry is never read.
+    #[test]
+    fn server_mode_uses_only_the_file() {
+        use std::sync::atomic::Ordering;
+        let env = crate::test_env::EnvGuard::new("secrets-server");
+        let rt = rt();
+        use_install(&env.dir().join("web"));
+        vault::set(SERVICE, &user(NWC_SECRET), "in-the-keyring").unwrap();
+        FILES_ONLY.store(true, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(|| {
+            assert_eq!(load_now(&rt, NWC_SECRET), None, "the keyring isn't read");
+            rt.block_on(store(BUNKER_CLIENT_SECRET, "client")).unwrap();
+            assert!(fallback_path(BUNKER_CLIENT_SECRET).exists());
+            assert_eq!(
+                vault::get(SERVICE, &user(BUNKER_CLIENT_SECRET)).unwrap(),
+                None
+            );
+            assert_eq!(
+                load_now(&rt, BUNKER_CLIENT_SECRET).as_deref(),
+                Some("client")
+            );
+            delete(BUNKER_CLIENT_SECRET);
+            settle();
+            assert!(!fallback_path(BUNKER_CLIENT_SECRET).exists());
+        });
+        FILES_ONLY.store(false, Ordering::SeqCst);
+        vault::delete(SERVICE, &user(NWC_SECRET)).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
