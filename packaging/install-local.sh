@@ -3,7 +3,7 @@
 # flatpak replaces it: sandbox runtime carries its own libs and icons).
 #
 # Build first, in the dev container (DESIGN.md D13):
-#   podman run --rm -v satori-cargo:/usr/local/cargo -v "$PWD:/srv:Z" \
+#   podman run --rm -v satori-cargo:/usr/local/cargo:z -v "$PWD:/srv:z" \
 #     -w /srv satori-dev cargo build --release
 # Then:
 #   ./packaging/install-local.sh
@@ -15,7 +15,7 @@ BIN=target/release/satori-desktop
 
 if [ ! -x "$BIN" ]; then
     echo "no release binary — build it first:"
-    echo "  podman run --rm -v satori-cargo:/usr/local/cargo -v \"\$PWD:/srv:Z\" \\"
+    echo "  podman run --rm -v satori-cargo:/usr/local/cargo:z -v \"\$PWD:/srv:z\" \\"
     echo "    -w /srv satori-dev cargo build --release"
     exit 1
 fi

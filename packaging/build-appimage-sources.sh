@@ -6,7 +6,7 @@
 # ubuntu:24.04 as root, soon after build-appimage.sh: the archive drops
 # superseded versions, and a missing one fails the run.
 #
-#   podman run --rm -v "$PWD:/srv:Z" -w /srv ubuntu:24.04 \
+#   podman run --rm -v "$PWD:/srv:z" -w /srv ubuntu:24.04 \
 #     bash packaging/build-appimage-sources.sh <version>
 set -euo pipefail
 

@@ -1,7 +1,7 @@
 # Dev image — the host is bootc (Fedora atomic) and has no GTK dev headers.
 # Build:  podman build -t satori-dev -f Containerfile.dev
-# Check:  podman run --rm -v "$PWD:/srv:Z" -w /srv satori-dev cargo check --workspace
-# (:Z relabels the mount for SELinux on atomic hosts.)
+# Check:  podman run --rm -v "$PWD:/srv:z" -w /srv satori-dev cargo check --workspace
+# (:z relabels the mount for SELinux on atomic hosts.)
 # The vulkan/wayland/fontconfig/clang packages exist for the GPUI UI crate
 # (crates/app-gpui, D13); gtk4/libadwaita remain for crates/app until P4.
 

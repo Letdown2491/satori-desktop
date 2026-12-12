@@ -2,7 +2,7 @@
 # Build the Alpine apk (musl). Runs INSIDE an alpine:3.22 container,
 # never on the host — abuild refuses root, and the deps are alpine's:
 #
-#   podman run --rm -v "$PWD:/srv:Z" -w /srv alpine:3.22 sh packaging/build-apk.sh <version>
+#   podman run --rm -v "$PWD:/srv:z" -w /srv alpine:3.22 sh packaging/build-apk.sh <version>
 #
 # release.yml's apk job calls the same script (its container: is this
 # image), so CI and local builds share one code path.
@@ -12,8 +12,8 @@
 #   the toolchain is rustup's stable, installed for the builder user.
 # - There is no libxkbcommon-x11-dev: the x11 bits ship inside
 #   libxkbcommon-dev itself (unlike debian/fedora's split).
-# - One build at a time: concurrent containers mounting the same
-#   volumes :Z fight over the SELinux labels.
+# - Mount with :z, the shared SELinux label: :Z gives the files to the
+#   newest container alone and locks the others out.
 set -eu
 
 VERSION="${1:?usage: build-apk.sh <version> (e.g. 0.5.0)}"

@@ -3,7 +3,7 @@
 # INSIDE an ubuntu:24.04 container as root, never on the host: the
 # bundled libraries must come from the distro the binary was built on.
 #
-#   podman run --rm -v "$PWD:/srv:Z" -w /srv ubuntu:24.04 \
+#   podman run --rm -v "$PWD:/srv:z" -w /srv ubuntu:24.04 \
 #     bash packaging/build-appimage.sh <version> [binary]
 #
 # The binary defaults to target/release/satori-desktop. The result lands

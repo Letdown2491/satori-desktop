@@ -13,10 +13,10 @@
 # satori-dev container is Fedora 44 (2.43) and its binary dies in the
 # sandbox with "version `GLIBC_2.43' not found". Local flatpak builds:
 #
-#   podman run --rm -v satori-cargo:/usr/local/cargo \
-#     -v "$HOME/.rustup:/mnt/rustup:ro,Z" -v "$HOME/.cargo/bin:/opt/rustbin:ro,Z" \
-#     -v "$PWD:/srv:Z" -w /srv ubuntu:24.04 bash -c '
-#       export RUSTUP_HOME=/mnt/rustup PATH=/opt/rustbin:$PATH
+#   podman run --rm -v satori-cargo:/usr/local/cargo:z \
+#     -v "$HOME/.rustup:/mnt/rustup:ro,z" -v "$HOME/.cargo/bin:/opt/rustbin:ro,z" \
+#     -v "$PWD:/srv:z" -w /srv ubuntu:24.04 bash -c '
+#       export CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/mnt/rustup PATH=/opt/rustbin:$PATH
 #       apt-get update -qq && apt-get install -y -qq pkg-config \
 #         libfontconfig-dev libfreetype-dev libxkbcommon-dev \
 #         libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev \
