@@ -872,17 +872,11 @@ impl Core {
             Box::pin(async move {
                 let data = crate::nip::calendar::parse(&calendar)
                     .ok_or_else(|| LoginError::Resume("bad calendar event".into()))?;
-                let a = crate::nip::calendar::a_tag(&data, &calendar.pubkey);
                 let unsigned = UnsignedEvent::new(
                     active.me(),
                     Timestamp::now(),
                     Kind::Custom(31925),
-                    [
-                        Tag::custom("a", [a]),
-                        Tag::event(calendar.id),
-                        Tag::public_key(calendar.pubkey),
-                        Tag::custom("status", [status]),
-                    ],
+                    crate::nip::calendar::rsvp_tags(&calendar, &data, &status),
                     "",
                 );
                 let signed = active.sign_report(unsigned).await?;

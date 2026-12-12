@@ -880,9 +880,20 @@ fn fmt_when(data: &calendar::CalendarData) -> String {
             mi
         )
     };
-    match data.end {
-        Some(end) => format!("{} – {}", fmt(data.start), fmt(end)),
-        None => fmt(data.start),
+    // A date event is whole days (its time would read midnight): show the
+    // day, without the clock.
+    let at = |secs: u64| {
+        let s = fmt(secs);
+        if data.is_dates() {
+            s.rsplit_once(' ')
+                .map_or(s.clone(), |(day, _)| day.to_string())
+        } else {
+            s
+        }
+    };
+    match data.shown_end() {
+        Some(end) => format!("{} – {}", at(data.start), at(end)),
+        None => at(data.start),
     }
 }
 

@@ -71,8 +71,41 @@ pub fn emoji_tags(ev: &Event) -> Vec<(String, String)> {
         .collect()
 }
 
+/// An ISO 8601 calendar date (`YYYY-MM-DD`) as seconds at its UTC
+/// midnight: a search's `since:2026-01-31`, a NIP-52 date event's day.
+pub fn iso_date(v: &str) -> Option<u64> {
+    let mut parts = v.split('-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return None;
+    }
+    let (y, m, d): (i64, u32, u32) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400).ok()
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn iso_dates_are_utc_midnights() {
+        assert_eq!(iso_date("1970-01-01"), Some(0));
+        assert_eq!(iso_date("2020-09-06"), Some(1_599_350_400));
+        assert_eq!(iso_date("2024-02-29"), Some(1_709_164_800));
+        assert_eq!(iso_date("2020-9-6"), None);
+        assert_eq!(iso_date("2020-13-01"), None);
+        assert_eq!(iso_date("1599350400"), None);
+    }
     use super::*;
 
     fn ev_with(tags: Vec<Tag>) -> Event {

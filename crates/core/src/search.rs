@@ -188,33 +188,11 @@ fn parse_when(v: &str, now: u64) -> Option<u64> {
             'h' => 3600,
             'd' => 86_400,
             'w' => 604_800,
-            _ => return parse_date(v),
+            _ => return crate::nip::fields::iso_date(v),
         };
         return Some(now.saturating_sub(n.saturating_mul(per)));
     }
-    parse_date(v)
-}
-
-/// A calendar date, as seconds at its UTC midnight.
-fn parse_date(v: &str) -> Option<u64> {
-    let mut parts = v.split('-');
-    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
-        return None;
-    }
-    let (y, m, d): (i64, u32, u32) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m as i64 + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days * 86_400).ok()
+    crate::nip::fields::iso_date(v)
 }
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg"];
