@@ -137,8 +137,9 @@ fn http() -> &'static reqwest::Client {
             .timeout(std::time::Duration::from_secs(15))
             // Same authority as upload.rs's client: every dial re-walks
             // SafeResolver, and redirect hops stay on safe public hosts.
-            // Under Tor (tor.rs) the transport carries the fetch and Tor
-            // resolves the name; otherwise the guarded resolver below does.
+            // The transport carries every fetch (socks.rs): it screens the
+            // name to public addresses, or hands it to Tor. The resolver
+            // below only matters if the proxy is ever taken out.
             .proxy(reqwest::Proxy::custom(crate::socks::http_proxy))
             .dns_resolver(std::sync::Arc::new(crate::net_guard::SafeResolver))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {

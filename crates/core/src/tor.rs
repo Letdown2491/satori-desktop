@@ -141,7 +141,10 @@ fn route_with(host: &str, tor: bool, mode: PrivacyMode) -> Route {
 pub fn relay_proxy() -> nostr_sdk::prelude::Proxy {
     // Without the transport nothing connects: a closed port fails.
     nostr_sdk::prelude::Proxy::custom(|_| {
-        Some(crate::socks::shared().unwrap_or_else(|| ([127, 0, 0, 1], 9).into()))
+        Some(
+            crate::socks::shared(crate::socks::Use::Relay)
+                .unwrap_or_else(|| ([127, 0, 0, 1], 9).into()),
+        )
     })
 }
 

@@ -61,8 +61,9 @@ fn http() -> &'static reqwest::Client {
             // Without it a blossom host that rebinds between paste screening
             // and upload dials the private network carrying a signed BUD-02
             // bearer event (TOCTOU the string guard cannot see).
-            // Under Tor (tor.rs) the transport carries the fetch and Tor
-            // resolves the name; otherwise the guarded resolver below does.
+            // The transport carries every fetch (socks.rs): it screens the
+            // name to public addresses, or hands it to Tor. The resolver
+            // below only matters if the proxy is ever taken out.
             .proxy(reqwest::Proxy::custom(crate::socks::http_proxy))
             .dns_resolver(std::sync::Arc::new(net_guard::SafeResolver))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {

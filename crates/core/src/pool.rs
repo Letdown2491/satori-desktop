@@ -333,7 +333,7 @@ impl Pool {
         // user-chosen set dials through it — resolution pinned
         // fail-closed to public unicast. If loopback won't bind there
         // is NO unpinned fallback: the pool refuses to exist.
-        let screening = crate::socks::spawn()
+        let screening = crate::socks::spawn(crate::socks::Use::Relay)
             .await
             .map_err(|e| SdkError::other(format!("screening transport: {e}")))?;
         let socks_addr = screening.addr();

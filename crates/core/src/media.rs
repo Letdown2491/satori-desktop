@@ -160,8 +160,9 @@ fn http() -> &'static reqwest::Client {
             // connection — first party, every redirect hop, every retry —
             // re-walks it, so a rebinding rotation between hops re-runs
             // the check.
-            // Under Tor (tor.rs) the transport carries the fetch and Tor
-            // resolves the name; otherwise the guarded resolver below does.
+            // The transport carries every fetch (socks.rs): it screens the
+            // name to public addresses, or hands it to Tor. The resolver
+            // below only matters if the proxy is ever taken out.
             .proxy(reqwest::Proxy::custom(crate::socks::http_proxy))
             .dns_resolver(std::sync::Arc::new(SafeResolver))
             // F5 (four-lens review): reqwest's DEFAULT policy follows up to

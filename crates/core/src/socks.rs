@@ -4,16 +4,16 @@
 //! connector hook), but it accepts a per-relay SOCKS5 proxy policy
 //! (`Proxy::custom`, evaluated at connect time). So the guard goes
 //! where the dial goes: this module runs a loopback SOCKS5 server and
-//! pool.rs points every NON-user relay at it. The server never sees a
+//! pool.rs points every relay at it. The server never sees a
 //! hostname it hasn't screened:
 //!
 //! - IP-literal targets: [`net_guard::is_public_unicast_ip`] or refused.
 //! - Domain targets: [`net_guard::resolve_pinned_public`] — fail closed
 //!   on any non-public answer (a public/private mix poisons the name).
-//! - User-entered relays never arrive here at all: pool.rs's policy
-//!   closure returns `None` (direct dial) for the exemption set, which
-//!   remote data can never join (net_guard.rs, "the user-relay
-//!   exemption").
+//! - User-entered relays skip the screen: they're in the exemption set,
+//!   which remote data can never join (net_guard.rs, "the user-relay
+//!   exemption"). Only relay connections get that ([`Use`]); server
+//!   fetches have their own listener and are always screened.
 //!
 //! This is also the M5 Tor seam (DESIGN.md D7): when the transport
 //! lands, the server's connect step forwards to the bundled tor's
@@ -39,6 +39,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Dial timeout for the screened connect (relay-latency budgets live
 /// one layer up; this only bounds TCP connect + the screens).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one address gets before the next is tried beside it.
+const NEXT_ADDRESS: Duration = Duration::from_millis(300);
+/// The most addresses tried for one connection: the answer to a lookup is
+/// the other side's to write.
+const MAX_ADDRESSES: usize = 8;
 
 /// A running screening server. Dropping it stops accepting (the accept
 /// task aborts); live connections drain naturally as the pool's relays
@@ -61,11 +66,21 @@ impl Drop for ScreeningSocks {
     }
 }
 
+/// What a transport server carries. Only relay connections keep the
+/// user's exemption from the screen (net_guard's ledger): a fetch's
+/// address comes from other people's posts, so allowing a relay on your
+/// own network must not let a post reach that host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Relay,
+    Fetch,
+}
+
 /// Bind `127.0.0.1:0` and serve until dropped. Bind failure is the
 /// caller's problem (no loopback listener = no screened transport =
 /// pool.rs refuses to build the client unpinned; fail closed, not
 /// fall back).
-pub async fn spawn() -> std::io::Result<ScreeningSocks> {
+pub async fn spawn(use_: Use) -> std::io::Result<ScreeningSocks> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
@@ -76,13 +91,13 @@ pub async fn spawn() -> std::io::Result<ScreeningSocks> {
             if !peer.ip().is_loopback() {
                 continue;
             }
-            tokio::spawn(serve_conn(stream));
+            tokio::spawn(serve_conn(stream, use_));
         }
     });
     Ok(ScreeningSocks { addr, task })
 }
 
-async fn serve_conn(stream: tokio::net::TcpStream) {
+async fn serve_conn(stream: tokio::net::TcpStream, use_: Use) {
     let (mut rd, mut wr) = stream.into_split();
     // Greeting: VER NMETHODS METHODS… — accept only the no-auth offer.
     let mut buf = [0u8; 2];
@@ -114,7 +129,7 @@ async fn serve_conn(stream: tokio::net::TcpStream) {
             return;
         }
     };
-    let (outbound, via_tor) = match dial(&target).await {
+    let (outbound, via_tor) = match dial(&target, use_).await {
         Ok(s) => s,
         Err(refusal) => {
             // 0x02: not allowed by ruleset; 0x05: connection refused.
@@ -207,7 +222,7 @@ enum Refusal {
 /// Tor [`crate::tor::BALANCED_TRY`] before going direct; strict and
 /// `.onion` never go direct.
 /// Also says whether the connection went through Tor.
-async fn dial(target: &Target) -> Result<(tokio::net::TcpStream, bool), Refusal> {
+async fn dial(target: &Target, use_: Use) -> Result<(tokio::net::TcpStream, bool), Refusal> {
     let (host, port) = match target {
         Target::Ip(ip, port) => (ip.to_string(), *port),
         Target::Domain(name, port) => (name.trim_end_matches('.').to_string(), *port),
@@ -218,7 +233,7 @@ async fn dial(target: &Target) -> Result<(tokio::net::TcpStream, bool), Refusal>
             .ok()
             .and_then(Result::ok)
     };
-    let direct = || async { direct(target).await.map(|s| (s, false)) };
+    let direct = || async { direct(target, use_).await.map(|s| (s, false)) };
     match crate::tor::route(&target.host()) {
         crate::tor::Route::Refuse => Err(Refusal::NotAllowed),
         crate::tor::Route::Tor => via_tor(crate::tor::TOR_CONNECT)
@@ -233,43 +248,72 @@ async fn dial(target: &Target) -> Result<(tokio::net::TcpStream, bool), Refusal>
     }
 }
 
-/// A direct connection. THE GUARD: anything but the user's own relays is
-/// screened to public addresses first.
-async fn direct(target: &Target) -> Result<tokio::net::TcpStream, Refusal> {
-    let connect = |addr| async move {
-        match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => Ok(s),
-            _ => Err(Refusal::Unreachable),
-        }
-    };
+/// A direct connection. THE GUARD: anything but a connection to one of
+/// the user's own relays is screened to public addresses first.
+async fn direct(target: &Target, use_: Use) -> Result<tokio::net::TcpStream, Refusal> {
     // The user's own relays (and the house indexers) keep their exemption
     // from the screen: they may live on your own network.
-    if let Target::Domain(name, port) = target
-        && crate::net_guard::user_chosen_host(name)
-    {
-        let addr = tokio::net::lookup_host((name.trim_end_matches('.'), *port))
-            .await
-            .ok()
-            .and_then(|mut a| a.next())
-            .ok_or(Refusal::Unreachable)?;
-        return connect(addr).await;
+    if use_ == Use::Relay && crate::net_guard::user_chosen_host(&target.host()) {
+        let addrs = match target {
+            Target::Ip(ip, port) => vec![SocketAddr::new(*ip, *port)],
+            Target::Domain(_, port) => tokio::net::lookup_host((target.host(), *port))
+                .await
+                .map_err(|_| Refusal::Unreachable)?
+                .collect(),
+        };
+        return connect_any(addrs).await;
     }
-    if let Target::Ip(ip, port) = target
-        && crate::net_guard::user_chosen_host(&ip.to_string())
-    {
-        return connect(SocketAddr::new(*ip, *port)).await;
-    }
-    let addr = screen(target).await.map_err(|_| Refusal::NotAllowed)?;
-    connect(addr).await
+    connect_any(screen(target).await.map_err(|_| Refusal::NotAllowed)?).await
 }
 
-/// The transport for server fetches under Tor (`tor.rs`): one screening
-/// server for the whole process, on its own thread, so HTTP clients can
-/// proxy through it whether or not a relay pool is open. `None` if
-/// loopback won't bind, and then nothing that needs Tor is fetched.
-pub fn shared() -> Option<SocketAddr> {
-    static SHARED: std::sync::OnceLock<Option<SocketAddr>> = std::sync::OnceLock::new();
-    *SHARED.get_or_init(|| {
+/// Connect to the first of a name's addresses that answers. One may be
+/// dead (broken IPv6 is the usual case), so the families take turns and
+/// the next address starts after [`NEXT_ADDRESS`], or at once when one
+/// fails. [`CONNECT_TIMEOUT`] covers them all.
+async fn connect_any(addrs: Vec<SocketAddr>) -> Result<tokio::net::TcpStream, Refusal> {
+    use futures_util::StreamExt;
+    let first_is_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (first, second): (Vec<_>, Vec<_>) =
+        addrs.into_iter().partition(|a| a.is_ipv6() == first_is_v6);
+    let mut second = second.into_iter();
+    let mut order = Vec::new();
+    for addr in first {
+        order.push(addr);
+        order.extend(second.next());
+    }
+    order.extend(second);
+    order.truncate(MAX_ADDRESSES);
+    let mut waiting = order.into_iter();
+
+    let race = async {
+        let mut tries = futures_util::stream::FuturesUnordered::new();
+        loop {
+            if let Some(addr) = waiting.next() {
+                tries.push(tokio::net::TcpStream::connect(addr));
+            }
+            tokio::select! {
+                tried = tries.next() => match tried {
+                    Some(Ok(stream)) => return Ok(stream),
+                    Some(Err(_)) => {}
+                    None => return Err(Refusal::Unreachable),
+                },
+                _ = tokio::time::sleep(NEXT_ADDRESS), if waiting.len() > 0 => {}
+            }
+        }
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, race)
+        .await
+        .unwrap_or(Err(Refusal::Unreachable))
+}
+
+/// The process-wide transport, on its own thread, for what connects
+/// outside a relay pool: one server for relays (the bunker's, the
+/// wallet's), one for server fetches, which get no exemption ([`Use`]).
+/// `None` if loopback won't bind, and then nothing is fetched.
+pub fn shared(use_: Use) -> Option<SocketAddr> {
+    static SHARED: std::sync::OnceLock<Option<(SocketAddr, SocketAddr)>> =
+        std::sync::OnceLock::new();
+    let (relays, fetches) = (*SHARED.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("satori-transport".into())
@@ -283,14 +327,14 @@ pub fn shared() -> Option<SocketAddr> {
                     return;
                 };
                 rt.block_on(async move {
-                    match spawn().await {
-                        Ok(server) => {
-                            let _ = tx.send(Some(server.addr()));
+                    match (spawn(Use::Relay).await, spawn(Use::Fetch).await) {
+                        (Ok(relays), Ok(fetches)) => {
+                            let _ = tx.send(Some((relays.addr(), fetches.addr())));
                             // Serve for the life of the process.
                             std::future::pending::<()>().await;
-                            drop(server);
+                            drop((relays, fetches));
                         }
-                        Err(_) => {
+                        _ => {
                             let _ = tx.send(None);
                         }
                     }
@@ -298,6 +342,10 @@ pub fn shared() -> Option<SocketAddr> {
             })
             .ok()?;
         rx.recv().ok().flatten()
+    }))?;
+    Some(match use_ {
+        Use::Relay => relays,
+        Use::Fetch => fetches,
     })
 }
 
@@ -307,7 +355,7 @@ pub fn shared() -> Option<SocketAddr> {
 /// can close a kept-alive connection when the mode changes.
 pub fn http_proxy(_url: &url::Url) -> Option<String> {
     // Without the transport nothing is fetched: a closed port fails.
-    Some(match shared() {
+    Some(match shared(Use::Fetch) {
         Some(addr) => format!("socks5h://{addr}"),
         None => "socks5h://127.0.0.1:9".into(),
     })
@@ -364,21 +412,20 @@ async fn read_port(rd: &mut tokio::net::tcp::OwnedReadHalf) -> Option<u16> {
 /// The screen, separated from the handshake so tests can hit it
 /// without a socket. IP literals screen by value; domains resolve
 /// through net_guard's fail-closed pin.
-pub(crate) async fn screen(target: &Target) -> Result<SocketAddr, ()> {
+pub(crate) async fn screen(target: &Target) -> Result<Vec<SocketAddr>, ()> {
     match target {
         Target::Ip(ip, port) => {
             if crate::net_guard::is_public_ip(ip) {
-                Ok(SocketAddr::new(*ip, *port))
+                Ok(vec![SocketAddr::new(*ip, *port)])
             } else {
                 Err(())
             }
         }
         Target::Domain(host, port) => {
             let host = host.trim_end_matches('.');
-            match crate::net_guard::resolve_pinned_public(host, *port).await {
-                Ok(addrs) => addrs.first().copied().ok_or(()),
-                Err(_) => Err(()),
-            }
+            crate::net_guard::resolve_pinned_public(host, *port)
+                .await
+                .map_err(|_| ())
         }
     }
 }
@@ -419,7 +466,10 @@ mod tests {
             }
             // Public literal passes (no dial happens — screen only).
             let t = Target::Ip("8.8.8.8".parse().unwrap(), 53);
-            assert_eq!(screen(&t).await.unwrap(), "8.8.8.8:53".parse().unwrap());
+            assert_eq!(
+                screen(&t).await.unwrap(),
+                vec!["8.8.8.8:53".parse::<SocketAddr>().unwrap()]
+            );
         });
     }
 
@@ -427,7 +477,7 @@ mod tests {
     async fn handshake_refuses_internal_connect() {
         // The full server path: greet, request 127.0.0.1:9, expect the
         // ruleset refusal (reply code 0x02) — no byte dials anywhere.
-        let server = spawn().await.expect("bind loopback");
+        let server = spawn(Use::Relay).await.expect("bind loopback");
         let mut c = tokio::net::TcpStream::connect(server.addr()).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         c.write_all(&[5, 1, 0]).await.unwrap(); // VER=5, 1 method, no-auth
@@ -452,7 +502,7 @@ mod tests {
         // Instead: prove the handshake completes and the refusal path
         // is the only guard-visible branch — the piped-dial case is
         // covered end-to-end by the pool wiring at runtime.
-        let server = spawn().await.expect("bind loopback");
+        let server = spawn(Use::Relay).await.expect("bind loopback");
         let mut c = tokio::net::TcpStream::connect(server.addr()).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         c.write_all(&[5, 1, 0]).await.unwrap();
@@ -544,7 +594,7 @@ mod tests {
         *crate::tor::TEST_SETUP.lock() = Some((Some(proxy), crate::privacy::PrivacyMode::Strict));
 
         for host in ["relay.example", "media.example", "abcdef.onion"] {
-            let (mut s, via_tor) = dial(&Target::Domain(host.into(), 443))
+            let (mut s, via_tor) = dial(&Target::Domain(host.into(), 443), Use::Relay)
                 .await
                 .expect("through Tor");
             assert!(via_tor);
@@ -572,7 +622,7 @@ mod tests {
         // Tor is set up but down: strict refuses rather than going direct.
         *crate::tor::TEST_SETUP.lock() = Some((Some("127.0.0.1:9"), Strict));
         assert_eq!(
-            dial(&Target::Domain("relay.example".into(), 443))
+            dial(&Target::Domain("relay.example".into(), 443), Use::Relay)
                 .await
                 .err(),
             Some(Refusal::Unreachable)
@@ -580,7 +630,9 @@ mod tests {
         // No Tor at all: an .onion can't be reached, and isn't tried.
         *crate::tor::TEST_SETUP.lock() = Some((None, Off));
         assert_eq!(
-            dial(&Target::Domain("abcdef.onion".into(), 80)).await.err(),
+            dial(&Target::Domain("abcdef.onion".into(), 80), Use::Relay)
+                .await
+                .err(),
             Some(Refusal::NotAllowed)
         );
         *crate::tor::TEST_SETUP.lock() = None;
@@ -615,5 +667,73 @@ mod tests {
             "gone once it ends"
         );
         *crate::tor::TEST_SETUP.lock() = None;
+    }
+
+    /// A name's first address may be dead (broken IPv6 is the usual case):
+    /// the next one is tried without waiting the dead one out.
+    #[tokio::test]
+    async fn a_dead_first_address_falls_back_to_the_next() {
+        let live = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let live = live.local_addr().unwrap();
+        // Port 9 refuses at once; 192.0.2.1 (TEST-NET) never answers.
+        for dead in ["127.0.0.1:9", "192.0.2.1:443"] {
+            let started = std::time::Instant::now();
+            let s = connect_any(vec![dead.parse().unwrap(), live])
+                .await
+                .expect("the live address answers");
+            assert_eq!(s.peer_addr().unwrap(), live);
+            assert!(started.elapsed() < Duration::from_secs(5), "{dead}");
+        }
+        assert_eq!(
+            connect_any(vec!["127.0.0.1:9".parse().unwrap()])
+                .await
+                .err(),
+            Some(Refusal::Unreachable)
+        );
+        assert_eq!(connect_any(vec![]).await.err(), Some(Refusal::Unreachable));
+    }
+
+    /// Allowing a relay on your own network allows the relay, not a
+    /// picture that someone else's post loads from the same host.
+    #[test]
+    fn the_relay_exemption_does_not_reach_fetches() {
+        let _env = crate::test_env::EnvGuard::new("socks-exempt");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let _one = TOR_TESTS.lock().await;
+            *crate::tor::TEST_SETUP.lock() = Some((None, crate::privacy::PrivacyMode::Off));
+            let home = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = home.local_addr().unwrap().port();
+            let host = "localhost";
+            crate::net_guard::allow_direct_relay(host);
+            crate::net_guard::allow_direct_relay("127.0.0.77");
+            for target in [
+                Target::Domain(host.into(), port),
+                Target::Ip("127.0.0.77".parse().unwrap(), port),
+            ] {
+                assert_eq!(
+                    dial(&target, Use::Fetch).await.err(),
+                    Some(Refusal::NotAllowed),
+                    "a fetch is screened"
+                );
+                assert_ne!(
+                    dial(&target, Use::Relay).await.err(),
+                    Some(Refusal::NotAllowed),
+                    "a relay keeps its exemption"
+                );
+            }
+            // HTTP clients get the screened server, not the relays' one.
+            let url = url::Url::parse("https://example.com").unwrap();
+            let fetches = shared(Use::Fetch).unwrap();
+            assert_eq!(http_proxy(&url), Some(format!("socks5h://{fetches}")));
+            assert_ne!(shared(Use::Relay), Some(fetches));
+            crate::net_guard::disallow_direct_relay(host);
+            crate::net_guard::disallow_direct_relay("127.0.0.77");
+            *crate::tor::TEST_SETUP.lock() = None;
+        });
     }
 }

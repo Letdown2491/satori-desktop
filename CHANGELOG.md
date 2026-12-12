@@ -6,6 +6,10 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## 0.19.0 - unreleased
+
+Fixes: Undo repost now takes a repost back. Before, the menu offered it and nothing happened. Two quick changes to your follows, mutes, bookmarks or pins could lose the second one. Replies, reactions and reposts now also reach relays you run on your own network. If you follow no one, your feed is empty instead of showing every post Satori had stored. Podcast episodes show their audio link again, and all-day calendar events show their days instead of a plain post. Answering one event no longer replaces your answer to another. Search now skips relays that say they can't search.
+
 ## 0.18.0 - 2026-12-10
 
 Keep your place. New posts no longer move what you're reading. They load above you as they arrive, and a pill at the top says how many are waiting, even when you're at the top, so the feed never changes while you look away. Click it to jump to the newest, or scroll up to reach them. Right-click the pill to hide it until you restart Satori, or for good; Settings, Feed brings it back. Before, any refresh that added posts could jump the timeline.
