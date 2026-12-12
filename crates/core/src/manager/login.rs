@@ -3,6 +3,16 @@
 use super::*;
 
 impl Core {
+    /// Make a fresh sign-in the session, and bring back what the last one
+    /// left on disk: a saved wallet and the zapped marks. Startup's resume
+    /// (`init`) did this alone, so a browser sign-in after a restart (the
+    /// web, which never saves that session) came back with no wallet. A
+    /// sign-out deletes the saved wallet, so after one this finds nothing.
+    pub(super) fn begin_session(&self, active: Active) {
+        *self.active.lock() = Some(active);
+        self.resume_wallet();
+    }
+
     // --- bunker login ---------------------------------------------------------
 
     /// Connect to a `bunker://` URI. Events stream on the returned channel:
@@ -61,7 +71,7 @@ impl Core {
                     let _ = tx.send(ConnectEvent::Failed("sign-in was cancelled".into()));
                 }
                 Ok(active) => {
-                    *this.active.lock() = Some(active);
+                    this.begin_session(active);
                     let _ = tx.send(ConnectEvent::Approved(pk));
                 }
                 Err(e) => {
@@ -202,7 +212,7 @@ impl Core {
         let active = self
             .build_active(&session, Some(Signer::Bunker(Arc::clone(&connect))))
             .await?;
-        *self.active.lock() = Some(active);
+        self.begin_session(active);
         // Clear pending only if it still points at THIS handshake — a newer
         // attempt may have replaced it.
         let mut pending = self.pending.lock();
@@ -384,7 +394,7 @@ impl Core {
         let active = self
             .build_active(&session, Some(Signer::Bunker(Arc::clone(&connect))))
             .await?;
-        *self.active.lock() = Some(active);
+        self.begin_session(active);
         // Clear pending only if it still points at THIS handshake — a newer
         // attempt may have replaced it.
         let mut pending = self.pending.lock();
@@ -720,6 +730,35 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sign-in brings back the zapped marks from the ledger, as startup's
+    /// resume does: the web signs in fresh after every restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_brings_back_the_zapped_marks() {
+        use super::super::drafts::tests::{finish, signed_in};
+        let (_guard, _mock, pool, url) = crate::test_relay::pool_with_mock("sign-in-zapped").await;
+        let keys = Keys::generate();
+        let note = EventId::from_byte_array([9; 32]);
+        let paid = |req: u8, note: EventId, state| wallet::ZapRecord {
+            req: EventId::from_byte_array([req; 32]).to_string(),
+            note: note.to_string(),
+            recipient: keys.public_key().to_string(),
+            msat: 21_000,
+            state,
+            created_at: 0,
+            event: String::new(),
+        };
+        let pending = EventId::from_byte_array([8; 32]);
+        wallet::ledger_update(paid(1, note, wallet::ZapState::Paid));
+        wallet::ledger_update(paid(2, pending, wallet::ZapState::Pending));
+
+        let (core, active) = signed_in(pool, &url, &keys);
+        assert!(!core.is_zapped(&note), "a bare session knows no zaps");
+        core.begin_session(active.clone());
+        assert!(core.is_zapped(&note), "the paid zap came back");
+        assert!(!core.is_zapped(&pending), "a pending zap isn't settled");
+        finish(core, active).await;
+    }
 
     /// The sign-in gate (#132): none admits everyone, as on desktop; a
     /// gate admits only the accounts it names.
