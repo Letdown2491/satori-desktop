@@ -40,8 +40,10 @@ pub use details::{EngagementDetails, Reaction, Zap};
 pub use lists::BookmarkSet;
 mod dms;
 pub use dms::DmEvent;
+mod conversation;
 mod drafts;
-pub use drafts::PrivateRelayList;
+pub use conversation::tidy_replies;
+pub use drafts::{DraftsBlocked, PrivateRelayList};
 mod feed;
 pub use feed::refresh_anchor;
 mod lists;
@@ -189,6 +191,10 @@ pub enum FeedEvent {
     /// Older page + has-more.
     Older(FeedPage, bool),
     Replies(Vec<Event>, Vec<Profile>),
+    /// The relays may have older replies than this load reached: those
+    /// before this time (`Core::conversation_older`). `None` when they
+    /// sent everything.
+    MoreReplies(Option<u64>),
     /// Notifications (replies + mentions; reactions stay off by default).
     Notifications(Vec<Event>, Vec<Profile>),
     /// Whether the bell should light (unread past high-water).
@@ -1050,9 +1056,9 @@ pub struct Core {
     dms: Mutex<crate::dms::Mailbox>,
     /// One DM sync at a time.
     dm_sync_lock: tokio::sync::Mutex<()>,
-    /// When the last DM sync started, and for whom: the next one asks
-    /// relays only for wraps since then (less the NIP-59 backdating).
-    dm_synced_at: Mutex<Option<(PublicKey, u64)>>,
+    /// When each relay last answered a DM sync, by account: the next one
+    /// asks it only for wraps since then (less the NIP-59 backdating).
+    dm_synced_at: Mutex<HashMap<PublicKey, HashMap<String, u64>>>,
     /// Authors' media servers (kind 10063) for NIP-B7 healing, with when
     /// they were looked up.
     media_servers: Mutex<HashMap<PublicKey, (Vec<String>, std::time::Instant)>>,
@@ -1067,8 +1073,8 @@ pub struct Core {
     draft_sync: tokio::sync::Mutex<()>,
     /// One write of the drafts file at a time.
     draft_disk: Mutex<()>,
-    /// The session a draft retry is waiting in.
-    draft_retry: Mutex<Option<u64>>,
+    /// Counts draft retries: only the newest one waiting may run.
+    draft_retry: Mutex<u64>,
     /// Muted authors (pubkey hex) — NIP-51 kind:10000, content encrypted.
     muted: Mutex<HashSet<PublicKey>>,
     /// Own zaps: note id (hex) → zapped. The ledger (zaps.json) is the
@@ -1192,14 +1198,14 @@ impl Core {
             own_reposted: Mutex::new(HashSet::new()),
             dms: Mutex::new(crate::dms::Mailbox::default()),
             dm_sync_lock: tokio::sync::Mutex::new(()),
-            dm_synced_at: Mutex::new(None),
+            dm_synced_at: Mutex::new(HashMap::new()),
             media_servers: Mutex::new(HashMap::new()),
             own_bookmarked: Mutex::new(HashSet::new()),
             own_pinned: Mutex::new(Vec::new()),
             own_drafts: Mutex::new(drafts::DraftStash::default()),
             draft_sync: tokio::sync::Mutex::new(()),
             draft_disk: Mutex::new(()),
-            draft_retry: Mutex::new(None),
+            draft_retry: Mutex::new(0),
             muted: Mutex::new(HashSet::new()),
             own_zapped: Mutex::new(HashSet::new()),
             payto_asked: Mutex::new(HashSet::new()),
@@ -1386,12 +1392,7 @@ impl Core {
                     "watchdog: wall jumped {:?} vs monotonic {:?}, machine slept; reconnecting relays",
                     wall_d, mono_d
                 );
-                for (_url, relay) in pool.client().relays().all().await {
-                    if !relay.status().is_connected() {
-                        relay.disconnect();
-                        relay.connect();
-                    }
-                }
+                pool.redial().await;
                 // (The NWC wallet needs no poke: its socket rides its own
                 // nostr-sdk client with the same auto-reconnect, D85.)
             }
@@ -1455,7 +1456,7 @@ impl Core {
         self.own_reactions.lock().clear();
         self.own_reposted.lock().clear();
         self.dms.lock().clear();
-        *self.dm_synced_at.lock() = None;
+        self.dm_synced_at.lock().clear();
         self.own_bookmarked.lock().clear();
         self.own_pinned.lock().clear();
         // Drafts no relay has yet must be on disk before they're forgotten.
@@ -2455,7 +2456,10 @@ pub fn apply_profile_patch(stored: &str, patch: &ProfileEdit) -> String {
 /// another reply) means "not this note's direct child" — counts and faces
 /// alike attribute to the note the conversation hangs off, one level only.
 fn parent_in_set(ev: &Event, ids: &std::collections::HashSet<EventId>) -> Option<EventId> {
-    ev.tags.event_ids().last().filter(|pid| ids.contains(pid))
+    match crate::nip::comment::parent_ref(ev) {
+        Some(crate::nip::comment::Ref::Event(id)) => ids.contains(&id).then_some(id),
+        _ => None,
+    }
 }
 
 /// The comment-count tally (pure — the feed_task body above only fetches):
@@ -3275,13 +3279,6 @@ mod tests {
         assert_eq!(parent_in_set(&mention, &ids), None);
     }
 
-    /// The NIP-78 login overlay must defer to a NEWER local edit: the
-    /// feed's hidden-kinds list was eaten by a stale relay slot (an
-    /// unpublished local curation lost the relay's last-write-wins, and
-    /// every login re-applied "nothing hidden" — all kinds checked).
-    /// Three timelines against a slot updated at t=1000: local stamp
-    /// newer → local stands; stamp older → remote applies; no stamp
-    /// (fresh install / restore) → remote applies.
     #[test]
     fn the_privacy_mode_is_saved_beside_the_other_prefs() {
         let _env = crate::test_env::EnvGuard::new("privacy-mode");
@@ -3299,6 +3296,13 @@ mod tests {
         assert_eq!(raw["undo_seconds"], 7, "the other prefs stay");
     }
 
+    /// The NIP-78 login overlay must defer to a NEWER local edit: the
+    /// feed's hidden-kinds list was eaten by a stale relay slot (an
+    /// unpublished local curation lost the relay's last-write-wins, and
+    /// every login re-applied "nothing hidden" — all kinds checked).
+    /// Three timelines against a slot updated at t=1000: local stamp
+    /// newer → local stands; stamp older → remote applies; no stamp
+    /// (fresh install / restore) → remote applies.
     #[test]
     fn prefs_overlay_defers_to_a_newer_local_edit() {
         let env = crate::test_env::EnvGuard::new("prefs-overlay");

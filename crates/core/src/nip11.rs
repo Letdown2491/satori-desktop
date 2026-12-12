@@ -201,7 +201,7 @@ async fn fetch(relay: &str) -> bool {
     let ask = crate::media::client()
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/nostr+json");
-    let res = match tokio::time::timeout(FETCH_BUDGET, ask.send()).await {
+    let mut res = match tokio::time::timeout(FETCH_BUDGET, ask.send()).await {
         Ok(Ok(res)) => res,
         _ => return false,
     };
@@ -210,12 +210,18 @@ async fn fetch(relay: &str) -> bool {
     }
     // Relay documents are small; refuse to read more than a sane body.
     const CAP: usize = 256 * 1024;
-    let body = match res.content_length() {
-        Some(n) if n as usize > CAP => return false,
-        _ => match res.bytes().await {
-            Ok(b) if b.len() <= CAP => b.to_vec(),
-            _ => return false,
-        },
+    let read = async {
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = res.chunk().await.ok()? {
+            if body.len() + chunk.len() > CAP {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Some(body)
+    };
+    let Ok(Some(body)) = tokio::time::timeout(FETCH_BUDGET, read).await else {
+        return false;
     };
     let doc: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(d) => d,

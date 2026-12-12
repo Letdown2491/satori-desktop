@@ -54,6 +54,12 @@ pub fn reply_parent(ev: &Event) -> Option<(String, Vec<String>)> {
     reply_parent_in(&ev.tags)
 }
 
+/// Whether a note is in the thread under `id`: any of its reply tags
+/// names it. A quote or a mention doesn't count.
+pub fn answers(ev: &Event, id: &str) -> bool {
+    reply_e_tags(&ev.tags).iter().any(|t| t[1] == id)
+}
+
 /// [`reply_parent`] from a tag list, for an event that isn't signed (a
 /// private reply's rumor, NIP-17).
 pub fn reply_parent_in(tags: &Tags) -> Option<(String, Vec<String>)> {

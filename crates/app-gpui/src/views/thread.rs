@@ -1,25 +1,19 @@
-//! Thread view: the anchor note + its replies, nested NIP-10 style.
-//!
-//! TODO(port): crates/app/src/thread.rs — P1/P2. `nest_replies`: the direct
-//! parent is the reply's LAST `e` tag present in the reply set (NIP-10
-//! marked-e reads right-to-left), depth <= 3. The tree is flattened
-//! pre-order for the list widget; depth drives the indent. Replies open
-//! their own threads on click.
+//! Thread view: the opened post, the posts it answers above it, and its
+//! replies under it (replies.rs draws those). Replies open their own
+//! threads on click.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use gpui::{
     Context, Entity, EventEmitter, FontWeight, ListAlignment, ListScrollEvent, ListState, Render,
     SharedString, Window, div, list, prelude::*, px, rgb,
 };
 use nostr::prelude::*;
-use satori_core::manager::{Core, FeedEvent, FeedRx, ParentNote, Profile};
-use satori_core::wot::Verdict;
+use satori_core::manager::{Core, FeedEvent, Profile};
+use satori_core::nip::comment;
 
-use super::{actions, content, engagement, nav::Nav, quotes, states};
+use super::composer::{Composer, ReplySent};
+use super::{actions, content, engagement, nav::Nav, quotes, replies, states};
 use crate::{media, theme};
 
 /// The list's rows (#100): 0 holds the earlier posts, 1 the opened note,
@@ -31,12 +25,7 @@ pub struct ThreadView {
     /// The round back-to-top button (#101, D161).
     pub(crate) back_to_top: super::back_to_top::BackToTop,
     anchor: Option<Event>,
-    /// Replies flattened pre-order with their NIP-10 depth (nest_replies).
-    replies: Vec<(Event, usize)>,
-    /// One-session expanded set for the WS3 collapse: a reply the user
-    /// expanded stays open until the pane closes (click is a state change,
-    /// not a re-hide).
-    expanded: HashSet<EventId>,
+    replies: replies::Replies,
     profiles: HashMap<PublicKey, Profile>,
     quotes: content::Quotes,
     status: String,
@@ -49,24 +38,15 @@ pub struct ThreadView {
     /// The address the anchor is fetched by (the coordinate door's
     /// variant); Retry re-asks by address while the anchor is unknown.
     addr: Option<(u16, PublicKey, String)>,
-    /// Lazy parent hydration (the webapp's "↩ in reply to an earlier note",
-    /// render/note.ts reply-context): direct parents that aren't in the
-    /// thread — id → author + snippet, asked-set keeps misses from looping.
-    parents: HashMap<String, ParentNote>,
-    parents_asked: HashSet<String>,
     list: ListState,
-    /// The reply ids in list order when the list last learned its rows:
-    /// `relist` finds the reader's reply again by id (#100).
-    listed: Vec<EventId>,
     /// The action row's mirrors (engagement.rs): seeded from core's
     /// persisted engagement sets at construction, kept optimistic per
     /// toggle.
     engagement: engagement::Engagement,
     /// Render snapshot (feed.rs's FeedSnap discipline, #31's port): the
-    /// render used to deep-clone the whole reply tree, the profiles map
-    /// and the five engagement sets per repaint — a popular thread with
-    /// images loading paid a full deep copy per landing. Rebuilt only when
-    /// the data changed.
+    /// render used to deep-clone the profiles map and the five engagement
+    /// sets per repaint, so a popular thread with images loading paid a
+    /// full deep copy per landing. Rebuilt only when the data changed.
     snap: Option<ThreadSnap>,
     snap_dirty: bool,
     /// The visible reply-row window (notifications.rs's fields): the
@@ -83,14 +63,15 @@ pub struct ThreadView {
     ancestors_open: bool,
     /// The walk was started for this anchor (once per pane).
     ancestors_asked: bool,
+    /// The reply box at the bottom (#145). It answers the opened post, so
+    /// it's built when that lands.
+    reply_bar: Option<Entity<Composer>>,
 }
 
 /// The render-time snapshot: everything the item closure reads, rebuilt
 /// (one deep copy) only when the data changed instead of every frame; the
 /// Arcs make the per-frame clone a refcount bump.
 struct ThreadSnap {
-    anchor: std::sync::Arc<Option<Event>>,
-    replies: std::sync::Arc<Vec<(Event, usize)>>,
     profiles: std::sync::Arc<HashMap<PublicKey, Profile>>,
     quotes: std::sync::Arc<content::Quotes>,
     engagement: std::sync::Arc<engagement::Engagement>,
@@ -149,12 +130,50 @@ impl quotes::Host for ThreadView {
     }
 }
 
+impl replies::Host for ThreadView {
+    fn replies(&self) -> &replies::Replies {
+        &self.replies
+    }
+    fn replies_mut(&mut self) -> &mut replies::Replies {
+        &mut self.replies
+    }
+    fn post(&self) -> Option<&Event> {
+        self.anchor.as_ref()
+    }
+    fn on_event(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
+        self.landed(ev, cx)
+    }
+}
+
+/// Whether a post answers another one, so its thread has earlier posts.
+fn is_reply(ev: &Event) -> bool {
+    matches!(
+        comment::parent_ref(ev),
+        Some(comment::Ref::Event(_) | comment::Ref::Address { .. })
+    )
+}
+
+/// Where a click on a post in the chain goes: an article opens in the
+/// reader, anything else as a thread.
+fn open_post(ev: &Event) -> Nav {
+    if u16::from(ev.kind) == 30023 {
+        Nav::OpenArticle(ev.clone())
+    } else {
+        Nav::OpenThread(ev.id)
+    }
+}
+
 impl ThreadView {
+    /// Still waiting for its post.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.anchor.is_none()
+    }
+
     pub fn new(core: Arc<Core>, id: EventId, cx: &mut Context<Self>) -> Self {
         let view = Self::build(core, None, Some(id), cx);
         // The anchor rides in with its author's profile; replies follow.
-        view.pump(view.core.event_by_id(id, Vec::new(), None), cx);
-        view.pump(view.core.thread(id), cx);
+        replies::pump(view.core.event_by_id(id, Vec::new(), None), cx);
+        replies::pump(view.core.thread(id), cx);
         view
     }
 
@@ -170,7 +189,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Self {
         let view = Self::build(core, Some((kind, who, d.clone())), None, cx);
-        view.pump(view.core.event_by_address(kind, who, d), cx);
+        replies::pump(view.core.event_by_address(kind, who, d), cx);
         view
     }
 
@@ -190,18 +209,14 @@ impl ThreadView {
             core,
             back_to_top: Default::default(),
             anchor: None,
-            replies: vec![],
-            expanded: HashSet::new(),
+            replies: Default::default(),
             profiles: HashMap::new(),
             quotes: HashMap::new(),
-            status: "Loading the thread…".into(),
+            status: "Loading the post…".into(),
             error: None,
             anchor_id,
             addr,
-            parents: HashMap::new(),
-            parents_asked: HashSet::new(),
             list: ListState::new(FIRST_REPLY + 1, ListAlignment::Top, px(400.)),
-            listed: Vec::new(),
             engagement,
             snap: None,
             snap_dirty: true,
@@ -210,6 +225,7 @@ impl ThreadView {
             ancestors_gap: false,
             ancestors_open: false,
             ancestors_asked: false,
+            reply_bar: None,
             last_visible_end: 0,
         };
         // The wallet broadcast (D20): the thread's bolts follow every zap,
@@ -256,50 +272,15 @@ impl ThreadView {
         self.snap_dirty = true;
     }
 
-    fn pump(&self, mut rx: FeedRx, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            while let Some(ev) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| this.on_event(ev, cx));
-            }
-        })
-        .detach();
-    }
-
     /// Request-time snapshot invalidation + the shared engine: the thread
     /// touches when a quote fetch is ASKED (its list re-measures) —
-    /// landing-side invalidation rides quotes::Host::touched. The touch
-    /// here is once-unconditional (the pre-extraction copy touched per
-    /// newly-reserved ref); the superset is harmless — every on_event
-    /// already ends in an unconditional touch.
+    /// landing-side invalidation rides quotes::Host::touched.
     fn want_quotes(&mut self, note: &Event, cx: &mut Context<Self>) {
         self.touch();
         quotes::want_quotes(self, note, cx);
     }
 
-    /// Hydrate names for note authors + mentioned pubkeys (TODO(port):
-    /// content.ts mentionPubkeys) — otherwise mentions degrade to @npub1….
-    fn want_names(&self, notes: &[Event], cx: &mut Context<Self>) {
-        let mut seen = HashSet::new();
-        let missing: Vec<PublicKey> = notes
-            .iter()
-            .flat_map(|n| {
-                let mut pks = vec![n.pubkey];
-                pks.extend(content::mention_pks_cached(n));
-                pks
-            })
-            .filter(|pk| !self.profiles.contains_key(pk) && seen.insert(*pk))
-            .collect();
-        if !missing.is_empty() {
-            self.pump(self.core.ensure_profiles(missing), cx);
-        }
-    }
-
-    fn on_event(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
-        // The reflow guard (feed.rs's Reflow): reset() clears the scroll
-        // anchor and wipes the rows' measures — a reset on a patch event
-        // (profiles, parents, failures: same row count) yanks and blinks
-        // the pane for nothing. Only a real row-count change resets.
-        let before = self.replies.len();
+    fn landed(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
         match ev {
             FeedEvent::One(Some(note), profile) => {
                 // An article landing as a thread anchor (quote embed, reply
@@ -312,46 +293,47 @@ impl ThreadView {
                 // id and the replies follow (new_addr has no id to ask).
                 if self.anchor_id.is_none() {
                     self.anchor_id = Some(note.id);
-                    self.pump(self.core.thread(note.id), cx);
+                    replies::pump(self.core.conversation(&note), cx);
                 }
                 // Option B: a reply anchor is a FOCUS; walk its parents.
-                if !self.ancestors_asked && satori_core::nip::nip10::reply_parent(&note).is_some() {
+                if !self.ancestors_asked && is_reply(&note) {
                     self.ancestors_asked = true;
-                    self.pump(self.core.ancestors(note.clone()), cx);
+                    replies::pump(self.core.ancestors(note.clone()), cx);
                 }
                 self.anchor = Some(note.clone());
+                if self.reply_bar.is_none() {
+                    let (core, to) = (self.core.clone(), note.clone());
+                    let bar = cx.new(|cx| Composer::reply_bar(core, to, cx));
+                    cx.subscribe(&bar, |this, _, _: &ReplySent, cx| {
+                        this.refresh(cx);
+                    })
+                    .detach();
+                    self.reply_bar = Some(bar);
+                }
                 self.error = None;
+                self.status.clear();
                 if let Some(p) = profile {
                     self.profiles.insert(p.pubkey, p);
                 }
                 self.touch();
                 self.want_media(&note, cx);
                 self.want_quotes(&note, cx);
-                self.want_names(std::slice::from_ref(&note), cx);
-                self.want_parents(std::slice::from_ref(&note), cx);
+                replies::want_names(self, std::slice::from_ref(&note), cx);
+                replies::want_parents(self, std::slice::from_ref(&note), cx);
+                // Replies that landed first waited to learn the post.
+                replies::want_tree_parents(self, cx);
             }
             FeedEvent::One(None, _) => {
                 self.status = "This post is gone, or no relay we asked has it.".into()
             }
             FeedEvent::Replies(replies, profiles) => {
-                for note in &replies {
-                    self.want_media(note, cx);
-                    self.want_quotes(note, cx);
-                }
-                // Held replies (spam veils, out-of-network collapses)
-                // sink below the conversation (D114).
-                let collapse_on = satori_core::filter::thread_collapse_on();
-                self.replies = nest_replies(&replies, &|ev: &Event| {
-                    satori_core::filter::reply_held(ev, collapse_on)
-                });
                 for p in profiles {
                     self.profiles.insert(p.pubkey, p);
                 }
-                self.status.clear();
                 self.touch();
-                self.want_names(&replies, cx);
-                self.want_parents(&replies, cx);
+                replies::land(self, replies, cx);
             }
+            FeedEvent::MoreReplies(older) => replies::landed_all(&mut self.replies, older),
             FeedEvent::Ancestors(chain, profiles, gap) => {
                 for p in profiles {
                     self.profiles.insert(p.pubkey, p);
@@ -371,7 +353,7 @@ impl ThreadView {
                     .filter(|pk| !self.profiles.contains_key(pk))
                     .collect();
                 if !missing.is_empty() {
-                    self.pump(self.core.ensure_profiles(missing), cx);
+                    replies::pump(self.core.ensure_profiles(missing), cx);
                 }
                 self.touch();
             }
@@ -393,32 +375,33 @@ impl ThreadView {
                 // no touch.
                 self.error = Some(states::PaneError::transient("The thread", &e));
             }
-            FeedEvent::Parents(p) => {
-                // Lazy parents landing (want_parents): the whisper upgrades
-                // from the generic line to author + snippet. The parent's
-                // author needs a name too — one ensure_profiles pump. The
-                // whisper is render-body state (not in the snap): no touch.
-                let mut missing: Vec<PublicKey> = Vec::new();
-                for (pid, note) in p {
-                    self.parents.insert(pid, note.clone());
-                    if !self.profiles.contains_key(&note.author) {
-                        missing.push(note.author);
-                    }
-                }
-                if !missing.is_empty() {
-                    self.pump(self.core.ensure_profiles(missing), cx);
-                }
-            }
             _ => {}
         }
-        if self.replies.len() != before {
+        if self.replies.changed() {
             // The replies stream in (store paint, then relay rounds). A
-            // later landing must not move the reader: render's relist
-            // keeps them on the same note.
-            let rows = self.row_count();
-            self.relist(rows);
+            // later landing must not move the reader.
+            self.relist();
+        }
+        if let (Some(bar), Some(note)) = (&self.reply_bar, &self.anchor) {
+            let name = self.name_for(note);
+            bar.update(cx, |bar, cx| bar.name_reply(&name, cx));
         }
         cx.notify();
+    }
+
+    /// Look for new replies.
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(post) = &self.anchor {
+            replies::pump(self.core.conversation(post), cx);
+        }
+    }
+
+    /// Signing out with a reply half written: save it while there's still
+    /// an account to save to.
+    pub(crate) fn save_before_sign_out(&self, cx: &mut Context<Self>) {
+        if let Some(bar) = &self.reply_bar {
+            bar.update(cx, |bar, cx| bar.save_before_sign_out(cx));
+        }
     }
 
     /// Queue core fetches for every media URL we haven't got yet (results
@@ -433,10 +416,8 @@ impl ThreadView {
     /// pin_window discipline). Called at render (landings) and from the
     /// scroll stream — the two moments the on-screen set changes. The set:
     /// the opened note's and earlier posts' media while their rows are on
-    /// screen (#100: they scroll now), the
-    /// VISIBLE reply rows' media + og thumbnails, and the avatars on
-    /// screen (the anchor's author plus the visible rows' authors) keyed
-    /// by their ≤128px thumb. D80 (perf + resource lenses): the avatar
+    /// screen (#100: they scroll now) and what the visible replies show
+    /// (replies::want_visible). Avatars are keyed by their ≤128px thumb. D80 (perf + resource lenses): the avatar
     /// loop used to sweep the WHOLE profiles map — the mention pump fills
     /// it with pks that never render here — with a fetch (and its O(cache)
     /// LRU rotation) per profile per scroll tick; and pins rode the
@@ -446,17 +427,8 @@ impl ThreadView {
     /// scroll-back like any pane's.
     fn pin_window(&mut self, cx: &mut Context<Self>) {
         let viewer = cx.entity_id();
-        // List rows to reply indices; rows 0 and 1 are the head.
+        // Rows 0 and 1 are the head.
         let head_shown = self.first_visible_start < FIRST_REPLY;
-        let win_start = self
-            .first_visible_start
-            .saturating_sub(FIRST_REPLY)
-            .min(self.replies.len());
-        let win_end = self
-            .last_visible_end
-            .saturating_sub(FIRST_REPLY)
-            .max(win_start + 8)
-            .min(self.replies.len());
         let head: Vec<&Event> = if head_shown {
             self.anchor.iter().chain(self.ancestors.iter()).collect()
         } else {
@@ -475,14 +447,6 @@ impl ThreadView {
                 avatar_urls.push(p.picture.clone());
             }
         }
-        for (ev, _) in self.replies[win_start..win_end].iter() {
-            if let Some(p) = self.profiles.get(&ev.pubkey)
-                && !p.picture.is_empty()
-                && !avatar_urls.contains(&p.picture)
-            {
-                avatar_urls.push(p.picture.clone());
-            }
-        }
         for url in avatar_urls {
             media::fetch(&self.core, url.clone(), viewer, cx);
             painted.push(media::thumb_key(&url));
@@ -495,56 +459,24 @@ impl ThreadView {
                 }
             }
         }
-        for (ev, _) in self.replies[win_start..win_end].iter() {
-            for url in content::note_media_urls(ev) {
-                if !painted.contains(&url) {
-                    media::fetch(&self.core, url.clone(), viewer, cx);
-                    painted.push(url);
-                }
-            }
-        }
+        painted.extend(replies::want_visible(self, self.rows_in_view(), cx));
         media::repin(viewer, painted, cx);
+    }
+
+    /// The replies on screen, by index.
+    pub(crate) fn rows_in_view(&self) -> std::ops::Range<usize> {
+        self.first_visible_start.saturating_sub(FIRST_REPLY)
+            ..self.last_visible_end.saturating_sub(FIRST_REPLY)
+    }
+
+    /// The `e` key: open the first folded replies on screen.
+    pub(crate) fn open_next_fold(&mut self, cx: &mut Context<Self>) {
+        replies::open_next_fold(self, self.rows_in_view(), cx);
     }
 
     fn name_for(&self, ev: &Event) -> String {
         let key = ev.pubkey;
         content::display_name(self.profiles.get(&key), &key)
-    }
-
-    /// Lazy parent hydration (webapp render/note.ts:216–219, the "↩ in
-    /// reply to an earlier note" line): a note whose DIRECT parent isn't in
-    /// the thread shows the whisper now and fetches the parent in the
-    /// background (load_parents: store first, one targeted indexer round
-    /// trip for the misses) instead of blocking the tree on it. The
-    /// asked-set keeps misses from re-requesting per render.
-    fn want_parents(&mut self, notes: &[Event], cx: &mut Context<Self>) {
-        let present: HashSet<EventId> = self
-            .replies
-            .iter()
-            .map(|(e, _)| e.id)
-            .chain(self.anchor.iter().map(|a| a.id))
-            .collect();
-        let mut ids: Vec<String> = Vec::new();
-        for ev in notes {
-            if let Some(pid) = direct_parent_id(ev)
-                && !present.contains(&pid)
-                && let pid = pid.to_hex()
-                && !self.parents.contains_key(&pid)
-                && self.parents_asked.insert(pid.clone())
-            {
-                ids.push(pid);
-            }
-        }
-        if ids.is_empty() {
-            return;
-        }
-        let mut rx = self.core.load_parents(ids);
-        cx.spawn(async move |this, cx| {
-            while let Some(ev) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| this.on_event(ev, cx));
-            }
-        })
-        .detach();
     }
 
     /// Option B's context above a focused reply: the parent chain root
@@ -561,7 +493,9 @@ impl ThreadView {
         profiles: &HashMap<PublicKey, Profile>,
     ) -> Option<gpui::AnyElement> {
         let anchor = self.anchor.as_ref()?;
-        satori_core::nip::nip10::reply_parent(anchor)?;
+        if !is_reply(anchor) {
+            return None;
+        }
         let quiet = |text: String| {
             div()
                 .text_size(px(theme::T_SMALL))
@@ -579,8 +513,7 @@ impl ThreadView {
             );
         }
         let n = self.ancestors.len();
-        let root_reached = !self.ancestors_gap
-            && satori_core::nip::nip10::reply_parent(&self.ancestors[0]).is_none();
+        let root_reached = !self.ancestors_gap && !is_reply(&self.ancestors[0]);
         let folded = n > 3 && !self.ancestors_open;
         let link = |id: &'static str, text: String| {
             div()
@@ -606,9 +539,13 @@ impl ThreadView {
         });
         let full = root_reached.then(|| {
             let handle = handle.clone();
-            let root = self.ancestors[0].id;
-            link("thread-full", "Full thread".into())
-                .on_click(move |_, _, cx| handle.update(cx, |_, cx| cx.emit(Nav::OpenThread(root))))
+            let root = open_post(&self.ancestors[0]);
+            let label = match root {
+                Nav::OpenArticle(_) => "Open the article",
+                _ => "Full thread",
+            };
+            link("thread-full", label.into())
+                .on_click(move |_, _, cx| handle.update(cx, |_, cx| cx.emit(root.clone())))
         });
         let mut block = div().w_full().flex().flex_col();
         if self.ancestors_gap {
@@ -662,9 +599,9 @@ impl ThreadView {
         let name = self.name_for(ev);
         let open = {
             let handle = handle.clone();
-            let id = ev.id;
+            let to = open_post(ev);
             move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
-                handle.update(cx, |_, cx| cx.emit(Nav::OpenThread(id)))
+                handle.update(cx, |_, cx| cx.emit(to.clone()))
             }
         };
         let who = {
@@ -751,362 +688,6 @@ impl ThreadView {
             )
             .into_any_element()
     }
-
-    /// The line over a reply whose parent isn't in the thread (the rail
-    /// can't reach it): "Replying to Alice" once the parent loads, a
-    /// plain line until then. No snippet: the reply's own text is the
-    /// focus (docs/design.md, Reply context).
-    fn parent_whisper(&self, pid: &str) -> String {
-        match self.parents.get(pid) {
-            Some(p) => {
-                let name = content::display_name(self.profiles.get(&p.author), &p.author);
-                format!("Replying to {name}")
-            }
-            None => "Replying to an earlier post".to_string(),
-        }
-    }
-}
-
-/// Which replies' rails start dashed (docs/design.md, Reply context, as
-/// Android draws it): a nested reply whose row above sits at another
-/// depth, so its rail would otherwise start in mid-air. Rows folded away
-/// (`shown` false) don't count as the row above.
-fn dashed_tops(depths: &[usize], shown: &[bool]) -> Vec<bool> {
-    let mut above: Option<usize> = None;
-    depths
-        .iter()
-        .zip(shown)
-        .map(|(&depth, &shown)| {
-            if !shown {
-                return false;
-            }
-            let dashed = depth > 0 && above != Some(depth);
-            above = Some(depth);
-            dashed
-        })
-        .collect()
-}
-
-/// The rail beside a nested reply: a hairline down the left that curves
-/// into the row's bottom edge, its top dashed when `dashed_top`. Android's
-/// threadConnector, in GPUI boxes.
-fn reply_rail(indent: f32, dashed_top: bool) -> Vec<gpui::AnyElement> {
-    const R: f32 = 8.0;
-    const DASHED: f32 = 14.0;
-    let x = (indent - R + 1.0).max(0.0);
-    let color = rgb(theme::hairline());
-    let mut parts: Vec<gpui::AnyElement> = Vec::new();
-    let solid_from = if dashed_top {
-        let mut dashes = div()
-            .absolute()
-            .left(px(x))
-            .top_0()
-            .w(px(1.0))
-            .h(px(DASHED))
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .overflow_hidden();
-        for _ in 0..3 {
-            dashes = dashes.child(div().w(px(1.0)).h(px(3.0)).flex_none().bg(color));
-        }
-        parts.push(dashes.into_any_element());
-        DASHED
-    } else {
-        0.0
-    };
-    parts.push(
-        div()
-            .absolute()
-            .left(px(x))
-            .top(px(solid_from))
-            .bottom(px(R))
-            .w(px(1.0))
-            .bg(color)
-            .into_any_element(),
-    );
-    parts.push(
-        div()
-            .absolute()
-            .left(px(x))
-            .bottom_0()
-            .w(px(R))
-            .h(px(R))
-            .border_l_1()
-            .border_b_1()
-            .border_color(color)
-            .rounded_bl(px(R))
-            .into_any_element(),
-    );
-    parts.push(
-        div()
-            .absolute()
-            .left(px(x + R))
-            .right_0()
-            .bottom_0()
-            .h(px(1.0))
-            .bg(color)
-            .into_any_element(),
-    );
-    parts
-}
-
-/// A note's direct parent id (NIP-10 marked-e reads right-to-left: the
-/// LAST e tag), when that isn't the note itself — the same rule
-/// nest_replies uses to place rows.
-fn direct_parent_id(ev: &Event) -> Option<EventId> {
-    ev.tags.event_ids().last().filter(|pid| *pid != ev.id)
-}
-
-/// The NIP-10 tree, flattened pre-order with depths (thread.rs nest_replies).
-/// Siblings keep their order, except that `held` replies (D114: the spam
-/// veils and out-of-network collapses) sink below the visible ones at
-/// every level, so the conversation reads first and the folded rows
-/// gather at the bottom instead of interrupting it. A held reply's own
-/// subtree travels with it.
-fn nest_replies(replies: &[Event], held: &dyn Fn(&Event) -> bool) -> Vec<(Event, usize)> {
-    let ids: HashSet<EventId> = replies.iter().map(|r| r.id).collect();
-    let mut children: HashMap<EventId, Vec<Event>> = HashMap::new();
-    let mut roots: Vec<Event> = Vec::new();
-    for r in replies {
-        // Last e tag = direct parent (NIP-10 marked-e reads right-to-left).
-        let parent = r
-            .tags
-            .event_ids()
-            .last()
-            .filter(|pid| ids.contains(pid) && *pid != r.id);
-        match parent {
-            Some(pid) => children.entry(pid).or_default().push(r.clone()),
-            None => roots.push(r.clone()),
-        }
-    }
-    fn walk(
-        ev: &Event,
-        children: &HashMap<EventId, Vec<Event>>,
-        depth: usize,
-        out: &mut Vec<(Event, usize)>,
-    ) {
-        out.push((ev.clone(), depth));
-        if depth < 3
-            && let Some(kids) = children.get(&ev.id)
-        {
-            for kid in kids {
-                walk(kid, children, depth + 1, out);
-            }
-        }
-    }
-    // Stable partition, visible first (sort_by_key is stable).
-    let sink = |list: &mut Vec<Event>| list.sort_by_cached_key(|e| held(e));
-    sink(&mut roots);
-    for kids in children.values_mut() {
-        sink(kids);
-    }
-    let mut out = Vec::new();
-    for root in &roots {
-        walk(root, &children, 0, &mut out);
-    }
-    out
-}
-
-// --- WS3: collapse of out-of-network replies ---------------------------------
-
-/// One reply row's collapse plan (render-time projection; unit-tested
-/// below). `hidden_by` is the row index of the collapsed reply that
-/// suppresses this row — Some(i) means row i IS a collapsed root; None
-/// renders normally. `hidden` counts 1 (the root itself) + every
-/// descendant folded under it — the "N from outside your network" line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CollapsePlan {
-    hidden_by: Option<usize>,
-    hidden: usize,
-}
-
-/// The collapse rule (issue #2 WS3, Amethyst ThreadFeedView model): with
-/// the pref on, a reply whose author the graph KNOWS is NotInNetwork
-/// starts collapsed; its descendants fold under it and are counted (not
-/// deleted — one click reveals them). Follows/Self/Trusted never collapse;
-/// Unknown authors never collapse (informed absence of judgment); an
-/// explicitly expanded reply stays open.
-fn collapse_plan(
-    replies: &[(Event, usize)],
-    outside: &impl Fn(&PublicKey) -> bool,
-    expanded: &HashSet<EventId>,
-    enabled: bool,
-) -> Vec<CollapsePlan> {
-    let mut plan = replies
-        .iter()
-        .map(|_| CollapsePlan {
-            hidden_by: None,
-            hidden: 0,
-        })
-        .collect::<Vec<_>>();
-    // Roots first: each out-of-network, not-yet-expanded reply collapses.
-    for (i, (ev, _)) in replies.iter().enumerate() {
-        if enabled && !expanded.contains(&ev.id) && outside(&ev.pubkey) {
-            plan[i] = CollapsePlan {
-                hidden_by: Some(i),
-                hidden: 1,
-            };
-        }
-    }
-    // Descendants fold under their nearest collapsed ancestor (the flat
-    // list is pre-ordered, so a subtree is a contiguous run of rows deeper
-    // than the ancestor's).
-    for j in 0..plan.len() {
-        if plan[j].hidden_by != Some(j) {
-            continue;
-        }
-        let depth = replies[j].1;
-        for i in j + 1..replies.len() {
-            if replies[i].1 <= depth {
-                break;
-            }
-            plan[i].hidden_by = Some(j);
-            plan[j].hidden += 1;
-        }
-    }
-    plan
-}
-
-// The card takes the full render-time snapshot — one struct would hide the
-// shape, and GPUI's no-entity-reads-during-render rule makes them explicit.
-#[allow(clippy::too_many_arguments)]
-fn reply_row(
-    idx: usize,
-    ev: &Event,
-    depth: usize,
-    // The rail's top is dashed (dashed_tops).
-    dashed_top: bool,
-    name: String,
-    parent_whisper: Option<String>,
-    media: &media::Snapshot,
-    quotes: &content::Quotes,
-    profiles: &HashMap<PublicKey, Profile>,
-    time: String,
-    state: actions::ActionState,
-    handle: Entity<ThreadView>,
-) -> impl IntoElement {
-    let picture = profiles
-        .get(&ev.pubkey)
-        .map(|p| p.picture.clone())
-        .unwrap_or_default();
-    let ev_for_click = ev.clone();
-    let open_handle = handle.clone();
-    let body_handle = handle.clone();
-    let who_handle = handle.clone();
-    let who = ev.pubkey;
-    // thread.rs comment-children: 20px for the first level, 14px deeper.
-    let indent = if depth == 0 {
-        0.0
-    } else {
-        20.0 + 14.0 * (depth - 1) as f32
-    };
-
-    super::post_menu::on_right_click(div(), ev, handle.clone())
-        .group(super::post_menu::group(&format!("reply-{idx}")))
-        .relative()
-        .when(depth > 0, |row| {
-            row.children(reply_rail(indent, dashed_top))
-        })
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .pl(px(indent))
-        .pr_4()
-        .py_3()
-        // The lazy-parent whisper (render/note.ts reply-context): "↩ in
-        // reply to an earlier note…" until the background fetch lands.
-        .children(parent_whisper.map(|w| {
-            div()
-                .text_size(px(theme::T_SMALL))
-                .text_color(rgb(theme::muted()))
-                .child(w)
-        }))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    // The identity opens the profile (the feed's
-                    // actor-header discipline): avatar AND name are one
-                    // click target — the user report was "clicking a user
-                    // in a thread does nothing".
-                    div()
-                        .id(SharedString::from(format!("reply-who-{idx}")))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            who_handle.update(cx, |_, cx| cx.emit(Nav::OpenProfile(who)));
-                        })
-                        .child(media::avatar(media, &picture, &name, 24.0))
-                        .child(
-                            div()
-                                .text_size(px(theme::T_NAME))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::ink()))
-                                .child(name),
-                        )
-                        .children(content::verified_for(
-                            &format!("reply-{idx}"),
-                            &ev.pubkey,
-                            profiles.get(&ev.pubkey),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        // The timestamp is the third mode toggle (timefmt.rs):
-                        // tap cycles relative → date → block height.
-                        .child(content::time_toggle(
-                            SharedString::from(format!("reply-time-{idx}")),
-                            time,
-                        ))
-                        .children(content::pow_for(&format!("reply-{idx}"), ev))
-                        .child(super::post_menu::button(
-                            &format!("reply-{idx}"),
-                            ev,
-                            handle.clone(),
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("reply-{idx}")))
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    let ev = ev_for_click.clone();
-                    // Thread option B: a reply row drills in FOCUSED on
-                    // that reply (its subtree below, this conversation as
-                    // its chain above); back returns here.
-                    open_handle.update(cx, |view, cx| {
-                        if view.anchor.as_ref().map(|a| a.id) != Some(ev.id) {
-                            cx.emit(Nav::OpenThread(ev.id));
-                        }
-                    });
-                })
-                .child(content::body(
-                    ev,
-                    &content::Body {
-                        media,
-                        quotes,
-                        profiles,
-                        emoji: content::body_parse(ev).emoji.clone(),
-                    },
-                    body_handle,
-                )),
-        )
-        .child(actions::action_row(
-            &ev.id.to_string(),
-            &std::sync::Arc::new(ev.clone()),
-            state,
-            handle,
-        ))
 }
 
 impl Render for ThreadView {
@@ -1115,30 +696,21 @@ impl Render for ThreadView {
         // #97: a reply just collapsed with its start off-screen.
         let replies = &self.replies;
         super::long_note::back_to_start(handle.entity_id(), &self.list, |id| {
-            replies
-                .iter()
-                .position(|(ev, _)| ev.id == id)
-                .map(|i| i + FIRST_REPLY)
+            replies.position(id).map(|i| i + FIRST_REPLY)
         });
-        let status = self.status.clone();
+        // Under a post that hasn't landed, its own line says enough.
+        let empty = match (&self.anchor, self.replies.loaded) {
+            (None, _) => "",
+            (_, false) => "Loading replies…",
+            (_, true) => "No replies yet.",
+        };
         let replies_empty = self.replies.is_empty();
-        let media = media::Snapshot::new(cx);
-        // The media discipline (D60's rule, finally thread-wide): sweep +
-        // pin the VISIBLE window — avatars and the anchor card (it never
-        // scrolls out) always, the replies' rows only while on screen. The
-        // old whole-set pin capped out on photo threads (two 24MP photos
-        // are the whole per-owner budget) and the unpinned TAIL — replies
-        // currently on screen — died to the next landing's eviction sweep:
-        // the flash-then-refetch flicker.
-        self.pin_window(cx);
         // Rebuild the render snapshot only when the DATA changed (any
         // mutation sets snap_dirty): the reply tree, profiles, quotes and
         // the engagement mirrors used to deep-clone per repaint (the
         // pre-FeedSnap regression class, #31).
         if self.snap_dirty || self.snap.is_none() {
             self.snap = Some(ThreadSnap {
-                anchor: std::sync::Arc::new(self.anchor.clone()),
-                replies: std::sync::Arc::new(self.replies.clone()),
                 profiles: std::sync::Arc::new(self.profiles.clone()),
                 quotes: std::sync::Arc::new(self.quotes.clone()),
                 engagement: std::sync::Arc::new(self.engagement.clone()),
@@ -1146,75 +718,32 @@ impl Render for ThreadView {
             self.snap_dirty = false;
         }
         let snap = self.snap.as_ref().unwrap();
-        let anchor = snap.anchor.as_ref(); // &Option<Event>
-        let replies = snap.replies.clone();
-        let profiles = snap.profiles.clone();
-        let quotes = snap.quotes.clone();
-        let eng = snap.engagement.clone();
-        let anchor_handle = handle.clone();
-        // The action row's glyph states, snapshotted once per render
-        // (mirrors mutated optimistically by the ActionHost impl).
-        let reduced_motion = actions::reduced_motion(cx);
-        let note_state = move |note: &Event| {
-            eng.action_state(
-                &note.id,
-                // The thread pane shows the conversation itself; a count
-                // on the bubble would repeat what the pane already renders.
-                0,
-                reduced_motion,
-            )
-        };
-        // The WS3 collapse line's click target (the list closure moves its
-        // own clone; `handle` stays for the anchor above).
-        let collapse_handle = handle.clone();
-        // Lazy-parent whispers (want_parents): computed once per render —
-        // the generic line until the fetch lands, then author + snippet.
-        let present: HashSet<EventId> = replies
-            .iter()
-            .map(|(e, _)| e.id)
-            .chain(anchor.iter().map(|a| a.id))
-            .collect();
-        let whispers: Vec<Option<String>> = replies
-            .iter()
-            .map(|(ev, _)| {
-                direct_parent_id(ev)
-                    .filter(|pid| !present.contains(pid))
-                    .map(|pid| self.parent_whisper(&pid.to_hex()))
-            })
-            .collect();
-        // WS3 collapse plan: out-of-network replies start collapsed, their
-        // descendants folded under them and counted (never deleted). The
-        // pref (`thread_collapse`, default ON) turns the whole rule off.
-        let enabled = crate::prefs::get_bool_or("thread_collapse", true);
-        let outside = |pk: &PublicKey| self.core.verdict(pk) == Verdict::NotInNetwork;
-        let plans = collapse_plan(&replies, &outside, &self.expanded.clone(), enabled);
-        let dashed = dashed_tops(
-            &replies.iter().map(|(_, d)| *d).collect::<Vec<_>>(),
-            &plans
-                .iter()
-                .enumerate()
-                .map(|(i, p)| p.hidden_by.is_none_or(|j| j == i))
-                .collect::<Vec<_>>(),
+        let (quotes, profiles, eng) = (
+            snap.quotes.clone(),
+            snap.profiles.clone(),
+            snap.engagement.clone(),
         );
+        let drawn = replies::draw(self, quotes, profiles, eng, cx);
+        // Pin what's on screen, and only that (D60): a whole photo thread
+        // is over the per-owner budget, and what didn't fit flashed.
+        self.pin_window(cx);
 
         let rows = self.row_count();
-        if self.list.item_count() != rows {
-            self.relist(rows);
+        if self.list.item_count() != rows || self.replies.changed() {
+            self.relist();
         }
         let row_handle = handle.clone();
         // An opened reply starts at the top of the screen, with earlier
         // posts above it. With few replies the list would pull those back
         // into view to fill the window, so the list ends with a window's
         // height of space. A thread's first post needs none.
-        let is_reply = self
-            .anchor
-            .as_ref()
-            .is_some_and(|a| satori_core::nip::nip10::reply_parent(a).is_some());
+        let is_reply = self.anchor.as_ref().is_some_and(is_reply);
         let last_row = rows - 1;
         let show_pill = self.back_to_top.observe(&self.list);
         let pill_handle = handle.clone();
-        div()
+        let posts = div()
             .relative()
+            .w_full()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -1250,80 +779,10 @@ impl Render for ThreadView {
                             .max_w(px(content::COL_W))
                             .p_4()
                             .text_color(rgb(theme::muted()))
-                            .child(if status.is_empty() {
-                                "No replies yet.".to_string()
-                            } else {
-                                status.clone()
-                            })
+                            .child(empty)
                             .into_any_element();
                     }
-                    match replies.get(idx) {
-                        Some((ev, depth)) => {
-                            // WS3: the collapse projection — a
-                            // collapsed root renders the count line
-                            // (whisper style, the ↩ house model); a
-                            // row folded under one renders nothing.
-                            match plans[idx].hidden_by {
-                                Some(j) if j == idx => {
-                                    let ev = ev.clone();
-                                    let n = plans[idx].hidden;
-                                    let collapse_handle = collapse_handle.clone();
-                                    div()
-                                        .w_full()
-                                        .max_w(px(content::COL_W))
-                                        .pl(px(20.0))
-                                        .py_1()
-                                        .child(
-                                            theme::pressable(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "collapse-{idx}"
-                                                    )))
-                                                    .cursor_pointer()
-                                                    .text_size(px(theme::T_SMALL)),
-                                            )
-                                            .on_click(move |_, _, cx| {
-                                                collapse_handle.update(cx, |view, cx| {
-                                                    view.expanded.insert(ev.id);
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .child(
-                                                format!("{n} from outside your network, expand"),
-                                            ),
-                                        )
-                                        .into_any_element()
-                                }
-                                Some(_) => div().into_any_element(),
-                                None => {
-                                    let key = ev.pubkey;
-                                    let name = content::display_name(profiles.get(&key), &key);
-                                    // The stamp reads the current mode +
-                                    // blocktime cache per frame; ensure
-                                    // refines Block mode from the bridge.
-                                    let secs = ev.created_at.as_secs();
-                                    let time = crate::timefmt::stamp(secs, cx);
-                                    crate::timefmt::ensure(secs, cx);
-                                    reply_row(
-                                        idx,
-                                        ev,
-                                        *depth,
-                                        dashed.get(idx).copied().unwrap_or(false),
-                                        name,
-                                        whispers.get(idx).cloned().flatten(),
-                                        &media,
-                                        &quotes,
-                                        &profiles,
-                                        time,
-                                        note_state(ev),
-                                        anchor_handle.clone(),
-                                    )
-                                    .into_any_element()
-                                }
-                            }
-                        }
-                        None => div().into_any_element(),
-                    }
+                    drawn.row(idx, cx)
                 })
                 .w_full()
                 .max_w(px(content::COL_W))
@@ -1333,6 +792,27 @@ impl Render for ThreadView {
                 d.child(super::back_to_top::button("thread-top", move |_, cx| {
                     pill_handle.update(cx, |view, cx| view.scroll_top(cx));
                 }))
+            });
+        // The reply box sits under the list, not over it, so it never
+        // covers a reply.
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(posts)
+            .when_some(self.reply_bar.clone(), |d, bar| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .max_w(px(content::COL_W))
+                        .border_t_1()
+                        .border_color(rgb(theme::hairline()))
+                        .child(bar),
+                )
             })
     }
 }
@@ -1351,19 +831,10 @@ impl ThreadView {
         FIRST_REPLY + self.replies.len().max(1) + 1
     }
 
-    /// Tell the list its new row count, keeping the reader on the same
-    /// row and offset (#100). A reply row is found again by its note, so
-    /// replies landing above it don't move the reader.
-    fn relist(&mut self, rows: usize) {
-        let top = self.list.logical_scroll_top();
-        let now: Vec<EventId> = self.replies.iter().map(|(ev, _)| ev.id).collect();
-        let item_ix = super::same_row(top.item_ix, FIRST_REPLY, &self.listed, &now, rows);
-        self.list.reset(rows);
-        self.list.scroll_to(gpui::ListOffset {
-            item_ix,
-            offset_in_item: top.offset_in_item,
-        });
-        self.listed = now;
+    /// Tell the list its rows changed, keeping the reader in place.
+    fn relist(&mut self) {
+        let rows = self.row_count();
+        self.replies.relist(&self.list, FIRST_REPLY, rows);
     }
 
     /// Row 0: the posts before the opened note, if it's a reply.
@@ -1402,20 +873,14 @@ impl ThreadView {
         let anchor = &anchor_owned;
         let reduced_motion = actions::reduced_motion(cx);
         let note_state = move |note: &Event| eng.action_state(&note.id, 0, reduced_motion);
-        let present: HashSet<EventId> = self
-            .replies
-            .iter()
-            .map(|(e, _)| e.id)
-            .chain(anchor.iter().map(|a| a.id))
-            .collect();
         // The chain above the focus names the parent already: the one-line
         // whisper only stands in until it lands.
         let anchor_whisper = anchor
             .as_ref()
             .filter(|_| self.ancestors.is_empty())
-            .and_then(direct_parent_id)
-            .filter(|pid| !present.contains(pid))
-            .map(|pid| self.parent_whisper(&pid.to_hex()));
+            .filter(|note| is_reply(note))
+            .and_then(comment::parent_ref)
+            .map(|parent| self.replies.parent_line(&parent, &profiles));
         div()
             .w_full()
             .flex()
@@ -1522,6 +987,22 @@ impl ThreadView {
                     .child(status.clone())
                     .into_any_element(),
             })
+            .children(
+                replies::older_line(self, &handle)
+                    .map(|line| div().w_full().max_w(px(content::COL_W)).child(line)),
+            )
+            // What went wrong with a button press.
+            .when(anchor.is_some() && !status.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .max_w(px(content::COL_W))
+                        .pb_2()
+                        .text_size(px(theme::T_SMALL))
+                        .text_color(rgb(theme::muted()))
+                        .child(status.clone()),
+                )
+            })
             // §4.3: the kinded error strip on the reading column.
             .when_some(self.error.clone(), |d, err| {
                 let retry = handle.clone();
@@ -1537,10 +1018,13 @@ impl ThreadView {
                                 retry.update(cx, |view, cx| {
                                     view.error = None;
                                     if let Some(id) = view.anchor_id {
-                                        view.pump(view.core.event_by_id(id, Vec::new(), None), cx);
-                                        view.pump(view.core.thread(id), cx);
+                                        replies::pump(
+                                            view.core.event_by_id(id, Vec::new(), None),
+                                            cx,
+                                        );
+                                        replies::pump(view.core.thread(id), cx);
                                     } else if let Some((k, who, d)) = view.addr.clone() {
-                                        view.pump(view.core.event_by_address(k, who, d), cx);
+                                        replies::pump(view.core.event_by_address(k, who, d), cx);
                                     }
                                 });
                             },
@@ -1554,140 +1038,5 @@ impl ThreadView {
                 )
             })
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn rails_start_dashed_where_the_depth_changes() {
-        // root, its reply, a sibling reply, a deeper reply, a folded row,
-        // then back up a level.
-        let depths = [0, 1, 1, 2, 2, 1];
-        let shown = [true, true, true, true, false, true];
-        assert_eq!(
-            super::dashed_tops(&depths, &shown),
-            vec![false, true, false, true, false, true]
-        );
-    }
-
-    use super::*;
-
-    /// D114: held replies sink below visible siblings, subtrees intact.
-    #[test]
-    fn held_replies_sink_to_the_bottom() {
-        let k = Keys::generate();
-        let root = EventId::from_byte_array([9u8; 32]);
-        let mk = |text: &str, parent: EventId, at: u64| {
-            let mut tags = Tags::new();
-            tags.push(Tag::event(parent));
-            k.sign_event(UnsignedEvent::new(
-                k.public_key(),
-                Timestamp::from_secs(at),
-                Kind::TextNote,
-                tags,
-                text.to_string(),
-            ))
-            .unwrap()
-        };
-        let spam = mk("spam", root, 1);
-        let good = mk("good", root, 2);
-        let under_spam = mk("under spam", spam.id, 3);
-        let replies = vec![spam.clone(), good.clone(), under_spam.clone()];
-        let held = |e: &Event| e.content == "spam";
-        let order: Vec<String> = nest_replies(&replies, &held)
-            .into_iter()
-            .map(|(e, _)| e.content)
-            .collect();
-        assert_eq!(order, ["good", "spam", "under spam"]);
-        let plain: Vec<String> = nest_replies(&replies, &|_| false)
-            .into_iter()
-            .map(|(e, _)| e.content)
-            .collect();
-        assert_eq!(plain, ["spam", "under spam", "good"]);
-    }
-
-    fn keys() -> Keys {
-        Keys::generate()
-    }
-
-    /// One kind-1 note, optionally an NIP-10 reply to `parent`.
-    fn note(author: &Keys, parent: Option<&Event>) -> Event {
-        let mut t = Tags::new();
-        if let Some(p) = parent {
-            t.push(Tag::event(p.id));
-        }
-        let unsigned = UnsignedEvent::new(
-            author.public_key(),
-            Timestamp::from_secs(1),
-            Kind::TextNote,
-            t,
-            "a reply body long enough to be a note".to_string(),
-        );
-        author.sign_event(unsigned).unwrap()
-    }
-
-    fn plan(
-        replies: &[(Event, usize)],
-        outside: &[PublicKey],
-        expanded: &HashSet<EventId>,
-        enabled: bool,
-    ) -> Vec<CollapsePlan> {
-        collapse_plan(replies, &|pk| outside.contains(pk), expanded, enabled)
-    }
-
-    /// The rule: out-of-network roots collapse (counting themselves);
-    /// follows/self/unknown never collapse; Unknown authors pass (informed
-    /// absence of judgment); a collapsed subtree folds and is COUNTED,
-    /// never deleted; the pref off renders everything.
-    #[test]
-    fn collapse_counting() {
-        let known = keys(); // NotInNetwork author (the graph knows: outside)
-        let unseen = keys(); // Unknown author (the graph can't say)
-        let root = note(&known, None);
-        let child = note(&unseen, Some(&root)); // Unknown under a collapsed root
-        let replies = vec![(root, 0), (child, 1)];
-
-        // Both fold under the root's collapse: N = 2 (root + descendant).
-        let p = plan(&replies, &[known.public_key()], &HashSet::new(), true);
-        assert_eq!(p[0].hidden_by, Some(0));
-        assert_eq!(p[0].hidden, 2);
-        assert_eq!(p[1].hidden_by, Some(0));
-
-        // Expanded: the user's click is a state change — everything shows.
-        let mut expanded = HashSet::new();
-        expanded.insert(replies[0].0.id);
-        let p = plan(&replies, &[known.public_key()], &expanded, true);
-        assert_eq!(p[0].hidden_by, None);
-        assert_eq!(p[1].hidden_by, None);
-
-        // An Unknown author never collapses (not a judgment).
-        let r = note(&unseen, None);
-        let p = plan(
-            &[(r.clone(), 0)],
-            &[known.public_key()],
-            &HashSet::new(),
-            true,
-        );
-        assert_eq!(
-            p[0],
-            CollapsePlan {
-                hidden_by: None,
-                hidden: 0
-            }
-        );
-
-        // The pref off: nothing collapses (feature-off is a first-class state).
-        let p = plan(&replies, &[known.public_key()], &HashSet::new(), false);
-        assert!(p.iter().all(|p| p.hidden_by.is_none()));
-
-        // Two separate out-of-network roots each count their own subtree.
-        let r2 = note(&known, None);
-        let replies = vec![(replies[0].0.clone(), 0), (r2, 0)];
-        let p = plan(&replies, &[known.public_key()], &HashSet::new(), true);
-        assert_eq!(p[0].hidden_by, Some(0));
-        assert_eq!(p[0].hidden, 1);
-        assert_eq!(p[1].hidden_by, Some(1));
-        assert_eq!(p[1].hidden, 1);
     }
 }

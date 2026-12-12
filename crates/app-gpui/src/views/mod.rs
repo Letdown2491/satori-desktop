@@ -20,6 +20,7 @@ pub mod post_menu;
 pub mod profile;
 pub mod quotes;
 pub mod reader;
+pub(crate) mod replies;
 pub mod search;
 pub mod settings;
 pub mod shell;

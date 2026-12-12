@@ -148,7 +148,7 @@ Where both apps have an item, it has the same name, icon and place in the order.
 | Item | Desktop | Android |
 |---|---|---|
 | Source and type | Feed title and tabs (0.18, #129) | Home header |
-| Home | Sidebar | Tab 1 |
+| Home | Sidebar, except in columns mode (D169) | Tab 1 |
 | Search | Sidebar | Tab 2 |
 | New post | Sidebar, bottom, vermilion | Tab 3, vermilion |
 | Notifications | Sidebar | Tab 4 |
@@ -170,7 +170,7 @@ One scrolling list in both apps:
 3. **Replies**, nested to depth 3 with a rail on the left. Deeper replies fold behind a "4 more replies" line that expands in place, keeping the reader's place. Replies from outside the reader's network, and spam, sink below the rest behind a collapsed line.
 4. **A reply box**, pinned to the bottom of the thread, that always replies to the opened post. To reply to a reply, use that reply's button.
 
-If a reply was opened, it starts at the top of the screen with earlier posts above it. Loading replies never moves what the reader is looking at. Desktop's thread pane builds this in #100, and the reply box in #102.
+If a reply was opened, it starts at the top of the screen with earlier posts above it. Loading replies never moves what the reader is looking at. Desktop's thread pane builds this in #100, folding in #102 (D168) and the reply box in #145 (D167). An article's comments look and work the same, under a "Comments" heading with their number.
 
 ## Media
 

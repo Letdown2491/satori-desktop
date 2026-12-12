@@ -134,7 +134,7 @@ impl Layout {
 pub struct Input {
     focus_handle: FocusHandle,
     pub content: String,
-    placeholder: SharedString,
+    pub(crate) placeholder: SharedString,
     pub multiline: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,

@@ -180,7 +180,8 @@ fn http() -> &'static reqwest::Client {
                 }
             }))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            // Never a plain client: it would skip the guards above.
+            .expect("the HTTP client builds")
     })
 }
 
@@ -392,6 +393,10 @@ pub fn blossom_alternates(url: &str, servers: &[String]) -> Vec<String> {
     out
 }
 
+/// The most servers one picture is looked for on. The list is its
+/// author's to write, and shouldn't send every reader to dozens of hosts.
+const MAX_ALTERNATES: usize = 5;
+
 /// NIP-B7 healing: `url` failed, so fetch the same file from `alternates`
 /// in turn. A copy counts only if it hashes to the address's SHA-256, so a
 /// server can't swap the picture; the first good one is cached under
@@ -401,7 +406,7 @@ pub async fn heal_image(url: &str, alternates: &[String]) -> Result<DecodedImage
         return Err(MediaError::NotMedia);
     };
     let mut last = MediaError::Transient;
-    for alt in alternates {
+    for alt in alternates.iter().take(MAX_ALTERNATES) {
         let body = match fetch_capped(alt, MAX_IMAGE_BYTES, false).await {
             Ok(b) => b,
             Err(e) => {
@@ -1141,6 +1146,8 @@ fn trim_cache(cap: u64, floor: u64) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     const H: &str = "1aa5cbda3bfa7ee875418062e5e8cf4078d573c480b7bab9cedb564a00307da1";
 
     #[test]
@@ -1185,8 +1192,6 @@ mod tests {
         );
         assert!(blossom_alternates("https://x.example/a.png", &servers).is_empty());
     }
-
-    use super::*;
 
     #[test]
     fn media_error_display() {

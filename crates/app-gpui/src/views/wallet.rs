@@ -130,6 +130,9 @@ impl WalletView {
             cx.notify();
             return;
         }
+        // The last attempt's answer doesn't belong to this one.
+        self.screened = None;
+        self.err = None;
         self.core.connect_wallet(uri);
         cx.notify();
     }
@@ -244,7 +247,7 @@ impl Render for WalletView {
                             .text_color(rgb(theme::err()))
                             .child(notice),
                     )
-                    .child(div().flex().child(
+                    .when(verdicts.iter().all(|v| v.can_allow()), |d| d.child(div().flex().child(
                         div()
                             .id("wallet-allow-relay")
                             .cursor_pointer()
@@ -261,7 +264,7 @@ impl Render for WalletView {
                                 this.err = None;
                                 this.connect(cx);
                             })),
-                    ))
+                    )))
                 })
             })
             .when(connecting, |d| {

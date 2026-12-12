@@ -284,6 +284,19 @@ fn write_disk() {
     });
 }
 
+/// The write relays, normalized and deduped, with none left out. For
+/// counting how many of them answered.
+pub(crate) fn normalized(write_relays: &[String]) -> Vec<String> {
+    let mut norm: Vec<String> = Vec::new();
+    for r in write_relays {
+        let k = crate::outbox::relay_key(r);
+        if !k.is_empty() && !norm.contains(&k) {
+            norm.push(k);
+        }
+    }
+    norm
+}
+
 /// The publish target set (publish.ts relay resolution, extended):
 /// own write relays, normalized (outbox::relay_key — lowercase, no
 /// trailing slash; nostr.build arrives tagged `wss://relay.nostr.build/`),
@@ -292,13 +305,7 @@ fn write_disk() {
 /// would starve the outbox forever. An empty input stays empty (the pool
 /// falls back to indexers, its existing contract).
 pub(crate) fn targets(write_relays: &[String]) -> Vec<String> {
-    let mut norm: Vec<String> = Vec::new();
-    for r in write_relays {
-        let k = crate::outbox::relay_key(r);
-        if !k.is_empty() && !norm.contains(&k) {
-            norm.push(k);
-        }
-    }
+    let norm = normalized(write_relays);
     let live: Vec<String> = norm
         .iter()
         .filter(|r| !crate::relay_latency::is_write_dead(r))

@@ -21,7 +21,28 @@ type Conns = Arc<Mutex<Vec<(mpsc::UnboundedSender<Message>, Arc<Mutex<Vec<String
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+/// How a mock treats requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Mode {
+    #[default]
+    Normal,
+    /// REQs get no reply at all.
+    Silent,
+    /// REQs are refused with a CLOSED.
+    Closes,
+    /// Reads work; events are refused.
+    ReadOnly,
+}
+
+/// A loopback address nothing listens on, for a relay that is offline
+/// now and may come back ([`MockRelay::spawn_at`]).
+pub async fn offline_addr() -> std::net::SocketAddr {
+    let held = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await;
+    held.unwrap().local_addr().unwrap()
+}
+
 pub struct MockRelay {
+    mode: Arc<Mutex<Mode>>,
     addr: std::net::SocketAddr,
     /// Every live connection: its broadcast sink + its open sub ids.
     conns: Conns,
@@ -52,6 +73,16 @@ impl MockRelay {
         Self::spawn_with_auth(false).await
     }
 
+    /// A relay coming back at an address from [`offline_addr`].
+    pub async fn spawn_at(addr: std::net::SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind(addr).await.expect("rebind");
+        Self::serve(listener, false)
+    }
+
+    pub fn set_mode(&self, mode: Mode) {
+        *self.mode.lock() = mode;
+    }
+
     /// An auth-gated mock (the relay.nostr.build shape): every REQ
     /// before a valid NIP-42 auth gets an ["AUTH", challenge] frame and
     /// a `CLOSED ... auth-required` reply; the REQ is NOT registered.
@@ -66,6 +97,12 @@ impl MockRelay {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind loopback mock relay");
+        Self::serve(listener, auth_required)
+    }
+
+    fn serve(listener: tokio::net::TcpListener, auth_required: bool) -> Self {
+        let mode = Arc::new(Mutex::new(Mode::default()));
+        let mode_accept = mode.clone();
         let addr = listener.local_addr().unwrap();
         let conns: Conns = Arc::new(Mutex::new(Vec::new()));
         // Published events, replayed to late REQs (a REQ may land
@@ -95,6 +132,7 @@ impl MockRelay {
                     }
                 });
                 // Inbound pump: REQ/CLOSE bookkeeping, EOSE replies.
+                let mode_in = mode_accept.clone();
                 let (tx_in, subs_in, events_in) = (tx.clone(), subs.clone(), events_accept.clone());
                 // Per-connection NIP-42 state (auth-gated mode): the
                 // challenge this conn was issued + whether a valid auth
@@ -159,6 +197,23 @@ impl MockRelay {
                                 );
                                 let _ = tx_in.send(bad);
                             }
+                            continue;
+                        }
+                        let mode = *mode_in.lock();
+                        let id = || arr.get(1).cloned().unwrap_or_default();
+                        let refusal = match (mode, kind) {
+                            (Mode::Silent, "REQ") => continue,
+                            (Mode::Closes, "REQ") => {
+                                Some(serde_json::json!(["CLOSED", id(), "error: no"]))
+                            }
+                            (Mode::ReadOnly, "EVENT") => {
+                                let id = id()["id"].clone();
+                                Some(serde_json::json!(["OK", id, false, "blocked: no"]))
+                            }
+                            _ => None,
+                        };
+                        if let Some(frame) = refusal {
+                            let _ = tx_in.send(Message::Text(frame.to_string().into()));
                             continue;
                         }
                         if kind == "EVENT" {
@@ -258,6 +313,7 @@ impl MockRelay {
         });
 
         Self {
+            mode,
             addr,
             conns,
             events,
@@ -473,6 +529,26 @@ pub async fn pool_with_auth_mock(tag: &str) -> (LiveGuard, MockRelay, Pool, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #108: a relay that was down when the computer woke must still
+    /// connect when it's back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_down_at_wake_still_reconnects() {
+        let (_guard, _mock, pool, _url) = pool_with_mock("wake-redial").await;
+        let addr = offline_addr().await;
+        let url = format!("ws://{addr}");
+        crate::net_guard::allow_direct_url(&url);
+        pool.connect_reads(vec![url.clone()]).await.unwrap();
+        let relay = pool.client().relay(url.as_str()).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!relay.status().is_connected());
+        pool.redial().await;
+        let _back = MockRelay::spawn_at(addr).await;
+        relay
+            .wait_for_connection(std::time::Duration::from_secs(40))
+            .await;
+        assert!(relay.status().is_connected(), "{}", relay.status());
+    }
 
     fn note(keys: &Keys, at: u64, tags: Vec<Tag>) -> Event {
         EventBuilder::new(Kind::TextNote, format!("at {at}"))

@@ -19,7 +19,7 @@ use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, Profile, PublishEvent};
 
 use super::{
-    composer::{Composer, Surface},
+    composer::{Composer, ReplySent, Surface},
     content,
     drafts::DraftsView,
     edit_profile::EditProfileView,
@@ -869,6 +869,13 @@ impl Shell {
     }
 
     pub(crate) fn open_article(&mut self, ev: Event, cx: &mut Context<Self>) {
+        // A thread that turned out to be an article's: the article takes
+        // its place, or Back would lead to an empty page.
+        if let Some(Pane::Thread(thread)) = self.stack.last()
+            && thread.read(cx).is_waiting()
+        {
+            self.back(cx);
+        }
         let view = cx.new(|cx| ArticleView::new(self.core.clone(), ev, cx));
         self.subscribe_nav(&view, cx);
         self.push_drill(Pane::Article(view), cx);
@@ -917,8 +924,22 @@ impl Shell {
             composer
         });
         self.subscribe_nav(&view, cx);
+        cx.subscribe(&view, |shell, _, _: &ReplySent, cx| {
+            shell.refresh_replies(cx)
+        })
+        .detach();
         self.reply_overlay = Some(view);
         cx.notify();
+    }
+
+    /// A post just went out: the open thread or article looks for it, so
+    /// a reply shows up where it was written.
+    fn refresh_replies(&mut self, cx: &mut Context<Self>) {
+        match self.stack.last() {
+            Some(Pane::Thread(v)) => v.update(cx, |v, cx| v.refresh(cx)),
+            Some(Pane::Article(v)) => v.update(cx, |v, cx| v.refresh(cx)),
+            _ => {}
+        }
     }
 
     /// The NWC wallet pane (settings door, or a bolt tap with no wallet).
@@ -949,6 +970,13 @@ impl Shell {
         });
         for c in open.chain(&self.reply_overlay) {
             c.update(cx, |c, cx| c.save_before_sign_out(cx));
+        }
+        for pane in &self.stack {
+            match pane {
+                Pane::Thread(v) => v.update(cx, |v, cx| v.save_before_sign_out(cx)),
+                Pane::Article(v) => v.update(cx, |v, cx| v.save_before_sign_out(cx)),
+                _ => {}
+            }
         }
     }
 
@@ -1964,6 +1992,7 @@ impl Shell {
                             .update(cx, |shell, cx| {
                                 shell.hold = None;
                                 shell.check_outbox(cx);
+                                shell.refresh_replies(cx);
                             })
                             .is_err()
                         {
@@ -2447,16 +2476,16 @@ impl Shell {
             // The columns toggle second while the workspace is up (the
             // owner's standing order); off, it sits in its slot by the pen.
             .when(self.columns_on, |d| d.child(self.columns_toggle_button(cx)))
-            .when(!self.rail_hides(&ColumnKind::Feed), |d| {
+            // No Feed button in columns mode (D169): there it could only
+            // add a column, which the + menu does.
+            .when(!self.columns_on, |d| {
                 d.child(self.rail_button(
                     "rail-feed",
                     "Feed",
                     icons::stream_icon(ink(feed_active)),
                     feed_active,
                     cx.listener(move |shell, _, _, cx| {
-                        if shell.columns_on {
-                            shell.ensure_column(ColumnKind::Feed, cx);
-                        } else if feed_active {
+                        if feed_active {
                             // Re-click the active spot: back to the top.
                             shell.pane_to_top(cx);
                         } else {
@@ -2518,7 +2547,7 @@ impl Shell {
             .when(!self.columns_on, |d| {
                 d.child(self.columns_toggle_button(cx))
             })
-            // The add-column button, above Settings (owner's move: in
+            // The add-column button, above Compose (owner's move: in
             // columns mode the workspace's + slot sat after the last
             // column, so adding one meant scrolling the row first). Only
             // while the workspace owns the view and the cap allows; the
@@ -2795,6 +2824,14 @@ impl Render for Shell {
                     }
                     if ev.keystroke.key == "k" {
                         shell.feed_nav(-1, cx);
+                    }
+                    // e: the first folded replies on screen (#102).
+                    if ev.keystroke.key == "e" {
+                        match shell.stack.last() {
+                            Some(Pane::Thread(v)) => v.update(cx, |v, cx| v.open_next_fold(cx)),
+                            Some(Pane::Article(v)) => v.update(cx, |v, cx| v.open_next_fold(cx)),
+                            _ => {}
+                        }
                     }
                     // Home: the open page back to its top, the keyboard's
                     // way to the round back-to-top button (#101).

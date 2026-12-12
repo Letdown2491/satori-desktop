@@ -170,10 +170,22 @@ pub(crate) enum Tab {
 /// the two-step Esc saves-and-arms, publish pops. The SHEET floats in a
 /// card (shell.rs card_overlay): content-sized — the card hugs the form
 /// and scrolls when it outgrows the cap, Esc falls through to back().
+/// The BAR is a thread's reply box (#145): a short field and a Reply
+/// button at the pane's bottom. It stays after sending, so it empties
+/// when the post is held, and fills again if that's undone.
+#[derive(PartialEq)]
 pub(crate) enum Surface {
     Page,
     Sheet,
+    Bar,
 }
+
+/// A post went out with no undo window: the page under it reads its
+/// replies again.
+pub(crate) struct ReplySent;
+
+/// The bar's field grows with its text up to this many lines.
+const BAR_LINES_MAX: f32 = 8.0;
 
 /// The compose field's resting height, in lines of text: present without
 /// dominating (note.rs composer.rs:114 — the reference's 8 rows grew up).
@@ -316,6 +328,7 @@ pub struct Composer {
 }
 
 impl EventEmitter<Nav> for Composer {}
+impl EventEmitter<ReplySent> for Composer {}
 
 impl Composer {
     pub fn new(
@@ -478,6 +491,68 @@ impl Composer {
         })
         .detach();
         this
+    }
+
+    /// A thread's reply box, answering `to`. It doesn't take the caret:
+    /// the reader came to read.
+    pub fn reply_bar(core: Arc<Core>, to: Event, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new(core, Some(to), None, cx);
+        this.surface = Surface::Bar;
+        this.autofocused = true;
+        this.focused_tab = Some(Tab::Note);
+        this
+    }
+
+    /// The bar's placeholder, once the author's name is known.
+    pub fn name_reply(&mut self, name: &str, cx: &mut Context<Self>) {
+        let text = format!("Reply to {name}");
+        self.input.update(cx, |i, cx| {
+            if i.placeholder.as_ref() != text {
+                i.set_placeholder(&text);
+                cx.notify();
+            }
+        });
+    }
+
+    /// The bar's post is held: make room for the next reply. Words typed
+    /// since it was sent stay, as a draft of their own.
+    fn empty_bar(&mut self, cx: &mut Context<Self>) {
+        self.posting = false;
+        self.status.clear();
+        self.drafts.remove(&Tab::Note);
+        if self.form(cx) == self.baseline {
+            self.input.update(cx, |i, cx| i.clear(cx));
+            self.mentions.clear();
+            self.attachments.clear();
+        }
+        self.baseline = Form::default();
+        cx.notify();
+    }
+
+    /// The held post didn't go out: put it back, unless the reader has
+    /// started another. Then it waits in Drafts.
+    fn refill_bar(
+        &mut self,
+        draft: Option<u64>,
+        text: &str,
+        status: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.status = status;
+        let blank = self.blank(&self.form(cx));
+        if !blank && draft.is_some() {
+            self.status.push_str(" It's in Drafts.");
+        } else if !draft.is_some_and(|d| self.open_draft(d, cx)) {
+            // It couldn't be saved as a draft: the words are only here.
+            let now = self.input.read(cx).content.clone();
+            let text = if blank {
+                text.to_string()
+            } else {
+                format!("{text}\n\n{now}")
+            };
+            self.input.update(cx, |i, cx| i.set_text(&text, cx));
+        }
+        cx.notify();
     }
 
     fn pick_attachments(&mut self, cx: &mut Context<Self>) {
@@ -1239,7 +1314,10 @@ impl Composer {
     /// Publish settled: the pane pops (page and sheet alike — the card's
     /// Nav::Pop closes it), the toast floats over whatever is under it.
     fn settled(this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
-        let _ = this.update(cx, |_this, cx| cx.emit(Nav::Pop));
+        let _ = this.update(cx, |this, cx| match this.surface {
+            Surface::Bar => this.empty_bar(cx),
+            _ => cx.emit(Nav::Pop),
+        });
     }
 
     /// Follow a publish to its end, for every tab. Held pops the pane NOW
@@ -1255,6 +1333,11 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         let (core, draft) = (self.core.clone(), self.keep_draft(cx));
+        if self.surface == Surface::Bar {
+            // What was sent, even if it couldn't be saved.
+            self.baseline = self.form(cx);
+        }
+        let text = self.input.read(cx).content.clone();
         cx.spawn(async move |this, cx| {
             let mut held = false;
             while let Some(ev) = rx.recv().await {
@@ -1268,6 +1351,10 @@ impl Composer {
                             core.remove_draft(draft);
                         }
                         if !held {
+                            // Before the sheet closes, while there is
+                            // something to say it. A held post is said by
+                            // the undo window's own stream.
+                            let _ = this.update(cx, |_, cx| cx.emit(ReplySent));
                             Self::settled(&this, cx);
                         }
                         return;
@@ -1275,8 +1362,13 @@ impl Composer {
                     PublishEvent::Undone { .. } => {
                         core.push_drafts();
                         let _ = this.update(cx, |this, cx| {
+                            let status = "Undone. Nothing was sent.".to_string();
+                            if held && this.surface == Surface::Bar {
+                                this.refill_bar(draft, &text, status, cx);
+                                return;
+                            }
                             this.posting = false;
-                            this.status = "Undone. Nothing was sent.".into();
+                            this.status = status;
                             cx.notify();
                         });
                         return;
@@ -1284,6 +1376,12 @@ impl Composer {
                     PublishEvent::Failed { error, .. } => {
                         core.push_drafts();
                         let _ = this.update(cx, |this, cx| {
+                            if held && this.surface == Surface::Bar {
+                                let status =
+                                    format!("Couldn't reply: {}.", error.trim_end_matches('.'));
+                                this.refill_bar(draft, &text, status, cx);
+                                return;
+                            }
                             this.posting = false;
                             this.status = format!("{fail_word}: {error}");
                             cx.notify();
@@ -2107,6 +2205,7 @@ impl Render for Composer {
             }
         }
         let replying = self.reply_to.is_some();
+        let bar = self.surface == Surface::Bar;
         let quote_prev = self.quote.as_ref().map(|q| {
             let prof = self.core.profile_of(&q.pubkey);
             (
@@ -2228,7 +2327,8 @@ impl Render for Composer {
                 if ev.keystroke.key == "escape" && !this.posting && this.emoji_suggest.is_empty() {
                     match this.surface {
                         Surface::Sheet => {}
-                        Surface::Page => {
+                        // The bar too: leaving the thread closes it.
+                        Surface::Page | Surface::Bar => {
                             if let Some(h) = this.draft_hash(cx) {
                                 if this.esc_arm == Some(h) {
                                     this.esc_arm = None;
@@ -2290,7 +2390,7 @@ impl Render for Composer {
             .font_family(theme::sans())
             .text_color(rgb(theme::ink()))
             .gap_2()
-            .p_4()
+            .map(|d| if bar { d.w_full().px_4().py_2() } else { d.p_4() })
             // The post-type selector as a segmented control (prototype
             // variant C): one bounded strip, the active segment wearing
             // the wash. First thing the eye meets — the form it shapes
@@ -2376,7 +2476,8 @@ impl Render for Composer {
                         .child("Resume draft"),
                 )
             })
-            .when_some(reply_prev, |d, (name, snippet)| {
+            // The bar's placeholder names them, and the post is above it.
+            .when_some(reply_prev.filter(|_| !bar), |d, (name, snippet)| {
                 // The reply context (the quick-reply sheet's header, now
                 // that the sheet IS this view): replying to WHOM, about
                 // WHAT — a whisper line, never a card (the quote carries
@@ -2583,7 +2684,54 @@ impl Render for Composer {
                         }),
                 )
             })
-            .when(tab != Tab::Poll && !art_previewing, |d| {
+            .when(bar, |d| {
+                let line = window.line_height();
+                let tall = input.read(cx).content_height().unwrap_or(line).max(line);
+                let edges = px(18.);
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("reply-bar-scroll")
+                                .track_scroll(&self.body_scroll)
+                                .flex_1()
+                                .min_w_0()
+                                .h(tall.min(line * BAR_LINES_MAX) + edges)
+                                .overflow_y_scroll()
+                                .border_1()
+                                .border_color(rgb(theme::hairline()))
+                                .bg(rgb(theme::panel()))
+                                .p_2()
+                                .flex()
+                                .flex_col()
+                                .rounded(px(theme::R_EMBED))
+                                .child(input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("reply-bar-send")
+                                .a11y_button(if posting { "Sending reply" } else { "Reply" })
+                                .cursor_pointer()
+                                .flex_none()
+                                .h(line + edges)
+                                .flex()
+                                .items_center()
+                                .px_4()
+                                .rounded(px(theme::R_EMBED))
+                                .bg(rgb(theme::vermilion()))
+                                .text_size(px(theme::t_body()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::washi()))
+                                .on_click(cx.listener(|this, _, _, cx| this.post(cx)))
+                                .child(if posting { "…" } else { "Reply" }),
+                        ),
+                )
+            })
+            .when(tab != Tab::Poll && !art_previewing && !bar, |d| {
                 d.child(
                     div()
                         .id("composer-scroll")
@@ -2891,7 +3039,9 @@ impl Render for Composer {
                         ),
                 )
             })
-            .when(matches!(tab, Tab::Note | Tab::Photo | Tab::Video), |d| {
+            // A resumed draft may bring attachments to the bar.
+            .when(matches!(tab, Tab::Note | Tab::Photo | Tab::Video)
+                && !(bar && self.attachments.is_empty()), |d| {
                 d.child(self.attachment_row(cx))
             })
             .when(tab != Tab::Poll && sched_on, |d| {
@@ -2931,7 +3081,7 @@ impl Render for Composer {
                         ),
                 )
             })
-            .when(tab != Tab::Poll && !scheduled.is_empty(), |d| {
+            .when(tab != Tab::Poll && !bar && !scheduled.is_empty(), |d| {
                 // The "Scheduled" surface: pending notes, soonest first,
                 // each with its time and a cancel (cancelScheduled).
                 d.child(
@@ -3011,8 +3161,8 @@ impl Render for Composer {
             // one bounded band — the form's floor, not loose words.
             // Attach and schedule stand left as quiet toggles; the seal
             // is the pane's only FILLED element, so the eye lands there
-            // first.
-            .child(
+            // first. (The bar has its own button beside the field.)
+            .when(!bar, |d| d.child(
                 div()
                     .w_full()
                     .flex()
@@ -3158,7 +3308,7 @@ impl Render for Composer {
                                 "Publish"
                             }),
                     ),
-            )
+            ))
             .when(!status.is_empty(), |d| {
                 d.child(
                     div()
@@ -3794,6 +3944,47 @@ fn truncate_name(name: &str) -> String {
 #[cfg(test)]
 mod draft_tests {
     use super::*;
+
+    /// #145: the box empties when its reply is held, and an undo puts the
+    /// words back without losing what was typed since.
+    #[gpui::test]
+    fn the_reply_bar_empties_and_refills(cx: &mut gpui::TestAppContext) {
+        let keys = Keys::generate();
+        let to = EventBuilder::new(Kind::TextNote, "hi")
+            .finalize(&keys)
+            .unwrap();
+        let core = Arc::new(Core::new());
+        let bar = cx.new(|cx| Composer::reply_bar(core, to, cx));
+        bar.update(cx, |bar, cx| {
+            let text = |bar: &Composer, cx: &App| bar.input.read(cx).content.clone();
+            let set = |bar: &Composer, t: &str, cx: &mut Context<Composer>| {
+                bar.input.update(cx, |i, cx| i.set_text(t, cx));
+            };
+            bar.name_reply("Alice", cx);
+            assert_eq!(bar.input.read(cx).placeholder.as_ref(), "Reply to Alice");
+            assert!(bar.autofocused, "it must not take the caret");
+
+            let send = |bar: &mut Composer, cx: &mut Context<Composer>| {
+                bar.posting = true;
+                bar.baseline = bar.form(cx);
+            };
+            set(bar, "one", cx);
+            send(bar, cx);
+            bar.empty_bar(cx);
+            assert_eq!(text(bar, cx), "");
+            assert!(!bar.posting);
+            bar.refill_bar(None, "one", "Undone.".into(), cx);
+            assert_eq!(text(bar, cx), "one");
+
+            // Typed while the signer was asked, then undone.
+            send(bar, cx);
+            set(bar, "two", cx);
+            bar.empty_bar(cx);
+            assert_eq!(text(bar, cx), "two");
+            bar.refill_bar(None, "one", "Undone.".into(), cx);
+            assert_eq!(text(bar, cx), "one\n\ntwo");
+        });
+    }
 
     #[test]
     fn a_tab_switch_carries_a_draft_only_when_it_stays_whole() {

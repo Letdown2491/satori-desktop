@@ -15,6 +15,9 @@ use crate::dms::{
     PrivateReply,
 };
 
+/// How long a sync waits for each relay's answer.
+const SYNC_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// What a DM sync reports: the conversations as they stand (sent from
 /// memory at once, then again once the relays have answered), or why the
 /// new messages couldn't be opened.
@@ -151,9 +154,12 @@ impl Core {
                     ));
                 }
                 if peer != me {
+                    // Kept here too: if none of your relays takes your copy,
+                    // a restart still finds what you sent.
+                    let _ = active.pool.store.save(&wrap_self).await;
                     let own = Self::dm_publish_relays(active, me).await;
-                    if !own.is_empty() {
-                        let _ = active.pool.publish(&wrap_self, &own).await;
+                    if own.is_empty() || !active.pool.publish(&wrap_self, &own).await.accepted() {
+                        crate::dlog!("dm: no relay took your own copy of a sent message");
                     }
                 }
                 let opened = dms::classify(&rumor, me);
@@ -248,11 +254,6 @@ impl Core {
     /// that aren't open yet, and open them.
     async fn dm_fetch_and_open(&self, active: &Active) -> Result<()> {
         let me = active.me;
-        let since = self
-            .dm_synced_at
-            .lock()
-            .filter(|(who, _)| *who == me)
-            .map(|(_, at)| Timestamp::from(at.saturating_sub(BACKDATE_SECS)));
         let started = Timestamp::now().as_secs();
 
         let mut urls = Self::dm_relays_of(active, me).await;
@@ -261,18 +262,43 @@ impl Core {
         let mut seen_url = HashSet::new();
         urls.retain(|u| seen_url.insert(u.clone()));
 
-        let with_since = |f: Filter| match since {
-            Some(t) => f.since(t),
-            None => f,
-        };
-        let filters = [
-            with_since(Filter::new().kind(Kind::Custom(KIND_WRAP)).pubkey(me)),
-            with_since(Filter::new().kind(Kind::Custom(KIND_LEGACY)).pubkey(me)),
-            with_since(Filter::new().kind(Kind::Custom(KIND_LEGACY)).author(me)),
-        ];
-        for f in &filters {
-            for ev in active.pool.get_from(&urls, f).await {
-                let _ = active.pool.store.save(&ev).await;
+        // Each relay is asked for what's new since it last answered, so one
+        // that was away hands over what it was holding.
+        let synced = self.dm_synced_at.lock().get(&me).cloned();
+        let synced = synced.unwrap_or_default();
+        let asks = urls.iter().map(|url| {
+            let since = synced.get(url).map(|at| at.saturating_sub(BACKDATE_SECS));
+            let filter = |kind: u16| {
+                let f = Filter::new().kind(Kind::Custom(kind));
+                match since {
+                    Some(at) => f.since(Timestamp::from(at)),
+                    None => f,
+                }
+            };
+            let filters = [
+                filter(KIND_WRAP).pubkey(me),
+                filter(KIND_LEGACY).pubkey(me),
+                filter(KIND_LEGACY).author(me),
+            ];
+            async move {
+                let urls = std::slice::from_ref(url);
+                let got = futures_util::future::join_all(
+                    filters.map(|f| active.pool.fetch_answered(urls, f, SYNC_BUDGET)),
+                )
+                .await;
+                let complete = got.iter().all(|a| a.answered > 0);
+                let events: Vec<Event> = got.into_iter().flat_map(|a| a.events).collect();
+                (url, events, complete)
+            }
+        });
+        for (url, events, complete) in futures_util::future::join_all(asks).await {
+            let mut saved = true;
+            for ev in events {
+                saved &= active.pool.store.save(&ev).await.is_ok();
+            }
+            if complete && saved {
+                let mut synced = self.dm_synced_at.lock();
+                synced.entry(me).or_default().insert(url.clone(), started);
             }
         }
         let envelopes = active.pool.store.dm_envelopes(me).await.unwrap_or_default();
@@ -298,7 +324,6 @@ impl Core {
                 mailbox.record(outer, what);
             }
         }
-        *self.dm_synced_at.lock() = Some((me, started));
         Ok(())
     }
 

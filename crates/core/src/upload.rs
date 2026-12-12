@@ -75,7 +75,8 @@ fn http() -> &'static reqwest::Client {
                 }
             }))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            // Never a plain client: it would skip the guards above.
+            .expect("the HTTP client builds")
     })
 }
 

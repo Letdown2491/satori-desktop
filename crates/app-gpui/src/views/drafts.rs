@@ -8,7 +8,7 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use satori_core::draft_box::DraftRow;
-use satori_core::manager::{Core, Live};
+use satori_core::manager::{Core, DraftsBlocked, Live};
 use satori_core::nip::comment::Ref;
 use satori_core::nip::nip37::Form;
 use std::sync::Arc;
@@ -289,10 +289,36 @@ impl DraftsView {
     }
 }
 
+/// What stopped the last sync, and what to do about it.
+fn blocked_text(blocked: DraftsBlocked) -> String {
+    match blocked {
+        DraftsBlocked::Relays { urls, unread } => {
+            let missing = if unread {
+                " Drafts from your other devices may be missing."
+            } else {
+                ""
+            };
+            format!(
+                "Couldn't sync drafts with {}. Drafts here are safe on this computer.{missing} \
+                 Satori keeps trying. If this doesn't clear, check your relays in Settings, Relays.",
+                urls.join(", ")
+            )
+        }
+        DraftsBlocked::Signer => "Couldn't sync drafts because your signer didn't respond or \
+             refused. Drafts here are safe on this computer. Check your signer, then open \
+             Drafts again to retry."
+            .into(),
+        DraftsBlocked::PrivateRelays => "Satori can't use your private relay list, so drafts \
+             aren't syncing. Drafts here are safe on this computer. Check your private relays \
+             in Settings, Relays."
+            .into(),
+    }
+}
+
 impl Render for DraftsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let drafts = self.core.draft_rows();
-        let unreached = self.core.drafts_unreached();
+        let blocked = self.core.drafts_blocked().map(blocked_text);
         div()
             .id("drafts")
             .size_full()
@@ -304,13 +330,7 @@ impl Render for DraftsView {
                     "Satori can't save drafts on this computer right now.".into(),
                 ))
             })
-            .when(!unreached.is_empty(), |d| {
-                d.child(whisper(format!(
-                    "Couldn't sync drafts with {}. They're safe on this computer. \
-                     Check your relays in Settings, Relays.",
-                    unreached.join(", ")
-                )))
-            })
+            .when_some(blocked, |d, text| d.child(whisper(text)))
             .when(self.loading, |d| {
                 d.child(whisper("Checking your relays…".into()))
             })

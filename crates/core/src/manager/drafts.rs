@@ -26,8 +26,10 @@ const FETCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const HOME_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 /// Retry delays after a relay failure: doubling, up to the cap. A signer
 /// failure is never retried on a timer: each try can be a phone prompt.
-const RETRY_SECS: u64 = 60;
+const RETRY_SECS: u64 = if cfg!(test) { 1 } else { 60 };
 const RETRY_MAX_SECS: u64 = 15 * 60;
+/// How often a longer wait checks whether a lost relay is back.
+const RETRY_POLL_SECS: u64 = 5;
 /// NIP-44's plaintext ceiling. A longer draft stays on this computer.
 const MAX_PLAINTEXT: usize = 65_535;
 
@@ -46,9 +48,24 @@ pub(super) struct DraftStash {
     /// The last signed wrap. A retry after a relay failure reuses it
     /// instead of asking the signer again.
     signed: Option<(Job, Event)>,
-    /// The relays that kept the last sync from finishing. Shown on the
-    /// Drafts page, never logged.
-    unreached: Vec<String>,
+    /// What kept the last sync from finishing. Shown on the Drafts page,
+    /// never logged.
+    blocked: Option<DraftsBlocked>,
+    /// No full read since the last one failed, so drafts from elsewhere
+    /// may be missing: the next push reads first.
+    unread: bool,
+}
+
+/// What keeps drafts from syncing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DraftsBlocked {
+    /// These relays can't be reached, didn't answer or refused. `unread`:
+    /// drafts saved by other devices may be missing here.
+    Relays { urls: Vec<String>, unread: bool },
+    /// The signer failed or didn't answer.
+    Signer,
+    /// The private relay list can't be read, or names no relay we can use.
+    PrivateRelays,
 }
 
 /// The private relay list (kind 10013) as Settings read it, tied to its
@@ -62,8 +79,11 @@ pub struct PrivateRelayList {
 
 #[derive(Debug, Clone)]
 struct DraftRelays {
-    /// Where drafts are kept: written, and asked before replacing one.
+    /// Where drafts are kept: asked before replacing one.
     home: Vec<String>,
+    /// Where they're sent: `home`, or fewer when some of the write relays
+    /// keep refusing.
+    write: Vec<String>,
     /// Also read, for apps that ignore the private relay list.
     also: Vec<String>,
 }
@@ -73,8 +93,10 @@ struct Stop {
     error: LoginError,
     /// Worth another try without the user.
     retry: bool,
-    /// The relays behind it, when it's their fault.
-    relays: Vec<String>,
+    /// What to tell the user.
+    blocked: Option<DraftsBlocked>,
+    /// The relays behind it that weren't connected.
+    away: Vec<String>,
 }
 
 impl Stop {
@@ -82,7 +104,8 @@ impl Stop {
         Self {
             error,
             retry: true,
-            relays: Vec::new(),
+            blocked: None,
+            away: Vec::new(),
         }
     }
 
@@ -90,13 +113,36 @@ impl Stop {
         Self {
             error,
             retry: false,
-            relays: Vec::new(),
+            blocked: Some(DraftsBlocked::Signer),
+            away: Vec::new(),
         }
     }
 
-    fn at(mut self, relays: Vec<String>) -> Self {
-        self.relays = relays;
+    /// Neither the relays' fault nor the signer's.
+    fn other(why: impl Into<String>) -> Self {
+        Self {
+            blocked: None,
+            ..Self::signer(LoginError::Other(why.into()))
+        }
+    }
+
+    fn private_relays(why: &str) -> Self {
+        Self {
+            blocked: Some(DraftsBlocked::PrivateRelays),
+            ..Self::other(why)
+        }
+    }
+
+    fn at(mut self, urls: Vec<String>, away: Vec<String>) -> Self {
+        let unread = false;
+        self.blocked = Some(DraftsBlocked::Relays { urls, unread });
+        self.away = away;
         self
+    }
+
+    fn unanswered(why: String, got: crate::pool::Answers) -> Self {
+        let why = format!("{why}: {}", got.missed.join("; "));
+        Self::relays(LoginError::Other(why)).at(got.unanswered, got.away)
     }
 }
 
@@ -263,8 +309,15 @@ impl Core {
 
     /// The relays that kept the last sync from finishing.
     pub fn drafts_unreached(&self) -> Vec<String> {
-        self.with_drafts(|s| s.unreached.clone())
-            .unwrap_or_default()
+        match self.drafts_blocked() {
+            Some(DraftsBlocked::Relays { urls, .. }) => urls,
+            _ => Vec::new(),
+        }
+    }
+
+    /// What kept the last sync from finishing.
+    pub fn drafts_blocked(&self) -> Option<DraftsBlocked> {
+        self.with_drafts(|s| s.blocked.clone()).flatten()
     }
 
     /// The private relay list, checked on the relays. One message.
@@ -368,7 +421,8 @@ impl Core {
         let signed = active.sign_report(list).await.map_err(Stop::signer)?;
         self.check_draft_session(active, session)
             .map_err(Stop::signer)?;
-        if !active.pool.publish(&signed, &general).await.accepted() {
+        let to = Self::general_writes(active);
+        if !active.pool.publish(&signed, &to).await.accepted() {
             return refuse("no relay accepted the new list");
         }
         let saved = active.pool.store.save(&signed).await;
@@ -376,7 +430,7 @@ impl Core {
             .map_err(Stop::signer)?;
         let mut s = self.own_drafts.lock();
         s.relays = None;
-        s.unreached.clear();
+        s.blocked = None;
         saved.map_err(|e| Stop::relays(store_err(e)))?;
         s.drafts.private = Some((signed.id.to_hex(), urls));
         Ok(())
@@ -508,55 +562,79 @@ impl Core {
             let res = async {
                 let active = this.active().await.map_err(Stop::relays)?;
                 let _sync = this.draft_sync.lock().await;
-                this.publish_drafts_locked(&active, session).await
+                let unread = this.own_drafts.lock().unread;
+                if unread {
+                    this.sync_drafts_locked(&active, session).await
+                } else {
+                    this.publish_drafts_locked(&active, session).await
+                }
             }
             .await;
             this.draft_sync_done(res, session, tries);
         });
     }
 
-    /// Report a sync, and arm one retry if the relays were the problem.
+    /// Report a sync, and arm a retry if the relays were the problem. It
+    /// replaces one still waiting, which may be many minutes off.
     fn draft_sync_done(
         self: &Arc<Self>,
         res: std::result::Result<(), Stop>,
         session: u64,
         tries: u32,
     ) {
-        let unreached = match &res {
-            Ok(()) => Vec::new(),
-            Err(stop) => stop.relays.clone(),
-        };
-        {
+        let current = {
             let mut s = self.own_drafts.lock();
-            if s.session == session {
-                s.unreached = unreached;
+            let current = s.session == session;
+            if current {
+                s.blocked = res.as_ref().err().and_then(|stop| stop.blocked.clone());
+                let missing = s.unread;
+                if let Some(DraftsBlocked::Relays { unread, .. }) = &mut s.blocked {
+                    *unread = missing;
+                }
             }
-        }
+            current
+        };
         let _ = self.live.send(Live::Drafts);
         let Err(stop) = res else {
+            if current {
+                // Nothing left for a waiting retry to do.
+                *self.draft_retry.lock() += 1;
+            }
             return;
         };
         crate::dlog!("drafts: not synced ({})", stop.error);
-        if !stop.retry
-            || self.own_drafts.lock().session != session
-            || self.draft_retry.lock().replace(session) == Some(session)
-        {
+        if !stop.retry || !current {
             return;
         }
+        let turn = {
+            let mut newest = self.draft_retry.lock();
+            *newest += 1;
+            *newest
+        };
         let secs = (RETRY_SECS << tries.min(8)).min(RETRY_MAX_SECS);
         let weak = Arc::downgrade(self);
         self.rt.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            if let Some(core) = weak.upgrade() {
-                // A later session's retry is its own.
-                {
-                    let mut armed = core.draft_retry.lock();
-                    if *armed == Some(session) {
-                        *armed = None;
-                    }
+            let end = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+            let mut pause = RETRY_SECS;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+                pause = RETRY_POLL_SECS;
+                let Some(core) = weak.upgrade() else {
+                    return;
+                };
+                if core.own_drafts.lock().session != session || *core.draft_retry.lock() != turn {
+                    return;
                 }
-                if core.own_drafts.lock().session == session {
+                // A lost relay that's back is worth a try right away. One
+                // that was connected and failed isn't: it waits its turn.
+                let pool = core.active.lock().as_ref().map(|a| Arc::clone(&a.pool));
+                let back = match pool {
+                    Some(pool) => pool.away(&stop.away).await.len() < stop.away.len(),
+                    None => false,
+                };
+                if back || tokio::time::Instant::now() >= end {
                     core.push_drafts_after(tries + 1);
+                    return;
                 }
             }
         });
@@ -649,8 +727,19 @@ impl Core {
         }
     }
 
-    /// Where the private relay list itself is kept.
+    /// Where the private relay list itself is kept. All of them: one that
+    /// refuses writes may still hold something newer, and leaving it out
+    /// would let fewer answers pass for most (#108).
     fn general_relays(active: &Active) -> Vec<String> {
+        let general = crate::outbox_queue::normalized(&active.write_relays);
+        if general.is_empty() {
+            return crate::pool::indexers();
+        }
+        general
+    }
+
+    /// The same, without those that keep refusing writes.
+    fn general_writes(active: &Active) -> Vec<String> {
         let general = crate::outbox_queue::targets(&active.write_relays);
         if general.is_empty() {
             return crate::pool::indexers();
@@ -687,12 +776,11 @@ impl Core {
         let (event, urls) = match &list {
             None if !absence_confirmed(got.answered, general.len()) => {
                 let why = format!(
-                    "only {} of {} relays answered for the private relay list: {}",
+                    "only {} of {} relays answered for the private relay list",
                     got.answered,
                     general.len(),
-                    got.missed.join("; ")
                 );
-                return Err(Stop::relays(LoginError::Other(why)).at(got.unanswered));
+                return Err(Stop::unanswered(why, got));
             }
             None => (None, Vec::new()),
             Some(ev) => {
@@ -713,9 +801,7 @@ impl Core {
                                 .map_err(Stop::signer)?
                         };
                         let urls = private_relays(&plain).ok_or_else(|| {
-                            Stop::signer(LoginError::Other(
-                                "the private relay list is unreadable".into(),
-                            ))
+                            Stop::private_relays("the private relay list is unreadable")
                         })?;
                         self.check_draft_session(active, session)
                             .map_err(Stop::signer)?;
@@ -753,6 +839,7 @@ impl Core {
                 .map_err(Stop::signer)?;
             DraftRelays {
                 home: general,
+                write: Self::general_writes(active),
                 also: Vec::new(),
             }
         } else {
@@ -765,9 +852,9 @@ impl Core {
             }
             if home.is_empty() {
                 // Never fall back to public relays.
-                return Err(Stop::signer(LoginError::Other(
-                    "none of the private relays can be used".into(),
-                )));
+                return Err(Stop::private_relays(
+                    "none of the private relays can be used",
+                ));
             }
             general.retain(|url| !home.contains(url));
             // They may ask who we are, and only known ones are told.
@@ -776,6 +863,7 @@ impl Core {
             self.with_session(active, |a| a.pool.set_private_relays(&home))
                 .map_err(Stop::signer)?;
             DraftRelays {
+                write: home.clone(),
                 home,
                 also: general,
             }
@@ -787,25 +875,25 @@ impl Core {
     }
 
     /// Ask both relay sets. Returns what they hold, and `Err` with the
-    /// reasons and relays if too few home relays answered to rely on what's missing.
+    /// home relays' answers if too few came to rely on what's missing.
     async fn fetch_drafts(
         active: &Active,
         relays: &DraftRelays,
         filter: Filter,
-    ) -> (Vec<Event>, std::result::Result<(), (String, Vec<String>)>) {
+    ) -> (Vec<Event>, std::result::Result<(), crate::pool::Answers>) {
         let pool = &active.pool;
-        let (home, also) = futures_util::future::join(
+        let (mut home, also) = futures_util::future::join(
             pool.fetch_answered(&relays.home, filter.clone(), HOME_BUDGET),
             pool.fetch_answered(&relays.also, filter, FETCH_BUDGET),
         )
         .await;
+        let mut found = std::mem::take(&mut home.events);
+        found.extend(also.events);
         let known = if absence_confirmed(home.answered, relays.home.len()) {
             Ok(())
         } else {
-            Err((home.missed.join("; "), home.unanswered))
+            Err(home)
         };
-        let mut found = home.events;
-        found.extend(also.events);
         (found, known)
     }
 
@@ -817,8 +905,12 @@ impl Core {
     ) -> std::result::Result<(), Stop> {
         self.check_draft_session(active, session)
             .map_err(Stop::signer)?;
-        // The list may have changed on another device.
-        self.own_drafts.lock().relays = None;
+        {
+            let mut s = self.own_drafts.lock();
+            // The list may have changed on another device.
+            s.relays = None;
+            s.unread = true;
+        }
         let relays = self.draft_relays(active, session).await?;
         let filter = Filter::new().kind(WRAP).author(active.me);
         let (found, known) = Self::fetch_drafts(active, &relays, filter).await;
@@ -830,6 +922,7 @@ impl Core {
             for (id, wrap) in &wraps {
                 s.drafts.merge(id, wrap.clone());
             }
+            s.unread = known.is_err();
             s.drafts.ids()
         };
         self.merge_draft_deletions(active, session, &relays, &ids)
@@ -843,7 +936,9 @@ impl Core {
         };
         self.drafts_changed();
         let published = self.publish_drafts_locked(active, session).await;
-        imported.and(published)
+        imported.and(published)?;
+        // Nothing to send isn't "in sync" when the read failed.
+        known.map_err(|got| Stop::unanswered("too few relays answered to read drafts".into(), got))
     }
 
     /// NIP-09 deletes naming a draft's address. Dark Wisp sends one, and a
@@ -929,10 +1024,7 @@ impl Core {
                 .await
                 .map_err(Stop::signer)?;
             serde_json::from_str(&plain).map_err(|e| {
-                Stop::signer(LoginError::Other(format!(
-                    "old drafts unreadable (column {})",
-                    e.column()
-                )))
+                Stop::other(format!("old drafts unreadable (column {})", e.column()))
             })?
         };
         self.check_draft_session(active, session)
@@ -1008,9 +1100,9 @@ impl Core {
             for (id, wrap) in newest_wraps(found, &me) {
                 s.drafts.merge(&id, wrap);
             }
-            if let Err((why, unanswered)) = known {
-                let why = format!("too few relays answered to replace a draft safely: {why}");
-                return Err(Stop::relays(LoginError::Other(why)).at(unanswered));
+            if let Err(got) = known {
+                let why = "too few relays answered to replace a draft safely";
+                return Err(Stop::unanswered(why.into(), got));
             }
             match s.drafts.job(&job.id) {
                 Some(now) => job = now,
@@ -1078,19 +1170,21 @@ impl Core {
         let this = Arc::clone(self);
         let saved = tokio::task::spawn_blocking(move || this.flush_drafts()).await;
         if !matches!(saved, Ok(true)) {
-            return Err(Stop::signer(LoginError::Other(
-                "drafts can't be saved on this computer".into(),
-            )));
+            return Err(Stop::other("drafts can't be saved on this computer"));
         }
-        let report = active.pool.publish(&signed, &relays.home).await;
+        // In the pool first, or the publish would remove them afterwards
+        // and nothing would notice a lost one coming back.
+        active.pool.away(&relays.write).await;
+        let report = active.pool.publish(&signed, &relays.write).await;
         self.check_draft_session(active, session)
             .map_err(Stop::signer)?;
         if !report.accepted() {
-            return Err(Stop::relays(LoginError::Other(format!(
+            let why = format!(
                 "no relay accepted the draft ({} tried)",
                 report.failed.len()
-            )))
-            .at(relays.home));
+            );
+            let away = active.pool.away(&relays.write).await;
+            return Err(Stop::relays(LoginError::Other(why)).at(relays.write, away));
         }
         {
             let mut s = self.own_drafts.lock();
@@ -1106,7 +1200,7 @@ impl Core {
 pub(super) mod tests {
     use super::*;
     use crate::nip::nip37::Opened;
-    use crate::test_relay::{MockRelay, pool_with_mock};
+    use crate::test_relay::{MockRelay, Mode, offline_addr, pool_with_mock};
 
     /// A signed-in Core on a mock relay: every read and publish stays on
     /// loopback.
@@ -1537,6 +1631,186 @@ pub(super) mod tests {
         assert_eq!(form.text, "x");
         assert_eq!(form.reply(), Ref::from_tag('e', &id));
         assert_eq!(form.quote(), EventId::from_hex(&id).ok());
+    }
+
+    /// Wait for `done`, or fail after `secs`.
+    async fn within(secs: u64, what: &str, done: impl Fn() -> bool) {
+        for _ in 0..secs * 10 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{what}: not within {secs} s");
+    }
+
+    async fn list_private(active: &Active, on: &MockRelay, urls: &[&str]) {
+        let tags: Vec<_> = urls.iter().map(|url| ["relay", url]).collect();
+        let plain = serde_json::json!(tags).to_string();
+        let kind = Kind::Custom(nip37::RELAYS_KIND);
+        on.publish(&encrypted(active, kind, "", now(), &plain).await);
+    }
+
+    /// #108: relays that stopped taking writes still count when asking
+    /// for the private relay list. Leaving them out made one answer of
+    /// three a majority, and a private draft went to a public relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn write_dead_relays_still_count_towards_most() {
+        let (_guard, mock, pool, url) = pool_with_mock("draft-write-dead").await;
+        let (core, mut active) = signed_in(pool, &url, &Keys::generate());
+        for _ in 0..2 {
+            let dead = format!("ws://{}", offline_addr().await);
+            for _ in 0..3 {
+                crate::relay_latency::record_write_result(&dead, false);
+            }
+            assert!(crate::relay_latency::is_write_dead(&dead));
+            active.write_relays.push(dead);
+        }
+        *core.active.lock() = Some(active.clone());
+        core.put_draft(None, &form("mine")).unwrap();
+        core.sync_drafts(&active).await;
+        assert!(mock.stored(WRAP).is_empty(), "sent without knowing");
+        assert_eq!(core.unsynced_drafts(), 1);
+        assert_eq!(core.drafts_unreached(), active.write_relays[1..]);
+        finish(core, active).await;
+    }
+
+    /// #108: with nothing of our own to send, a failed read still says
+    /// so. The page used to look empty, as if there were no drafts. When
+    /// the relay is back, its drafts arrive without anyone asking.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_read_is_reported_and_read_again() {
+        let (_guard, public, pool, url) = pool_with_mock("draft-unread").await;
+        let (core, active) = signed_in(pool, &url, &Keys::generate());
+        let addr = offline_addr().await;
+        let private = format!("ws://{addr}");
+        list_private(&active, &public, &[&private]).await;
+        core.sync_drafts(&active).await;
+        assert_eq!(core.drafts_unreached(), std::slice::from_ref(&private));
+
+        let back = MockRelay::spawn_at(addr).await;
+        let plain = form("theirs").inner().plaintext(active.me, 7).unwrap();
+        back.publish(&encrypted(&active, WRAP, "t", now(), &plain).await);
+        within(60, "read again", || core.draft_rows().len() == 1).await;
+        within(5, "message gone", || core.drafts_unreached().is_empty()).await;
+        finish(core, active).await;
+    }
+
+    /// #108: after many failures the next try can be 15 minutes off. A
+    /// relay that comes back brings it forward.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_coming_back_ends_a_long_wait() {
+        let (_guard, public, pool, url) = pool_with_mock("draft-back").await;
+        let (core, active) = signed_in(pool, &url, &Keys::generate());
+        let addr = offline_addr().await;
+        list_private(&active, &public, &[&format!("ws://{addr}")]).await;
+        core.put_draft(None, &form("mine")).unwrap();
+        core.push_drafts_after(10);
+        within(20, "failed", || !core.drafts_unreached().is_empty()).await;
+        let back = MockRelay::spawn_at(addr).await;
+        within(60, "synced", || core.unsynced_drafts() == 0).await;
+        // The SDK holds the first try for the relay. If it lands before the
+        // retry looks, the retry replaces it: still one draft.
+        let wraps = back.stored(WRAP);
+        let d = nip78::d_tag(&wraps[0]);
+        assert!(wraps.iter().all(|ev| nip78::d_tag(ev) == d));
+        assert_eq!(texts(&core), ["mine"]);
+        assert!(public.stored(WRAP).is_empty());
+        finish(core, active).await;
+    }
+
+    /// #108: each way a relay can fail to answer, in lists of one to
+    /// four. Most must answer, so one lost relay blocks a list of two
+    /// and not a list of three.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn most_relays_must_answer_whatever_the_failure() {
+        let (_guard, good, pool, _url) = pool_with_mock("draft-most").await;
+        let (more, last) = (MockRelay::spawn().await, MockRelay::spawn().await);
+        let (silent, closes) = (MockRelay::spawn().await, MockRelay::spawn().await);
+        silent.set_mode(Mode::Silent);
+        closes.set_mode(Mode::Closes);
+        let gated = MockRelay::spawn_auth_gated().await;
+        // Takes the connection and never finishes the handshake.
+        let stuck = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stuck = format!("ws://{}", stuck.local_addr().unwrap());
+        let offline = format!("ws://{}", offline_addr().await);
+        let (core, active) = signed_in(pool, &good.url(), &Keys::generate());
+        let bad = [silent.url(), closes.url(), gated.url(), stuck, offline];
+        let good = [good.url(), more.url(), last.url()];
+        for url in bad.iter().chain(&good) {
+            crate::net_guard::allow_direct_url(url);
+        }
+        let ask = |home: Vec<String>, enough: bool| {
+            let active = &active;
+            async move {
+                let relays = DraftRelays {
+                    write: home.clone(),
+                    home,
+                    also: vec![],
+                };
+                let filter = Filter::new().kind(WRAP).author(active.me);
+                let (_, known) = Core::fetch_drafts(active, &relays, filter).await;
+                assert_eq!(known.is_ok(), enough, "{relays:?}");
+            }
+        };
+        let mut asks = Vec::new();
+        for url in &bad {
+            for n in 0..=3 {
+                let mut home = good[..n].to_vec();
+                home.push(url.clone());
+                asks.push(ask(home, n >= 2));
+            }
+        }
+        asks.push(ask([&good[..2], &bad[..2]].concat(), false));
+        asks.push(ask(good[..1].to_vec(), true));
+        futures_util::future::join_all(asks).await;
+        finish(core, active).await;
+    }
+
+    /// A private relay that asks us to sign in gets the drafts, and one
+    /// that refuses them is named.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sign_in_and_refusals_at_private_relays() {
+        let (_guard, public, pool, url) = pool_with_mock("draft-auth").await;
+        let gated = MockRelay::spawn_auth_gated().await;
+        crate::net_guard::allow_direct_url(&gated.url());
+        let (core, active) = signed_in(pool, &url, &Keys::generate());
+        active.pool.set_identity(active.signer.clone());
+        list_private(&active, &public, &[&gated.url()]).await;
+        let handle = core.put_draft(None, &form("one")).unwrap();
+        core.sync_drafts(&active).await;
+        assert_eq!(gated.stored(WRAP).len(), 1);
+        assert_eq!(core.unsynced_drafts(), 0);
+
+        gated.set_mode(Mode::ReadOnly);
+        core.put_draft(Some(handle), &form("two")).unwrap();
+        core.sync_drafts(&active).await;
+        assert_eq!(core.unsynced_drafts(), 1);
+        assert_eq!(core.drafts_unreached(), [gated.url()]);
+        gated.set_mode(Mode::Normal);
+        within(20, "synced", || core.unsynced_drafts() == 0).await;
+        assert!(public.stored(WRAP).is_empty());
+        finish(core, active).await;
+    }
+
+    /// A list we can't use says so, and nothing goes to a public relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unusable_private_list_is_reported() {
+        let (_guard, public, pool, url) = pool_with_mock("draft-bad-list").await;
+        let (core, active) = signed_in(pool, &url, &Keys::generate());
+        core.put_draft(None, &form("mine")).unwrap();
+        let kind = Kind::Custom(nip37::RELAYS_KIND);
+        for (at, plain) in [
+            (now(), r#"[["relay","ws://192.168.1.5"]]"#),
+            (now() + 9, "{}"),
+        ] {
+            public.publish(&encrypted(&active, kind, "", at, plain).await);
+            core.sync_drafts(&active).await;
+            assert_eq!(core.drafts_blocked(), Some(DraftsBlocked::PrivateRelays));
+        }
+        assert_eq!(core.unsynced_drafts(), 1);
+        assert!(public.stored(WRAP).is_empty());
+        finish(core, active).await;
     }
 
     #[test]

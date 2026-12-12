@@ -652,6 +652,11 @@ impl Store {
         self.db.count(Filter::new()).await.map(|c| c as u64)
     }
 
+    /// Any stored events a filter matches.
+    pub async fn events(&self, filter: Filter) -> NostrResult<BTreeSet<Event>> {
+        self.query(filter).await
+    }
+
     async fn query(&self, filter: Filter) -> NostrResult<BTreeSet<Event>> {
         // Slow-read probe (D124): during the boot minute, a store read
         // over 150 ms is logged with its shape (kinds, counts, never

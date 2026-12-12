@@ -4,9 +4,10 @@
 //! Then the markdown blocks: paragraphs through the word flow (entities
 //! resolve, markdown styles ride along), headings, quotes, ordered/unordered
 //! lists, code, rules, own-line images. The blocks ride a `list` (the feed's
-//! scroll machinery — plain overflow divs don't take wheel input), one item
-//! per block, built from data inside the item closure. Comments (NIP-22)
-//! stay with the GTK original for now — no comments section yet.
+//! scroll machinery; plain overflow divs don't take wheel input), one item
+//! per block, built from data inside the item closure. The comments follow
+//! in the same list, drawn as a thread draws replies (replies.rs, #102),
+//! and the reply box sits under it.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -15,10 +16,11 @@ use gpui::{
     ListState, Render, SharedString, Window, div, img, list, prelude::*, px, relative, rgb,
 };
 use nostr::prelude::*;
-use satori_core::manager::{Core, FeedEvent, FeedRx, Profile};
+use satori_core::manager::{Core, FeedEvent, Profile};
 use satori_core::nip::article;
 
-use super::{content, nav::Nav};
+use super::composer::{Composer, ReplySent};
+use super::{actions, content, engagement, nav::Nav, quotes, replies, states};
 use crate::{markdown, media, theme};
 
 pub struct ArticleView {
@@ -28,13 +30,19 @@ pub struct ArticleView {
     ev: Event,
     data: article::ArticleData,
     profiles: HashMap<PublicKey, Profile>,
-    /// The NIP-22 comments on this article (kind 1111, oldest first —
-    /// manager::comments's order), pumped in as they land.
-    comments: Vec<Event>,
+    /// The comments and the answers to them.
+    replies: replies::Replies,
+    quotes: content::Quotes,
+    engagement: engagement::Engagement,
+    /// What went wrong with a button press, said under the heading.
+    status: String,
+    /// The comments didn't load.
+    error: Option<states::PaneError>,
+    /// The reply box at the bottom, as in a thread (#145).
+    reply_bar: Entity<Composer>,
+    /// What render shares with the rows, copied only after a change.
+    snap: Option<Snap>,
     list: ListState,
-    /// Comment ids in list order when the list last learned its rows, so
-    /// a reader among the comments stays on the same one (#100).
-    listed: Vec<EventId>,
     /// The comments list's visible range (the scroll handler), so the
     /// avatar fetch/pin window follows the scroll — the whole comment
     /// set must never pin (D60: a viral article's 5000 avatars would
@@ -46,7 +54,73 @@ pub struct ArticleView {
     blocks: std::sync::Arc<[markdown::Block]>,
 }
 
+struct Snap {
+    profiles: Arc<HashMap<PublicKey, Profile>>,
+    quotes: Arc<content::Quotes>,
+    engagement: Arc<engagement::Engagement>,
+}
+
 impl EventEmitter<Nav> for ArticleView {}
+
+impl actions::ActionHost for ArticleView {
+    fn toggle_reaction(&mut self, ev: &Event, content: &str, cx: &mut Context<Self>) {
+        engagement::toggle_reaction(self, ev, content, cx)
+    }
+    fn toggle_repost(&mut self, ev: &Event, cx: &mut Context<Self>) {
+        engagement::toggle_repost(self, ev, cx)
+    }
+    fn toggle_bookmark(&mut self, ev: &Event, cx: &mut Context<Self>) {
+        engagement::toggle_bookmark(self, ev, cx)
+    }
+    fn zap_tap(&mut self, ev: &Event, cx: &mut Context<Self>) {
+        engagement::zap_tap(self, ev, cx)
+    }
+}
+
+impl engagement::Host for ArticleView {
+    fn engagement(&mut self) -> &mut engagement::Engagement {
+        &mut self.engagement
+    }
+    fn core(&self) -> &Arc<Core> {
+        &self.core
+    }
+    fn whisper(&mut self, msg: String) {
+        self.status = msg;
+    }
+    fn touched(&mut self) {
+        self.snap = None;
+    }
+}
+
+impl quotes::Host for ArticleView {
+    fn quotes(&mut self) -> &mut content::Quotes {
+        &mut self.quotes
+    }
+    fn core(&self) -> &Arc<Core> {
+        &self.core
+    }
+    fn profiles(&self) -> &HashMap<PublicKey, Profile> {
+        &self.profiles
+    }
+    fn touched(&mut self) {
+        self.snap = None;
+    }
+}
+
+impl replies::Host for ArticleView {
+    fn replies(&self) -> &replies::Replies {
+        &self.replies
+    }
+    fn replies_mut(&mut self) -> &mut replies::Replies {
+        &mut self.replies
+    }
+    fn post(&self) -> Option<&Event> {
+        Some(&self.ev)
+    }
+    fn on_event(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
+        self.landed(ev, cx)
+    }
+}
 
 impl ArticleView {
     pub fn new(core: Arc<Core>, ev: Event, cx: &mut Context<Self>) -> Self {
@@ -61,15 +135,27 @@ impl ArticleView {
             slug: String::new(),
         });
         let blocks: std::sync::Arc<[markdown::Block]> = markdown::blocks(&ev.content).into();
-        let view = Self {
+        let engagement = engagement::Engagement::new(&core);
+        let reply_bar = {
+            let (core, to) = (core.clone(), ev.clone());
+            cx.new(|cx| Composer::reply_bar(core, to, cx))
+        };
+        cx.subscribe(&reply_bar, |this, _, _: &ReplySent, cx| this.refresh(cx))
+            .detach();
+        let mut view = Self {
             core,
             back_to_top: Default::default(),
             ev,
             data,
             profiles: HashMap::new(),
-            comments: vec![],
+            replies: Default::default(),
+            quotes: HashMap::new(),
+            engagement,
+            status: String::new(),
+            error: None,
+            reply_bar,
+            snap: None,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
-            listed: Vec::new(),
             vis_start: 0,
             vis_end: 0,
             blocks,
@@ -77,7 +163,11 @@ impl ArticleView {
         // Mentions in the body resolve to @names, same as the feed and
         // thread panes (TODO(port): content.ts mentionPubkeys) — and the
         // author, for the byline.
-        view.want_names(cx);
+        let ev = view.ev.clone();
+        replies::want_names(&mut view, std::slice::from_ref(&ev), cx);
+        view.name_bar(cx);
+        // Zaps light the bolts wherever they were sent from.
+        engagement::pump_wallet(&view.core, &cx.entity(), cx);
         view.want_media(cx);
         // The comment rows' avatar fetch/pin window: track the visible
         // range (notifications.rs set_scroll_handler, same shape) and let
@@ -89,51 +179,58 @@ impl ArticleView {
                     if r.back_to_top.scrolled(ev.visible_range.start) {
                         cx.notify();
                     }
-                    r.vis_start = ev.visible_range.start;
-                    r.vis_end = ev.visible_range.end;
-                    cx.notify();
+                    let seen = (ev.visible_range.start, ev.visible_range.end);
+                    if seen != (r.vis_start, r.vis_end) {
+                        (r.vis_start, r.vis_end) = seen;
+                        cx.notify();
+                    }
                 });
             });
-        // The comments section (NIP-22): the article is an addressable
-        // root — its d tag IS the thread's address (CommentTarget::Address;
-        // reply_tags preserves it for nested replies). No d tag (blank
-        // identifier is a publish-time invention) → no address → no
-        // fetch; the section stays empty rather than hanging off air.
-        if let Some(target) = view.comment_target() {
-            view.pump(view.core.comments(target), cx);
-        }
+        view.refresh(cx);
         view
     }
 
-    /// The article's comment root: kind 30023 + author + d tag. None
-    /// without a d tag (the address is what other clients hang the
-    /// thread off — an id-based target would fork it).
-    fn comment_target(&self) -> Option<satori_core::nip::comment::CommentTarget> {
-        let d = self
-            .ev
-            .tags
-            .iter()
-            .find(|t| t.as_slice().first().map(String::as_str) == Some("d"))
-            .and_then(|t| t.as_slice().get(1).cloned())?;
-        Some(satori_core::nip::comment::CommentTarget::Address {
-            kind: 30023,
-            author: self.ev.pubkey,
-            d,
-        })
+    /// Load the comments, or look for new ones.
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        replies::pump(self.core.conversation(&self.ev), cx);
     }
 
-    /// Hydrate names for the byline + mentioned pubkeys — otherwise the
-    /// byline degrades to @npub1… (thread.rs want_names, same seam).
-    fn want_names(&self, cx: &mut Context<Self>) {
-        let mut want = vec![self.ev.pubkey];
-        want.extend(content::mention_pks(&self.ev.content));
-        let mut seen = std::collections::HashSet::new();
-        let missing: Vec<PublicKey> = want
-            .into_iter()
-            .filter(|pk| !self.profiles.contains_key(pk) && seen.insert(*pk))
-            .collect();
-        if !missing.is_empty() {
-            self.pump(self.core.ensure_profiles(missing), cx);
+    /// The reply box says who it answers.
+    fn name_bar(&self, cx: &mut Context<Self>) {
+        let name = self.name_for(&self.ev.pubkey);
+        self.reply_bar
+            .update(cx, |bar, cx| bar.name_reply(&name, cx));
+    }
+
+    /// Signing out with a comment half written: save it while there's
+    /// still an account to save to.
+    pub(crate) fn save_before_sign_out(&self, cx: &mut Context<Self>) {
+        self.reply_bar
+            .update(cx, |bar, cx| bar.save_before_sign_out(cx));
+    }
+
+    /// The first comment's row: after the title, byline, cover, the
+    /// article's blocks and the comments' heading.
+    fn first_comment(&self) -> usize {
+        self.head_count() + self.blocks.len() + 1
+    }
+
+    fn head_count(&self) -> usize {
+        2 + content::article_cover(&self.ev).is_some() as usize
+    }
+
+    /// The comments on screen, by index.
+    fn rows_in_view(&self) -> std::ops::Range<usize> {
+        let first = self.first_comment();
+        self.vis_start.saturating_sub(first)..self.vis_end.saturating_sub(first)
+    }
+
+    /// The `e` key: open the first folded comments on screen.
+    pub(crate) fn open_next_fold(&mut self, cx: &mut Context<Self>) {
+        // Still above the comments: nothing folded is in view.
+        if self.vis_end > self.first_comment() {
+            replies::open_next_fold(self, self.rows_in_view(), cx);
         }
     }
 
@@ -156,32 +253,28 @@ impl ArticleView {
         }
     }
 
-    fn pump(&self, mut rx: FeedRx, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            while let Some(ev) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| this.on_event(ev, cx));
-            }
-        })
-        .detach();
-    }
-
-    fn on_event(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
+    fn landed(&mut self, ev: FeedEvent, cx: &mut Context<Self>) {
         match ev {
             FeedEvent::Profiles(profiles) => {
-                for p in profiles {
-                    self.profiles.insert(p.pubkey, p);
-                }
-                cx.notify();
+                self.profiles
+                    .extend(profiles.into_iter().map(|p| (p.pubkey, p)));
+                self.snap = None;
+                self.name_bar(cx);
             }
-            FeedEvent::Comments(comments, profiles) => {
-                for p in profiles {
-                    self.profiles.insert(p.pubkey, p);
-                }
-                self.comments = comments;
-                cx.notify();
+            FeedEvent::Replies(comments, profiles) => {
+                self.profiles
+                    .extend(profiles.into_iter().map(|p| (p.pubkey, p)));
+                self.snap = None;
+                self.error = None;
+                replies::land(self, comments, cx);
+            }
+            FeedEvent::MoreReplies(older) => replies::landed_all(&mut self.replies, older),
+            FeedEvent::Failed(e) => {
+                self.error = Some(states::PaneError::transient("The comments", &e));
             }
             _ => {}
         }
+        cx.notify();
     }
 
     fn name_for(&self, pk: &PublicKey) -> String {
@@ -515,9 +608,22 @@ pub(crate) fn image_tile(url: &str, snap: &media::Snapshot) -> Div {
 
 impl Render for ArticleView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let media_snap = media::Snapshot::new(cx);
-        let quotes: content::Quotes = HashMap::new();
         let handle = cx.entity();
+        let first_comment = self.first_comment();
+        // #97: a comment just collapsed with its start off-screen.
+        let replies = &self.replies;
+        super::long_note::back_to_start(handle.entity_id(), &self.list, |id| {
+            replies.position(id).map(|i| i + first_comment)
+        });
+        let media = media::Snapshot::new(cx);
+        let snap = self.snap.get_or_insert_with(|| Snap {
+            profiles: Arc::new(self.profiles.clone()),
+            quotes: Arc::new(self.quotes.clone()),
+            engagement: Arc::new(self.engagement.clone()),
+        });
+        let (profiles, quotes) = (snap.profiles.clone(), snap.quotes.clone());
+        let engagement = snap.engagement.clone();
+        let drawn = replies::draw(self, quotes.clone(), profiles.clone(), engagement, cx);
 
         // Data the item closure rebuilds elements from (AnyElement isn't
         // Clone — the thread pane's closure does the same dance).
@@ -540,12 +646,8 @@ impl Render for ArticleView {
         // the whole article per repaint, and the sweep re-ran the scan).
         let cover = content::article_cover(&self.ev);
         let blocks = std::sync::Arc::clone(&self.blocks);
-        let block_count = blocks.len();
-        // Head items (title, byline, cover), one per markdown block, then
-        // the comments section: a header (count + the reply affordance)
-        // and one row per comment.
-        let head_count = 2 + cover.is_some() as usize;
-        let comments_base = head_count + block_count;
+        let head_count = self.head_count();
+        let comments_base = first_comment - 1;
         if !author_pic.is_empty() {
             media::fetch(&self.core, author_pic.clone(), cx.entity_id(), cx);
         }
@@ -596,30 +698,7 @@ impl Render for ArticleView {
                 painted.push(url.clone());
             }
         }
-        // The comments section's avatars: fetched here (a silent no-op
-        // once ready; the landing notifies the view) and pinned with the
-        // rest — but ONLY the visible rows' avatars (D60 windowing; the
-        // scroll handler feeds vis_start/vis_end). A viral article's
-        // whole comment set used to pin: 5000 avatars ratchet the
-        // registry forever and starve the media gate on open.
-        let av_lo = self.vis_start.saturating_sub(comments_base + 1);
-        let av_hi = self
-            .vis_end
-            .saturating_sub(comments_base + 1)
-            .min(self.comments.len());
-        for c in self.comments[av_lo..av_hi.max(av_lo)].iter() {
-            let pic = self
-                .profiles
-                .get(&c.pubkey)
-                .map(|p| p.picture.clone())
-                .unwrap_or_default();
-            if !pic.is_empty() {
-                media::fetch(&self.core, pic.clone(), cx.entity_id(), cx);
-                if !painted.contains(&pic) {
-                    painted.push(pic);
-                }
-            }
-        }
+        painted.extend(replies::want_visible(self, self.rows_in_view(), cx));
         media::repin(cx.entity_id(), painted, cx);
         // Mode-aware stamp; ensure refines Block mode from the bridge
         // (render-path spawns are silent no-ops when cached — media.rs's
@@ -630,56 +709,18 @@ impl Render for ArticleView {
         });
         // Reading time at ~220 wpm (content.ts's readingMinutes rate).
         let minutes = self.ev.content.split_whitespace().count() / 220 + 1;
-        let profiles = self.profiles.clone();
-        let media = media_snap;
-
-        let item_count = comments_base + 1 + self.comments.len();
-        if self.list.item_count() != item_count {
-            // Comments landing must not move the reader (#100): reset()
-            // alone sent them back to the top. Rows above the comments
-            // keep their number; a comment is found again by id.
-            let top = self.list.logical_scroll_top();
-            let now: Vec<EventId> = self.comments.iter().map(|c| c.id).collect();
-            let item_ix = super::same_row(
-                top.item_ix,
-                comments_base + 1,
-                &self.listed,
-                &now,
-                item_count,
-            );
-            self.list.reset(item_count);
-            self.list.scroll_to(gpui::ListOffset {
-                item_ix,
-                offset_in_item: top.offset_in_item,
-            });
-            self.listed = now;
+        let item_count = first_comment + self.replies.len();
+        if self.list.item_count() != item_count || self.replies.changed() {
+            // Comments landing must not move the reader (#100).
+            self.replies.relist(&self.list, first_comment, item_count);
         }
-        // Comment-row snapshot data (AnyElement isn't Clone — the block
-        // closure rebuilds per row): names, avatars, timestamps (mode
-        // ensured + stamped at render, like the byline).
-        let comments: Vec<Event> = self.comments.clone();
         let anchor_emoji = content::body_parse(&self.ev).emoji.clone();
-        let comment_rows: Vec<(String, String, String)> = comments
-            .iter()
-            .map(|c| {
-                let ts = c.created_at.as_secs();
-                crate::timefmt::ensure(ts, cx);
-                (
-                    self.name_for(&c.pubkey),
-                    self.profiles
-                        .get(&c.pubkey)
-                        .map(|p| p.picture.clone())
-                        .unwrap_or_default(),
-                    crate::timefmt::stamp(ts, cx),
-                )
-            })
-            .collect();
-        let reply_ev = self.ev.clone();
         let show_pill = self.back_to_top.observe(&self.list);
         let pill_handle = cx.entity();
 
-        div()
+        let posts = div()
             .relative()
+            .w_full()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -690,7 +731,7 @@ impl Render for ArticleView {
                     // list() has no intrinsic height — it must be told to
                     // fill its container or it lays out at 0px and paints
                     // nothing (the feed carries the same comment).
-                    list(self.list.clone(), move |idx, _w, _cx| {
+                    list(self.list.clone(), move |idx, _w, cx| {
                         let body_ctx = content::Body {
                             media: &media,
                             quotes: &quotes,
@@ -755,124 +796,10 @@ impl Render for ArticleView {
                                 theme::S5,
                             )
                             .into_any_element(),
-                            i if i == comments_base => block_item(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(theme::T_UI))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::ink()))
-                                            .child(format!("Comments · {}", comments.len())),
-                                    )
-                                    .child(
-                                        // The reply affordance: opens the
-                                        // composer on the ARTICLE — the
-                                        // composer routes kind≠1 parents to
-                                        // core.comment (kind 1111), whose
-                                        // tags name this address as root.
-                                        div()
-                                            .id("comments-reply")
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(px(theme::R_INPUT))
-                                            .border_1()
-                                            .border_color(rgb(theme::hairline()))
-                                            .text_size(px(theme::T_SMALL))
-                                            .text_color(rgb(theme::muted()))
-                                            .hover(|s| s.text_color(rgb(theme::ink())))
-                                            .on_click({
-                                                let reply_ev = reply_ev.clone();
-                                                let handle = handle.clone();
-                                                move |_, _, cx| {
-                                                    let ev = reply_ev.clone();
-                                                    handle.update(cx, |_, cx| {
-                                                        cx.emit(Nav::OpenReply(ev))
-                                                    });
-                                                }
-                                            })
-                                            .child("Reply"),
-                                    ),
-                                theme::S5,
-                            )
-                            .into_any_element(),
-                            i if i > comments_base => {
-                                let ci = i - comments_base - 1;
-                                let (name, picture, time) = comment_rows[ci].clone();
-                                let ev = comments[ci].clone();
-                                block_item(
-                                    super::post_menu::on_right_click(div(), &ev, handle.clone())
-                                        .group(super::post_menu::group(&format!("comment-{ci}")))
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(media::avatar(
-                                                            &media, &picture, &name, 20.0,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(theme::T_NAME))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(theme::ink()))
-                                                                .child(name),
-                                                        )
-                                                        .children(content::verified_for(
-                                                            &format!("comment-{ci}"),
-                                                            &ev.pubkey,
-                                                            profiles.get(&ev.pubkey),
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(content::time_toggle(
-                                                            SharedString::from(format!(
-                                                                "comment-time-{ci}"
-                                                            )),
-                                                            time,
-                                                        ))
-                                                        .children(content::pow_for(
-                                                            &format!("comment-{ci}"),
-                                                            &ev,
-                                                        ))
-                                                        .child(super::post_menu::button(
-                                                            &format!("comment-{ci}"),
-                                                            &ev,
-                                                            handle.clone(),
-                                                        )),
-                                                ),
-                                        )
-                                        .child(content::body(
-                                            &ev,
-                                            &content::Body {
-                                                media: &media,
-                                                quotes: &quotes,
-                                                profiles: &profiles,
-                                                emoji: content::body_parse(&ev).emoji.clone(),
-                                            },
-                                            handle.clone(),
-                                        )),
-                                    theme::S3,
-                                )
-                                .into_any_element()
+                            i if i == comments_base => {
+                                handle.update(cx, |view, cx| view.comments_heading(cx))
                             }
+                            i if i > comments_base => drawn.row(i - first_comment, cx),
                             i => render_block(
                                 blocks[i - head_count].clone(),
                                 i - head_count,
@@ -890,11 +817,88 @@ impl Render for ArticleView {
                 d.child(super::back_to_top::button("article-top", move |_, cx| {
                     pill_handle.update(cx, |view, cx| view.scroll_top(cx));
                 }))
-            })
+            });
+        // The reply box sits under the list, not over it, so it never
+        // covers a comment.
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(posts)
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .max_w(px(content::COL_W))
+                    .border_t_1()
+                    .border_color(rgb(theme::hairline()))
+                    .child(self.reply_bar.clone()),
+            )
     }
 }
 
 impl ArticleView {
+    /// "Comments", how many, and whether there are more.
+    fn comments_heading(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let handle = cx.entity();
+        let quiet = |text: String| {
+            div()
+                .text_size(px(theme::T_SMALL))
+                .text_color(rgb(theme::muted()))
+                .child(text)
+        };
+        let title = match self.replies.count {
+            0 => "Comments".to_string(),
+            n => format!("Comments · {n}"),
+        };
+        let state = if !self.replies.is_empty() || self.error.is_some() {
+            None
+        } else if self.replies.loaded {
+            Some("No comments yet.".to_string())
+        } else {
+            Some("Loading comments…".to_string())
+        };
+        let error = self.error.clone().map(|err| {
+            let (retry, dismiss) = (handle.clone(), handle.clone());
+            states::error_strip(
+                &err,
+                move |_, _, cx| {
+                    retry.update(cx, |view, cx| {
+                        view.refresh(cx);
+                        cx.notify();
+                    })
+                },
+                move |_, _, cx| {
+                    dismiss.update(cx, |view, cx| {
+                        view.error = None;
+                        cx.notify();
+                    })
+                },
+            )
+        });
+        let status = (!self.status.is_empty()).then(|| quiet(self.status.clone()));
+        let heading = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(theme::T_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::ink()))
+                    .child(title),
+            )
+            .children(status)
+            .children(state.map(quiet))
+            .children(replies::older_line(self, &handle))
+            .children(error);
+        block_item(heading, theme::S3).into_any_element()
+    }
+
     /// Back to the title (#101): the round button, or the Home key.
     pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
         self.back_to_top.jump_to_top(&self.list);

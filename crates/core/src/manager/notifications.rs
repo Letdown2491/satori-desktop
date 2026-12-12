@@ -544,32 +544,6 @@ impl Core {
         rx
     }
 
-    /// Comments on a target (NIP-22 kind:1111), oldest first.
-    pub fn comments(self: &Arc<Self>, target: crate::nip::comment::CommentTarget) -> FeedRx {
-        let this = Arc::clone(self);
-        self.feed_task(move |active| {
-            Box::pin(async move {
-                let mut comments: Vec<Event> = Vec::new();
-                for filter in target.fetch_filters() {
-                    for ev in active.pool.get(filter).await.unwrap_or_default() {
-                        comments.push(ev);
-                    }
-                }
-                // (no explicit save: the SDK persists what it receives)
-                // Dedup + oldest first.
-                let mut seen = std::collections::HashSet::new();
-                comments.retain(|ev| seen.insert(ev.id));
-                comments.sort_by_key(|e| e.created_at.as_secs());
-                let _authors: Vec<PublicKey> = comments.iter().map(|e| e.pubkey).collect();
-                let profiles = Self::profiles_for(active, &comments).await;
-                this.absorb_profiles(&profiles);
-                // Include target-author profile (fetch may be empty).
-
-                Ok(FeedEvent::Comments(comments, profiles))
-            })
-        })
-    }
-
     /// Publish a comment (top-level when `parent` is None, else a reply).
     /// `imetas` (the uploaded NIP-92 arrays) ride the kind-1111 when the
     /// comment carries media — NIP-92 is event-kind agnostic, and dropping
@@ -1316,6 +1290,37 @@ impl Core {
         })
     }
 
+    /// The newest version of an addressable event: the store, then the
+    /// relays. Expired and deleted ones don't count, in the store either.
+    pub(super) async fn resolve_address(
+        &self,
+        active: &Active,
+        kind: u16,
+        author: PublicKey,
+        d: &str,
+    ) -> Option<Event> {
+        let stored = active
+            .pool
+            .store
+            .latest_by_kind_d(author, Kind::from_u16(kind), d)
+            .await
+            .ok()
+            .flatten()
+            .filter(|e| !nip40::is_expired(e) && !deletions::is_deleted(e));
+        if stored.is_some() {
+            return stored;
+        }
+        let filter = Filter::new()
+            .author(author)
+            .kind(Kind::from_u16(kind))
+            .identifier(d)
+            .limit(1);
+        let fetched = active.pool.get(filter).await.unwrap_or_default();
+        // Relays can answer with several versions, and the set is ordered
+        // by id, not date (#104). Only events at this address count.
+        crate::edits::newest_at(fetched, kind, &author, d)
+    }
+
     /// One addressable event by (kind, author, d) — naddr resolution.
     pub fn event_by_address(
         self: &Arc<Self>,
@@ -1326,33 +1331,9 @@ impl Core {
         let this = Arc::clone(self);
         self.feed_task(move |active| {
             Box::pin(async move {
-                // Store-first (audit: the sibling event_by_id checks the
-                // store before any pool REQ; this bought a full-pool
-                // round trip per address even after the event landed).
-                // NIP-40 + NIP-09 gate the hit — a long-lived store copy
-                // can serve an event that expired mid-retention or was
-                // deleted after it landed.
-                let mut ev = active
-                    .pool
-                    .store
-                    .latest_by_kind_d(author, Kind::from_u16(kind), &identifier)
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|e| !nip40::is_expired(e) && !deletions::is_deleted(e));
-                if ev.is_none() {
-                    let filter = Filter::new()
-                        .author(author)
-                        .kind(Kind::from_u16(kind))
-                        .identifier(&identifier)
-                        .limit(1);
-                    let fetched = active.pool.get(filter).await.unwrap_or_default();
-                    // Addressable events: newest replaces (NIP-01). Relays
-                    // can answer with several versions, and the set is
-                    // ordered by id, not date (#104). Only events at the
-                    // address asked for count.
-                    ev = crate::edits::newest_at(fetched, kind, &author, &identifier);
-                }
+                let ev = this
+                    .resolve_address(active, kind, author, &identifier)
+                    .await;
                 // (no explicit save: the SDK persists what it receives)
                 let profile = match &ev {
                     Some(ev) => {

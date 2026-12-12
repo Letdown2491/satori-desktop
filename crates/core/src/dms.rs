@@ -61,6 +61,9 @@ pub fn open_seal(seal: &Event, rumor_json: &str) -> Result<UnsignedEvent, OpenEr
     if rumor.pubkey != seal.pubkey {
         return Err(OpenError::Forged);
     }
+    // Nobody signs a rumor, so the id it claims proves nothing. A made-up
+    // one could take the place of someone else's message in the mailbox.
+    rumor.verify_id().map_err(|_| OpenError::BadRumor)?;
     rumor.ensure_id();
     Ok(rumor)
 }
@@ -397,6 +400,21 @@ mod tests {
         let rumor_json = nip44::decrypt(me.secret_key(), &seal.pubkey, &seal.content)
             .map_err(|_| OpenError::BadSeal)?;
         open_seal(&seal, &rumor_json)
+    }
+
+    /// A message can't claim another message's id.
+    #[test]
+    fn a_made_up_id_is_refused() {
+        let (them, me) = (Keys::generate(), Keys::generate());
+        let honest = rumor(them.public_key(), me.public_key(), "hi", None);
+        let seal = them
+            .sign_event(seal_unsigned(them.public_key(), "x".into()))
+            .unwrap();
+        assert!(open_seal(&seal, &honest.as_json()).is_ok());
+        let mut forged = honest;
+        forged.id = Some(EventId::from_byte_array([7; 32]));
+        let got = open_seal(&seal, &forged.as_json());
+        assert_eq!(got.err(), Some(OpenError::BadRumor));
     }
 
     #[test]

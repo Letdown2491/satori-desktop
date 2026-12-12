@@ -423,13 +423,13 @@ fn chevron_up(b: &mut PathBuilder, g: &Grid) {
 // The bell: dome with a smile-arc clapper.
 fn bell(b: &mut PathBuilder, g: &Grid) {
     b.move_to(g.p(12.0, 4.0));
-    b.curve_to(g.p(6.0, 4.6), g.p(6.0, 12.0));
+    b.curve_to(g.p(6.0, 12.0), g.p(6.0, 4.6));
     b.line_to(g.p(6.0, 15.5));
     b.line_to(g.p(18.0, 15.5));
     b.line_to(g.p(18.0, 12.0));
-    b.curve_to(g.p(18.0, 4.6), g.p(12.0, 4.0));
+    b.curve_to(g.p(12.0, 4.0), g.p(18.0, 4.6));
     b.move_to(g.p(10.0, 18.6));
-    b.curve_to(g.p(12.0, 20.0), g.p(14.0, 18.6));
+    b.curve_to(g.p(14.0, 18.6), g.p(12.0, 20.0));
 }
 
 // The compose pen: pencil outline with the tip cross-line (feather edit-2).

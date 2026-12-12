@@ -76,11 +76,21 @@ pub fn emoji_tags(ev: &Event) -> Vec<(String, String)> {
 pub fn iso_date(v: &str) -> Option<u64> {
     let mut parts = v.split('-');
     let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    if !v.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return None;
+    }
     if parts.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
         return None;
     }
     let (y, m, d): (i64, u32, u32) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u32::from(leap),
+        _ => return None,
+    };
+    if !(1..=days).contains(&d) {
         return None;
     }
     // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
@@ -96,6 +106,7 @@ pub fn iso_date(v: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn iso_dates_are_utc_midnights() {
@@ -105,8 +116,10 @@ mod tests {
         assert_eq!(iso_date("2020-9-6"), None);
         assert_eq!(iso_date("2020-13-01"), None);
         assert_eq!(iso_date("1599350400"), None);
+        assert_eq!(iso_date("2026-02-29"), None);
+        assert_eq!(iso_date("2026-04-31"), None);
+        assert_eq!(iso_date("2026-+1-01"), None);
     }
-    use super::*;
 
     fn ev_with(tags: Vec<Tag>) -> Event {
         let keys = Keys::generate();

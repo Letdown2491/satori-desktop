@@ -64,16 +64,15 @@ Satori is in active development. [CHANGELOG.md](CHANGELOG.md) lists what
 changed in each release, including the next one.
 
 - **Timeline:** endless scrolling through your history, with media,
-  quotes, reposts (NIP-18) and hashtag timelines. A pill counts new notes
-  while you read and loads them on click. Links get preview cards, and
+  quotes, reposts (NIP-18) and hashtag timelines. New posts load above
+  what you're reading, and a pill counts them. Links get preview cards, and
   common tracking parameters are removed from them.
 - **Sources and types:** choose where your feed comes from (the people you follow, a hashtag or a relay) and what it shows: everything, or only notes, articles (NIP-23), photos (NIP-68), videos (NIP-71) or polls (NIP-88). Photos and videos are photo and video posts, not notes with media attached.
 - **Columns:** feeds, Notifications, Search or a person, side by side. Each feed column has its own source and type.
 - **More kinds of posts:** cards for podcasts, voice messages, code
   snippets, classifieds, git repositories, wiki pages, calendar events,
   highlights and zap goals.
-- **Threads:** NIP-10 reply trees, and NIP-22 comments on articles and
-  other posts. Opening a reply shows the posts it answers above it.
+- **Threads:** whole conversations, with NIP-10 replies and NIP-22 comments drawn the same way under notes, articles and other posts. Deep branches fold, opening a reply shows the posts it answers above it, and a box at the bottom answers the post you opened.
 - **Composer:** notes, photos, videos, polls and articles, with Blossom
   uploads, a gif picker, @-mentions, quotes and scheduled posts.
 - **Drafts:** every kind of post can be a draft. Drafts are saved on your
@@ -119,6 +118,7 @@ These work when you aren't typing in a text box, except Ctrl+Enter.
 | `n` | Write a new post |
 | `j` / `k` | Next or previous post |
 | `Home` | Back to the top of the page |
+| `e` | Open the first folded replies on screen |
 | `c` | Turn columns on or off |
 | `h` / `l` | Previous or next column |
 | `/` | Search |
@@ -141,11 +141,11 @@ Silverblue, checks and tests run in a container. The cargo cache lives in
 a named volume, so later runs are faster:
 
     podman build -t satori-dev -f Containerfile.dev
-    podman run --rm -v satori-cargo:/usr/local/cargo:Z -v "$PWD:/srv:Z" -w /srv satori-dev cargo check --workspace
-    podman run --rm -v satori-cargo:/usr/local/cargo:Z -v "$PWD:/srv:Z" -w /srv satori-dev cargo clippy --workspace --all-targets -- -D warnings
-    podman run --rm -v satori-cargo:/usr/local/cargo:Z -v "$PWD:/srv:Z" -w /srv satori-dev cargo test --workspace
+    podman run --rm -v satori-cargo:/usr/local/cargo:z -v "$PWD:/srv:z" -w /srv satori-dev cargo check --workspace
+    podman run --rm -v satori-cargo:/usr/local/cargo:z -v "$PWD:/srv:z" -w /srv satori-dev cargo clippy --workspace --all-targets -- -D warnings
+    podman run --rm -v satori-cargo:/usr/local/cargo:z -v "$PWD:/srv:z" -w /srv satori-dev cargo test --workspace
 
-Keep `:Z` on both mounts, or SELinux can block later runs. Run
+Keep `:z` on both mounts, so SELinux lets every container share them. Run
 `cargo fmt --check` before you push: the PR checks require it.
 
 To try your changes, build a local Flatpak. Build its release binary in an

@@ -58,6 +58,11 @@ impl Core {
         let this = Arc::clone(self);
         self.rt.spawn(async move {
             let pk = signer.public_key();
+            if !this.admits(&pk) {
+                crate::dlog!("browser: the sign-in gate refused {pk}");
+                let _ = tx.send(ConnectEvent::Failed(LoginError::NotAllowed.to_string()));
+                return;
+            }
             let session = Session {
                 pubkey: pk.to_string(),
                 mode: SessionMode::Browser,
@@ -660,8 +665,6 @@ impl Core {
         })
     }
 
-    /// Live undo-window update (settings): active state + prefs.json,
-    /// then NIP-78 sync of both undo keys (Phase 2 §4.1).
     /// Save the privacy mode (`privacy.rs`). Open connections that went
     /// the old way close, and their relays and servers reconnect the new.
     pub fn set_privacy_mode(self: &Arc<Self>, mode: crate::privacy::PrivacyMode) {
@@ -677,6 +680,8 @@ impl Core {
         crate::dlog!("privacy mode now {mode:?}: {closed} connection(s) rerouted");
     }
 
+    /// Live undo-window update (settings): active state + prefs.json,
+    /// then NIP-78 sync of both undo keys (Phase 2 §4.1).
     pub fn set_undo(self: &Arc<Self>, enabled: bool, seconds: u32) {
         {
             let mut a = self.active.lock();

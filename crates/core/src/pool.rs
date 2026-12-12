@@ -62,6 +62,7 @@ pub(crate) fn indexers() -> Vec<String> {
 const READ_BUDGET: Duration = Duration::from_secs(4);
 /// Longest `fetch_answered` waits for a connection before it gives up.
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
+const NOT_CONNECTED: &str = "not connected";
 /// Adaptive-budget ends (pool.ts PAGE_MAX_WAIT / LIST_CEILING): a
 /// profiled-empty relay bails fast to the floor; a rich-but-truncating
 /// one gets rope toward the ceiling.
@@ -926,6 +927,51 @@ impl Pool {
         merged
     }
 
+    /// Dial every relay that isn't connected now, instead of when its
+    /// reconnect delay ends. For waking from sleep.
+    pub async fn redial(&self) {
+        const SETTLE: Duration = Duration::from_millis(50);
+        let all = self.client.relays().all().await;
+        futures_util::future::join_all(all.into_values().map(|relay| async move {
+            // `connect` does nothing while the old connection task is still
+            // ending, and leaves the relay Pending with no task at all. So
+            // give the task time to end, and check that a new one started.
+            for _ in 0..20 {
+                match relay.status() {
+                    RelayStatus::Pending | RelayStatus::Connecting | RelayStatus::Disconnected => {
+                        relay.disconnect();
+                        tokio::time::sleep(SETTLE).await;
+                    }
+                    RelayStatus::Initialized | RelayStatus::Terminated | RelayStatus::Sleeping => {}
+                    _ => return,
+                }
+                relay.connect();
+                tokio::time::sleep(SETTLE).await;
+                if relay.status() != RelayStatus::Pending {
+                    return;
+                }
+            }
+        }))
+        .await;
+    }
+
+    /// Those of `urls` without a connection now. They join the pool if
+    /// they aren't in it, so each keeps being dialed and a later call can
+    /// find it back. (A publish removes relays only it was using.)
+    pub async fn away(&self, urls: &[String]) -> Vec<String> {
+        let mut away = Vec::new();
+        for url in urls {
+            if self.routable(url) {
+                self.add_routed(url).await;
+            }
+            let relay = self.client.relay(url.as_str()).await;
+            if !matches!(relay, Ok(Some(relay)) if relay.status().is_connected()) {
+                away.push(url.clone());
+            }
+        }
+        away
+    }
+
     /// Ask each relay directly, and count the ones that gave a complete
     /// answer. The SDK returns `Ok` with partial results on a timeout, so
     /// an empty `get` proves nothing. A relay counts only if it finished
@@ -950,9 +996,9 @@ impl Pool {
                     return (BTreeSet::new(), Some("can't be used".to_string()));
                 };
                 relay.wait_for_connection(budget.min(CONNECT_WAIT)).await;
-                if !relay.status().is_connected() {
-                    let status = relay.status();
-                    return (BTreeSet::new(), Some(format!("not connected, {status}")));
+                let status = relay.status();
+                if !status.is_connected() {
+                    return (BTreeSet::new(), Some(format!("{NOT_CONNECTED}, {status}")));
                 }
                 let started = Instant::now();
                 let missed = match relay.fetch_events(filter).timeout(budget).await {
@@ -976,6 +1022,9 @@ impl Pool {
             out.events.extend(events);
             match missed {
                 Some(why) => {
+                    if why.starts_with(NOT_CONNECTED) {
+                        out.away.push(url.clone());
+                    }
                     out.missed.push(why);
                     out.unanswered.push(url.clone());
                 }
@@ -1278,6 +1327,8 @@ pub struct Answers {
     pub missed: Vec<String>,
     /// Which relays those were. For the screen, never the log.
     pub unanswered: Vec<String>,
+    /// The ones among them that weren't connected.
+    pub away: Vec<String>,
 }
 
 /// Per-relay publish report (D36): the SDK's `Output<EventId,

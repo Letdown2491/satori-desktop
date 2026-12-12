@@ -125,7 +125,11 @@ satori/
         net_guard.rs        # paste-time relay screening for nwc/bunker URIs (D51)
         nip40.rs            # NIP-40 expiry
         wallet.rs           # NIP-47 NWC payer (D20)
-        tor.rs              # SOCKS transport stub, privacy modes (M5 pending)
+        tor.rs              # which connections go through Tor (#135; needs TOR_SOCKS)
+        socks.rs            # the in-process transport every connection rides (D165)
+        dms.rs              # NIP-17 messages (#134; satori-web only)
+        browser_signer.rs   # NIP-07 signing (D155; `browser` feature, satori-web only)
+        search.rs           # search operators and the relays that answer them
         privacy.rs          # off / balanced / strict modes
         dedup.rs            # duplicate-content spam filter (D41)
         wot.rs              # web of trust: qualified set, relay set-cover (D41)
@@ -148,7 +152,7 @@ satori/
     app-gpui/               # satori-desktop (package satori-gpui): the GPUI binary.
       src/
         main.rs             # Application, the Root view (login doors → shell)
-        theme.rs            # sumi-e tokens (Adwaita Sans/C059, night/washi palettes; D28)
+        theme.rs            # sumi-e tokens: fonts, sizes, the night and washi palettes
         icons.rs            # PathBuilder stroke glyphs
         media.rs            # the media cache (D14/D22), pin/unpin machinery
         video.rs            # inline player (D21), https-only inline gate
@@ -159,14 +163,14 @@ satori/
         views/              # shell, feed, thread, profile, reader, search,
                             # notifications, composer, settings, wallet, library,
                             # login, edit_profile, actions (the one action row, D54),
-                            # cards, content, states, nav, zap
+                            # replies (threads and comments, D168), cards,
+                            # content, states, nav, zap
   packaging/                # deb/rpm metadata, desktop file, metainfo, icons
   self/                     # the flatpak-shaped bundle: assemble.sh + Orchard publish
   .github/workflows/        # tag-driven release.yml (deb/rpm/flatpak/orchard), pr.yml CI
   Containerfile.dev         # podman dev image (host is bootc; no GTK/Vulkan headers)
-  vendor/                   # the D13/D29/D30 patches, all RETIRED by D35's
-                            # gpui-pre graph (no [patch] section remains);
-                            # kept for re-vendoring if the chains return
+  vendor/                   # patched gpui-pre-wgpu, gpui-video-player and
+                            # nostr-lmdb, wired by [patch.crates-io] (AGENTS.md)
 ```
 
 
@@ -217,6 +221,8 @@ disk, unlike the web app's bunker path.
 - seen-on memory persisted per-author (≤6 relays, LRU 8000).
 
 ### 3.5 Tor (bundled tor via SOCKS)
+
+*As built (#135, D165): every connection rides an in-process transport (`socks.rs`), and `tor.rs` sends it through the proxy named by `TOR_SOCKS`. satori-web uses this. The desktop app bundles no Tor and has no setting for it, so it connects directly. The list below is the original plan.*
 
 - Flatpak manifest bundles **C tor** as a module; the app launches it as a child process
   (SOCKS on a sandbox-local port) when Tor mode is enabled. Not a system service.
@@ -289,11 +295,13 @@ not accent-colored. Hover washes: `text @ 5%` alpha.
 
 ### 5.3 Shell (as built on GPUI; the GTK-era text retired with D13/P4)
 
-- A 52px left rail, icons only, top to bottom: the user's avatar (the
-  Profile spot — re-click scrolls the profile back up), Feed, Articles,
-  Library, Search, Notifications (bell; the vermilion dot lights on
-  anything newer than the read high-water, 90s poll), Settings, Compose
-  (the pen wears vermilion). Active state is a small vermilion brush
+- A 52px left rail, icons only, top to bottom: the user's avatar (opens
+  your menu), Feed (left out in columns mode, D169), Search, Notifications
+  (bell; the vermilion dot lights on anything newer than the read
+  high-water, 90s poll), the columns toggle (second from the top while
+  columns are on, followed at the bottom by + for a new column) and Compose
+  (the pen wears vermilion). Search and Notifications hide once they have a
+  column. Active state is a small vermilion brush
   tick, not a pill; every rail button carries a tooltip.
 - One reading column (720px max) on the washi background; panes push and
   pop on a stack (feed → thread → profile → reader → …); the composer is
@@ -398,7 +406,7 @@ rejected (Blossom only).
 | Feed | following feed, new-since-visit window + caught-up clearing, view-older batches, followers feed, promoted timelines, content-type promotion prefs, relay browse + favorites + NIP-11 bar | M0, M2 |
 | Posting | note, picture (NIP-68), poll (NIP-88), article (NIP-23); reply (NIP-10/22), quote (NIP-18); CW + private (NIP-59) reply; relay-target picker; live preview; @mention/`:emoji` typeahead; drafts; scheduled posts (restart-safe sweep); undo window (backstop commit); delete (NIP-09); Blossom upload (BUD-01/02, 25MB, sha256) | M1, M4 |
 | Engagement | like (NIP-25, emoji palette, opt-in pref), zap (NIP-57, anon throwaway key, invoice view; **payment deferred**), bookmark (private 10003), mute (private 10000), pin (10001), follow (kind:3), RSVP (NIP-52) | M1, M2 |
-| Reading | threads (depth 4, private replies folded), profiles (D30 notes-as-feed, photos/videos media strips), article reader + comments (NIP-22), embeds (lazy cards), search (NIP-50 operators `by:/p:/t:/has:/since:/site:`), notifications | M2 |
+| Reading | threads (folded past depth 3, D168), profiles (D30 notes-as-feed, photos/videos media strips), article reader + comments (NIP-22), embeds (lazy cards), search (NIP-50 operators `by:/p:/t:/has:/since:/site:`), notifications | M2 |
 | Messages | NIP-17 inbox + requests, threads, optimistic send, read state, legacy NIP-04 read-only | M3 |
 | Settings | appearance (light/dark), content prefs + filters (keyword/regex, ReDoS-guarded), privacy modes, relays (NIP-65/10050/search/private panes), backup export/restore, undo prefs, zap presets (stored, UI deferred) | M3, M5 |
 | Media | proxy + cache (SSRF-guarded, Tor-aware), NIP-B7 hash healing, avatars (hue-bucket fallback), galleries, video/audio facades, YouTube facade | M2, M4 |
@@ -411,6 +419,10 @@ rejected (Blossom only).
 
 | # | Decision | Rationale |
 |---|---|---|
+| D169 | **No Feed button in the sidebar in columns mode (Dec 12 2026; amends D163).** There the button could only add another feed column, which the + menu does with a choice of feeds. It comes back when columns are off. Search and Notifications keep theirs until they have a column, as before: each adds its one column, and the bell carries the unread dot until then. | The owner pointed out that the button does nothing of its own in columns mode. |
+| D168 | **Whole conversations, and one way to draw them (Dec 12 2026; #102, replaces the article page's own comment list).** Threads and the article page share `views/replies.rs`, so comments nest, fold and carry the same buttons, quotes and pictures as replies. **Finding them** (`manager/conversation.rs`): one search by root, through the uppercase tags NIP-22 comments carry, and one by parent, walking down from what is already known for up to 10 rounds. It asks the account's relays and the first 6 of the author's read relays, and shows what is stored, then each answer as it lands. Everything is checked to belong to the post before it shows, so a quote or a mention doesn't. **Limits:** 200 events per answer and 2,000 replies per load. When an answer comes back full, a "Load older replies" line appears above the first reply. **Folding:** replies deeper than 3 wait behind "4 more replies", opened in place by a click or the `e` key. Spam and replies from outside the network keep their own collapsed lines and aren't in that number. Rows stop moving right at depth 8, where a line names who each one answers. A reply whose parent no relay has says so. **Counts:** the number under a post still counts direct replies only. An article's "Comments" heading counts everything shown, at any depth, without held replies. Pictures and quotes load only for replies on screen. **Our own comments** on photos, videos, polls and other non-note posts were tagged as replies to a comment, so other apps could miss them. They now name the post as root and parent, as NIP-22 asks. | Comments were a flat list of direct answers to the article: replies to comments never showed, and a long conversation stopped at one page. Two searches are needed because some apps leave out the root tags and others only answer the parent. |
+| D167 | **A reply box at the bottom of every thread (Dec 12 2026; #145).** It always answers the opened post, names its author in the placeholder, and stays put while the posts scroll. It sits under the list, not over it. A reply's own button still answers that reply, in the sheet. **It is the composer** (`Surface::Bar`) without its tabs and action bar, so drafts, mentions, emoji, the pasted key guard and Ctrl+Enter work as elsewhere. Media, GIFs and scheduling stay in the sheet. It doesn't take the caret when a thread opens, because single keys are shortcuts while reading. **Sending:** the box empties when the post is held. Undo or a failure puts the words back; if another reply has been started, the first waits in Drafts. Once it's out, the thread reads its replies again. | Web and Android already have it, and the shared design asks for it. |
+| D166 | **Why drafts stopped syncing, and the fixes (Dec 12 2026; #108, extends D127, D130, D132).** The maintainer's log shows "too few relays answered" ending on Nov 30, after D130 and D132. Relay refusals ran until Dec 1 and signer timeouts until Dec 6. Tests with mock relays found five faults. **Counting:** the write relays were counted after leaving out those that keep refusing writes, so one answer of three could pass for most. A newer draft could then be replaced unseen, or a private list be taken for absent and drafts go to public relays. All of them now count, and only sending skips the refusing ones. **Failed reads:** with nothing of our own to send, a failed read was reported as a finished sync, and an empty page looked like no drafts. It is now reported, and the next try reads again. **Long waits:** a retry could be 15 minutes off, and a new failure kept the old timer. The newest failure now sets the timer, and after the first minute a lost relay that reconnects brings the retry forward. A relay that was connected but refused still waits its turn. **Waking from sleep:** relays that were down at that moment were told to reconnect while their old connection was still ending, which the SDK ignores, so they stayed unconnected until a restart. This affected every relay, not only drafts. `Pool::redial` checks that each one started. **The Drafts page** now also says when the signer or the private relay list is the cause, and what to do. **Tested:** relays that are offline, never finish connecting, never answer, refuse reads, refuse events or ask for sign-in, in lists of one to four, and relays that come back. **Unchanged:** more than half must answer, so one lost relay still blocks a list of one or two, and the page names it. A signer failure is still not retried on a timer (D127). | A failed sync must never look like a finished one, and fewer answers must never pass for enough. |
 | D165 | **Only relay connections keep the private network exemption, and the transport tries every address (Dec 12 2026; amends #135's transport).** Since #135 every relay and server fetch rides the in-process transport (`socks.rs`), with or without Tor. It now runs two servers, one for relays and one for fetches (`socks::Use`). A host the user allowed as a relay skips the public address screen only on the relay one, so pictures, uploads and GIFs are always screened, as in 0.18. A connection tries up to eight of a name's addresses, IPv4 and IPv6 in turn, starting the next after 300 ms or as soon as one fails, within the same 10 s limit. | A fetch's address comes from other people's posts, so allowing a relay at home must not let a post reach that machine. Dialing only the first address broke fetches on networks with broken IPv6, which the HTTP client used to handle itself. |
 | D164 | **New posts wait behind the pill at the top too (Dec 10 2026; #94; amends D159).** The owner left the feed open at the top and saw posts appear with no pill: D159 showed new posts at once at the very top, as Android does, which on a desktop means the feed changes while nobody watches. Now posts arriving at the top load above the reader's post like anywhere else and the pill counts them, as 0.17's pill did. A held restart waits at the top as well, unless the feed is empty. Only the reader's own scroll to the top clears the count. For eight seconds after they ask for the newest (the pill, Home, the back-to-top button), posts the relays send for that ask show at the top instead of starting a new count. Asking for the top that way also clears the count, like scrolling there (the 0.18 review found the round button left the pill counting posts on screen). | Desktop's 0.17 habit, and the README's promise: "A pill counts new notes while you read and loads them on click." Android keeps showing them at the top. |
 | D163 | **The + menu adds feed columns, not Browse pages (Dec 10 2026; #129; follows D162).** With a source and type in every feed column's title, the + menu offers New feed column (Follows, All) any number of times, Notifications and Search once each, and fields that start a feed column on a hashtag or a relay. The Browse entries (Articles, Photos, Videos, Polls) are gone, as are the "column" and "wire" words in the field labels. A new source starts on the feed's type, or, after a relay (which has none), the type it had before the relay. Rows hover with the menus' wash; the ink fill hid the hovered row's ink text. Adding a column scrolls the row to it, which the owner read as another column changing, so the new column is washed for 1.5 seconds. Removing a column left of the focused one now moves the focus with its column, and removing or reordering closes an open source menu, which is tracked by column index. The new posts pill becomes a filled vermilion chip with a shadow, 12px below the feed's header: drawn in washi with a hairline it read as a tag stuck on the post under it. | The owner confirmed all four faults: leftover Browse kinds, no second feed column, fields that repeat the source menu without saying so, and the blank hovered row. |

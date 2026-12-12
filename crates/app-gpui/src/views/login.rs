@@ -188,9 +188,10 @@ impl LoginView {
             ConnectEvent::RelayScreened(verdicts) => {
                 dlog!("[login] relay screening refused {} host(s)", verdicts.len());
                 // Terminal: the banner comes from the verdicts (review
-                // Tier 2.5), the chip under it offers allow-and-retry.
-                self.screened = Some(verdicts.clone());
+                // Tier 2.5), the chip under it offers allow-and-retry when
+                // allowing would help (#144).
                 self.error = satori_core::net_guard::relay_screen_notice(&verdicts);
+                self.screened = verdicts.iter().all(|v| v.can_allow()).then_some(verdicts);
                 self.error_is_notice = false; // a real refusal — red banner
                 self.waiting = None;
                 self.connecting = false;

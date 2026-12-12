@@ -221,7 +221,8 @@ pub fn get_bool_or(key: &str, default: bool) -> bool {
 
 /// The Tor privacy mode (`privacy_mode` in prefs.json — privacy.ts). Only
 /// strict has a face in the UI today: the Phase 3 facade degrades video to
-/// links (nothing media-heavy may fetch direct). M5 wires the full toggle.
+/// links (nothing media-heavy may fetch direct). There is no setting for
+/// it in the desktop app; satori-web has one.
 pub fn privacy_mode() -> satori_core::privacy::PrivacyMode {
     read_value(config::files::PREFS)
         .get("privacy_mode")

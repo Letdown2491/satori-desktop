@@ -497,6 +497,13 @@ impl RelayVerdict {
             screen: RelayScreen::Refused(addrs),
         }
     }
+
+    /// Whether allowing this relay's host would let it through (#144).
+    /// An address that isn't secure, or can't be read, stays refused
+    /// whatever the user allows; its host is a "(...)" stand-in.
+    pub fn can_allow(&self) -> bool {
+        !self.host.is_empty() && !self.host.starts_with('(')
+    }
 }
 
 /// Screen the relay URLs of a user-pasted URI (NWC `nostr+walletconnect://`,
@@ -582,8 +589,16 @@ where
 /// review Tier 2.2/2.3): names the relay by scheme+host, the address it
 /// answered with, and the scope of the consent — allowing exempts the
 /// host for every relay dial, not just this URI. House rule: no em
-/// dashes in UI copy. Empty when nothing was refused.
+/// dashes in UI copy. Empty when nothing was refused. A relay that can't
+/// be allowed is said plainly and alone, since there's nothing to allow
+/// (#144: offer the button only when every refused relay can be).
 pub fn relay_screen_notice(verdicts: &[RelayVerdict]) -> String {
+    let refused = |v: &&RelayVerdict| matches!(v.screen, RelayScreen::Refused(_));
+    if verdicts.iter().filter(refused).any(|v| !v.can_allow()) {
+        return "The relay in this link has to be a secure address, starting with wss://. \
+                Check the link, or ask the app that made it for a new one."
+            .into();
+    }
     let mut lines = Vec::new();
     for v in verdicts {
         if let RelayScreen::Refused(addrs) = &v.screen {
@@ -975,6 +990,27 @@ mod tests {
         assert!(!n.contains("(192.168.1.10)"), "{n}");
         // Nothing refused -> empty notice.
         assert_eq!(relay_screen_notice(&[]), "");
+    }
+
+    /// #144: a relay allowing can't help gets an explanation, not an
+    /// offer, also when another relay beside it could be allowed.
+    #[tokio::test]
+    async fn relays_that_cant_be_allowed_say_why() {
+        let _env = crate::test_env::EnvGuard::new("netguard");
+        let private = "wss://192.168.77.10";
+        for urls in [
+            vec!["ws://relay.example.com"],
+            vec!["not a relay"],
+            vec![private, "ws://relay.example.com"],
+        ] {
+            let vs = screen_uri_relays(urls).await;
+            assert!(!vs.iter().all(RelayVerdict::can_allow));
+            let n = relay_screen_notice(&vs);
+            assert!(n.contains("wss://") && !n.contains("Allowing"), "{n}");
+        }
+        let vs = screen_uri_relays([private]).await;
+        assert!(vs.iter().all(RelayVerdict::can_allow));
+        assert!(relay_screen_notice(&vs).contains("Allowing"));
     }
 
     #[test]

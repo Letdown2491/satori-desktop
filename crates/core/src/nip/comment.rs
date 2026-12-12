@@ -90,9 +90,28 @@ pub struct CommentRefs {
     pub parent_author: Option<PublicKey>,
 }
 
-/// Parse a comment's refs (single-letter tags; lowercase = parent).
+/// What an event answers: a comment's parent (NIP-22), or a note's
+/// (NIP-10). One rule for threads, counts and the way up.
+pub fn parent_ref(ev: &Event) -> Option<Ref> {
+    let parent = match u16::from(ev.kind) {
+        1111 => parse_refs(ev).parent,
+        // An article's `e` tags are references, not a parent.
+        30000..40000 => None,
+        _ => {
+            let (id, _) = crate::nip::nip10::reply_parent(ev)?;
+            Ref::from_tag('e', &id)
+        }
+    };
+    parent.filter(|r| *r != Ref::Event(ev.id))
+}
+
+/// Parse a comment's refs (single-letter tags; lowercase = parent). A
+/// post that can be edited may be named by address and by the version at
+/// hand: the address wins, since the version may be gone. Except where
+/// `k` says the parent is a comment, which has no address.
 pub fn parse_refs(ev: &Event) -> CommentRefs {
     let mut refs = CommentRefs::default();
+    let mut parent_event = None;
     for tag in ev.tags.clone().to_vec() {
         let parts = tag.as_slice();
         let Some(first) = parts.first() else { continue };
@@ -104,10 +123,17 @@ pub fn parse_refs(ev: &Event) -> CommentRefs {
         match letter {
             'e' | 'E' | 'a' | 'A' | 'i' | 'I' => {
                 if let Some(r) = Ref::from_tag(letter, value) {
-                    if letter.is_lowercase() {
-                        refs.parent = Some(r);
+                    if letter == 'e' {
+                        parent_event = Some(r.clone());
+                    }
+                    let slot = if letter.is_lowercase() {
+                        &mut refs.parent
                     } else {
-                        refs.root = Some(r);
+                        &mut refs.root
+                    };
+                    let address = matches!(slot, Some(Ref::Address { .. }));
+                    if !address || matches!(r, Ref::Address { .. }) {
+                        *slot = Some(r);
                     }
                 }
             }
@@ -117,6 +143,9 @@ pub fn parse_refs(ev: &Event) -> CommentRefs {
             'P' => refs.root_author = PublicKey::from_hex(value).ok(),
             _ => {}
         }
+    }
+    if refs.parent_kind == Some(1111) && parent_event.is_some() {
+        refs.parent = parent_event;
     }
     refs
 }
@@ -190,28 +219,6 @@ impl CommentTarget {
         }
     }
 
-    /// Filters for fetching this target's comments (#e / #a exact
-    /// matches). Capped: a viral target's whole comment history must not
-    /// come back whole into the reader pane (audit-memory: the pane also
-    /// pinned every fetched comment's avatar before windowing).
-    pub fn fetch_filters(&self) -> Vec<Filter> {
-        const COMMENTS_FETCH_LIMIT: usize = 500;
-        let kind_filter = Filter::new()
-            .kind(Kind::Custom(1111))
-            .limit(COMMENTS_FETCH_LIMIT);
-        match self {
-            CommentTarget::Event { id, .. } => {
-                vec![kind_filter.custom_tag(SingleLetterTag::LOWERCASE_E, id.to_string())]
-            }
-            CommentTarget::Address { kind, author, d } => {
-                vec![
-                    kind_filter
-                        .custom_tag(SingleLetterTag::LOWERCASE_A, format!("{kind}:{author}:{d}")),
-                ]
-            }
-        }
-    }
-
     /// Root tags for a top-level comment (parent == root).
     pub fn root_tags(&self) -> Vec<Tag> {
         match self {
@@ -251,7 +258,10 @@ impl CommentTarget {
     }
 }
 
-/// Tags for a reply to another comment: the ROOT preserved from the
+/// Tags for a comment on `parent_comment`. On a post that isn't itself a
+/// comment, that post is root and parent both (#102: it used to be named
+/// as a comment, so other apps, and the article page, missed ours).
+/// Otherwise a reply to another comment: the ROOT preserved from the
 /// parent (NIP-22 — a comment-on-comment keeps the thread's original
 /// root, uppercase E/A + K + P riding along; rebuilding the root from the
 /// parent comment itself would make every nested reply its own thread and
@@ -259,6 +269,9 @@ impl CommentTarget {
 /// parent that carries no parseable root (a top-level comment's parent is
 /// the content itself, whose refs are the target).
 pub fn reply_tags(parent_comment: &Event, fallback_root: &CommentTarget) -> Vec<Tag> {
+    if u16::from(parent_comment.kind) != 1111 {
+        return CommentTarget::for_event(parent_comment).root_tags();
+    }
     let refs = parse_refs(parent_comment);
     let mut tags: Vec<Tag> = match &refs.root {
         Some(root) => {
@@ -378,11 +391,9 @@ mod tests {
     /// article the way Amethyst and habla render/reply to them — the root
     /// rides uppercase A (the article's ADDRESS, kind:pubkey:d) + K + P,
     /// the parent (the article itself for a top-level comment) lowercase
-    /// a/k/p, body plain markdown. The reader's comments section fetches
-    /// through `CommentTarget::Address.fetch_filters()` — the fixture must
-    /// match it, and its refs must parse back to the article.
+    /// a/k/p, body plain markdown. Its refs must parse back to the article.
     #[test]
-    fn article_comment_fixture_matches_the_reader_fetch() {
+    fn an_article_comment_names_the_article() {
         // A published article: 30023:pubkey:slug (the d tag is the thread
         // address the reader builds its target from).
         let article_d = "why-my-relay-set-doesnt-overlap-with-yours";
@@ -428,15 +439,6 @@ mod tests {
             })
         );
 
-        // The fetch the reader issues selects the fixture: the filter's
-        // a-tag is the article's `30023:pubkey:d`, and the fixture matches
-        // it (MatchEventOptions::default() — the store's query path).
-        let filters = target.fetch_filters();
-        assert_eq!(filters.len(), 1);
-        assert!(
-            filters[0].match_event(&comment, MatchEventOptions::default()),
-            "the reader's fetch matches the comment"
-        );
         // …and a comment on a DIFFERENT article does not.
         let other = sign(
             &commenter,
@@ -451,7 +453,60 @@ mod tests {
             ),
             "on a different article",
         );
-        assert!(!filters[0].match_event(&other, MatchEventOptions::default()));
+        assert_ne!(parse_refs(&other).parent, parse_refs(&comment).parent);
+    }
+
+    /// A comment on a post names it as root and parent both; one on a
+    /// comment keeps the root and names the comment.
+    #[test]
+    fn reply_tags_name_the_right_parent() {
+        let post = |kind: u16, d: Option<&str>| {
+            let tags: Tags = d.map(|d| Tag::custom("d", [d])).into_iter().collect();
+            sign(&keys(), Kind::from_u16(kind), tags, "post")
+        };
+        for (ev, letter) in [
+            (post(20, None), 'e'),
+            (post(22, None), 'e'),
+            (post(1068, None), 'e'),
+            (post(9802, None), 'e'),
+            (post(20, Some("pic")), 'a'),
+            (post(30023, Some("text")), 'a'),
+        ] {
+            let target = CommentTarget::for_event(&ev);
+            let value = target.address_string().unwrap_or(ev.id.to_hex());
+            let named = Ref::from_tag(letter, &value);
+            let tags = reply_tags(&ev, &target);
+            let top = sign(&keys(), Kind::Custom(1111), Tags::from_list(tags), "top");
+            let refs = parse_refs(&top);
+            assert_eq!((&refs.root, &refs.parent), (&named, &named));
+            assert_eq!(refs.parent_kind, Some(u16::from(ev.kind)));
+
+            let tags = reply_tags(&top, &CommentTarget::for_event(&top));
+            let under = sign(&keys(), Kind::Custom(1111), Tags::from_list(tags), "under");
+            let refs = parse_refs(&under);
+            assert_eq!(refs.root, named);
+            assert_eq!(refs.parent, Some(Ref::Event(top.id)));
+            assert_eq!(refs.parent_kind, Some(1111));
+        }
+    }
+
+    /// Address and version both named: the address is the parent, in
+    /// either order, unless `k` says the parent is a comment.
+    #[test]
+    fn an_address_wins_over_the_version_at_hand() {
+        let author = keys().public_key();
+        let address = format!("30023:{}:post", author.to_hex());
+        let version = "a".repeat(64);
+        let parent = |tags: Vec<(&str, &str)>| {
+            let tags: Tags = tags.into_iter().map(|(n, v)| Tag::custom(n, [v])).collect();
+            parse_refs(&sign(&keys(), Kind::Custom(1111), tags, "c")).parent
+        };
+        let (a, e) = (("a", address.as_str()), ("e", version.as_str()));
+        let by_address = Ref::from_tag('a', &address);
+        let by_id = Ref::from_tag('e', &version);
+        assert_eq!(parent(vec![a, e, ("k", "30023")]), by_address);
+        assert_eq!(parent(vec![e, a]), by_address);
+        assert_eq!(parent(vec![a, e, ("k", "1111")]), by_id);
     }
 
     #[test]
