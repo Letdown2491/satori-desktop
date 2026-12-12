@@ -11,8 +11,8 @@
 //! SSRF symmetry with `media.rs`: every server URL must pass the same
 //! scheme/host guard before we connect.
 //!
-//! TODO(port): tor.rs — uploads run direct until M5 (M0–M4 run direct); an upload
-//! is outbound traffic and must honor Privacy Mode when Tor lands.
+//! Uploads honor the privacy mode: the client proxies through the transport
+//! (tor.rs), like every other server fetch.
 
 use base64::Engine as _;
 use nostr::prelude::*;

@@ -1046,6 +1046,9 @@ pub struct Core {
     /// When the last DM sync started, and for whom: the next one asks
     /// relays only for wraps since then (less the NIP-59 backdating).
     dm_synced_at: Mutex<Option<(PublicKey, u64)>>,
+    /// Authors' media servers (kind 10063) for NIP-B7 healing, with when
+    /// they were looked up.
+    media_servers: Mutex<HashMap<PublicKey, (Vec<String>, std::time::Instant)>>,
     own_bookmarked: Mutex<HashSet<EventId>>,
     /// Own pinned posts (NIP-51 kind 10001), in list order: oldest pin
     /// first, as the list keeps them.
@@ -1183,6 +1186,7 @@ impl Core {
             dms: Mutex::new(crate::dms::Mailbox::default()),
             dm_sync_lock: tokio::sync::Mutex::new(()),
             dm_synced_at: Mutex::new(None),
+            media_servers: Mutex::new(HashMap::new()),
             own_bookmarked: Mutex::new(HashSet::new()),
             own_pinned: Mutex::new(Vec::new()),
             own_drafts: Mutex::new(drafts::DraftStash::default()),
@@ -1898,6 +1902,73 @@ impl Core {
         std::result::Result<crate::media::DecodedImage, crate::media::MediaError>,
     > {
         self.task_once(|| Box::pin(async move { crate::media::fetch_image(&url).await }))
+    }
+
+    /// [`Core::fetch_image`] for a picture in `author`'s note: when it
+    /// fails and its address is a Blossom hash, the same file is fetched
+    /// from the author's other media servers (NIP-B7, their kind 10063),
+    /// checked against the hash, and cached under the original address.
+    pub fn fetch_image_from(
+        self: &Arc<Self>,
+        url: String,
+        author: PublicKey,
+    ) -> mpsc::UnboundedReceiver<
+        std::result::Result<crate::media::DecodedImage, crate::media::MediaError>,
+    > {
+        let this = Arc::clone(self);
+        self.task_once(move || {
+            Box::pin(async move {
+                let first = crate::media::fetch_image(&url).await;
+                if first.is_ok() || crate::media::blossom_target(&url).is_none() {
+                    return first;
+                }
+                let servers = this.media_servers_of(author).await;
+                let alternates = crate::media::blossom_alternates(&url, &servers);
+                if alternates.is_empty() {
+                    return first;
+                }
+                crate::media::heal_image(&url, &alternates).await
+            })
+        })
+    }
+
+    /// `who`'s media servers (kind 10063), looked up once in a while: a
+    /// feed with several dead pictures from one author asks once.
+    async fn media_servers_of(&self, who: PublicKey) -> Vec<String> {
+        const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+        const KEPT: usize = 500;
+        if let Some((servers, at)) = self.media_servers.lock().get(&who)
+            && at.elapsed() < KEPT_FOR
+        {
+            return servers.clone();
+        }
+        let Ok(active) = self.active().await else {
+            return Vec::new();
+        };
+        let filter = Filter::new()
+            .author(who)
+            .kind(Kind::Custom(crate::upload::KIND_BLOSSOM_LIST))
+            .limit(1);
+        let servers = active
+            .pool
+            .get(filter)
+            .await
+            .ok()
+            .and_then(|events| events.into_iter().max_by_key(|ev| ev.created_at))
+            .map(|ev| server_tags(&ev))
+            .unwrap_or_default();
+        let mut kept = self.media_servers.lock();
+        if kept.len() >= KEPT {
+            let oldest = kept
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(pk, _)| *pk);
+            if let Some(pk) = oldest {
+                kept.remove(&pk);
+            }
+        }
+        kept.insert(who, (servers.clone(), std::time::Instant::now()));
+        servers
     }
 
     /// The poster job (D32): everything tokio-flavored stays on this

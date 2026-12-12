@@ -20,8 +20,8 @@
 //! HEADER before any pixel allocation, so a 20MB compressed bomb never
 //! becomes 1.6GB of RGBA.
 //!
-//! TODO(port): remaining SSRF set — NIP-B7 healing (M2/M4). The Tor
-//! transport is in (tor.rs): under Tor the client proxies through it.
+//! NIP-B7 healing is in (`heal_image`, `Core::fetch_image_from`), and the Tor
+//! transport (tor.rs): the client proxies through it.
 //! DNS-rebinding-safe resolution LANDED (issue #3 WS4): SafeResolver filters
 //! every connection's address list to global IPs (the guard moved from the
 //! URL string to the resolved addresses). Per-redirect re-validation
@@ -358,6 +358,74 @@ pub async fn fetch_image(url: &str) -> Result<DecodedImage, MediaError> {
             Ok(decoded)
         }
     }
+}
+
+/// A Blossom address: the last path segment is a SHA-256, with or without
+/// an extension (NIP-B7). Gives the hash, lowercase, and the extension.
+pub fn blossom_target(url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let seg = parsed.path_segments()?.next_back()?;
+    let (hash, ext) = match seg.find('.') {
+        Some(i) => (&seg[..i], &seg[i..]),
+        None => (seg, ""),
+    };
+    let ext_ok =
+        ext.is_empty() || (ext.len() > 1 && ext[1..].chars().all(|c| c.is_ascii_alphanumeric()));
+    (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && ext_ok)
+        .then(|| (hash.to_ascii_lowercase(), ext.to_ascii_lowercase()))
+}
+
+/// The same file on other Blossom servers: `server/<hash><ext>` for each,
+/// leaving out `url` itself and any address the guard refuses.
+pub fn blossom_alternates(url: &str, servers: &[String]) -> Vec<String> {
+    let Some((hash, ext)) = blossom_target(url) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for server in servers {
+        let alt = format!("{}/{hash}{ext}", server.trim_end_matches('/'));
+        if alt != url && is_safe_media_url(&alt) && !out.contains(&alt) {
+            out.push(alt);
+        }
+    }
+    out
+}
+
+/// NIP-B7 healing: `url` failed, so fetch the same file from `alternates`
+/// in turn. A copy counts only if it hashes to the address's SHA-256, so a
+/// server can't swap the picture; the first good one is cached under
+/// `url`, and the next look finds it without asking anyone.
+pub async fn heal_image(url: &str, alternates: &[String]) -> Result<DecodedImage, MediaError> {
+    let Some((hash, _)) = blossom_target(url) else {
+        return Err(MediaError::NotMedia);
+    };
+    let mut last = MediaError::Transient;
+    for alt in alternates {
+        let body = match fetch_capped(alt, MAX_IMAGE_BYTES, false).await {
+            Ok(b) => b,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        if crate::upload::sha256_hex(&body) != hash {
+            last = MediaError::NotMedia;
+            continue;
+        }
+        let decoded = match decode_async(body.clone()).await {
+            Ok(d) => d,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        let path = cache_path(&cache_key(url));
+        tokio::task::spawn_blocking(move || write_cache(&path, &body))
+            .await
+            .ok();
+        return Ok(decoded);
+    }
+    Err(last)
 }
 
 /// The whole poster job (D32, D72's fourth rung): cache read-through, the
@@ -1072,6 +1140,51 @@ fn trim_cache(cap: u64, floor: u64) {
 
 #[cfg(test)]
 mod tests {
+    const H: &str = "1aa5cbda3bfa7ee875418062e5e8cf4078d573c480b7bab9cedb564a00307da1";
+
+    #[test]
+    fn a_blossom_address_names_its_hash() {
+        let url = format!("https://cdn.example/{}.JPG", H.to_uppercase());
+        assert_eq!(
+            blossom_target(&url),
+            Some((H.to_string(), ".jpg".to_string()))
+        );
+        assert_eq!(
+            blossom_target(&format!("https://cdn.example/a/{H}")),
+            Some((H.to_string(), String::new()))
+        );
+        assert_eq!(blossom_target("https://cdn.example/photo.jpg"), None);
+        assert_eq!(
+            blossom_target(&format!("https://cdn.example/{H}x.jpg")),
+            None
+        );
+        assert_eq!(
+            blossom_target(&format!("https://cdn.example/{H}.j-g")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_same_file_is_looked_for_on_the_other_servers() {
+        let url = format!("https://dead.example/{H}.png");
+        let servers = vec![
+            "https://dead.example/".to_string(),
+            "https://blossom.example".to_string(),
+            "https://blossom.example/".to_string(),
+            "http://127.0.0.1:3000".to_string(),
+            "https://other.example/media".to_string(),
+        ];
+        assert_eq!(
+            blossom_alternates(&url, &servers),
+            vec![
+                format!("https://blossom.example/{H}.png"),
+                format!("https://other.example/media/{H}.png"),
+            ],
+            "not the dead address again, nothing local, no repeats"
+        );
+        assert!(blossom_alternates("https://x.example/a.png", &servers).is_empty());
+    }
+
     use super::*;
 
     #[test]
