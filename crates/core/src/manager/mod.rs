@@ -195,6 +195,13 @@ pub enum FeedEvent {
     NotifDot(bool),
     /// NIP-50 search results (notes).
     Search(Vec<Event>, Vec<Profile>),
+    /// `Core::find`: the people and notes a search found, and the notes'
+    /// profiles.
+    Found {
+        people: Vec<Profile>,
+        notes: Vec<Event>,
+        profiles: Vec<Profile>,
+    },
     /// One event by id (repost target resolution), + author profile.
     One(Option<Event>, Option<Profile>),
     /// A focused reply's ancestor chain (the thread pane's context above

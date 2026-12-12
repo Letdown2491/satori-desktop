@@ -607,6 +607,23 @@ impl Pool {
             .map(|events| consume_and_filter(events, ""))
     }
 
+    /// Whether the pool holds a live connection to this relay now.
+    pub async fn is_connected(&self, url: &str) -> bool {
+        let url = self.own_read(url).unwrap_or_else(|| url.to_string());
+        matches!(self.client.relay(url.as_str()).await, Ok(Some(r)) if r.status().is_connected())
+    }
+
+    /// A relay in the session's read set, as the pool spells it (the
+    /// caller's spelling may differ: case, a trailing slash).
+    pub fn own_read(&self, url: &str) -> Option<String> {
+        let key = crate::outbox::relay_key(url);
+        self.reads
+            .lock()
+            .iter()
+            .find(|u| crate::outbox::relay_key(u) == key)
+            .cloned()
+    }
+
     /// The session's connected read set (indexers + the NIP-65 reads).
     pub fn read_relays(&self) -> Vec<String> {
         self.reads.lock().iter().cloned().collect()
@@ -858,11 +875,18 @@ impl Pool {
         let client = &self.client;
         for url in urls {
             // Same screen + read-scoped add as fetch_route (an un-added
-            // url is rejected at REQ time).
-            if !self.routable(url) || relay_latency::is_read_dead(url) {
+            // url is rejected at REQ time). The session's own reads were
+            // chosen by the user and are already in the pool, so they
+            // pass even where the routing screen wouldn't (a ws:// relay
+            // on the user's own network).
+            let own = self.own_read(url);
+            if !(own.is_some() || self.routable(url)) || relay_latency::is_read_dead(url) {
                 continue;
             }
-            self.add_routed(url).await;
+            if own.is_none() {
+                self.add_routed(url).await;
+            }
+            let url = own.as_ref().unwrap_or(url);
             let budget = relay_latency::budget(url, PAGE_BUDGET, READ_BUDGET, CEILING_BUDGET);
             let shard_url = url.clone();
             let filter = filter.clone();

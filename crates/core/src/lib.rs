@@ -80,6 +80,7 @@ pub mod rate;
 pub mod relay_latency;
 pub mod routing;
 pub mod scheduled;
+pub mod search;
 pub mod seen;
 pub mod seen_event;
 pub mod sidecar;

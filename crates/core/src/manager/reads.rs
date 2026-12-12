@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Notes a search shows.
+const FIND_NOTES: usize = 30;
+/// People a search shows.
+const FIND_PEOPLE: usize = 20;
+/// How long a search waits to learn which search relays can search.
+const FIND_INFO_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Starred relays kept.
+const MAX_FAVORITES: usize = 50;
+
+/// The relays not known to be unable to search (NIP-11). If every one is
+/// known unable, all of them: search degrades rather than breaks.
+fn searchable(relays: Vec<String>) -> Vec<String> {
+    let kept: Vec<String> = relays
+        .iter()
+        .filter(|u| crate::nip11::search(u) != Some(false))
+        .cloned()
+        .collect();
+    if kept.is_empty() { relays } else { kept }
+}
+
 impl Core {
     // --- search (NIP-50) ----------------------------------------------------------
 
@@ -43,6 +63,340 @@ impl Core {
                 Ok(FeedEvent::Search(results, profiles))
             })
         })
+    }
+
+    /// Search as Satori for the web always has (search.rs): free text and
+    /// operators, notes and people, over the search relays. `by:` asks the
+    /// author's own write relays instead, which hold their whole timeline
+    /// but can't search text, so the words are matched here. One answer,
+    /// `FeedEvent::Found`.
+    pub fn find(self: &Arc<Self>, query: String) -> FeedRx {
+        let this = Arc::clone(self);
+        self.feed_task(move |active| {
+            Box::pin(async move {
+                let q = crate::search::Query::parse(&query, Timestamp::now().as_secs());
+                let (note_relays, people_relays) = Self::search_relays();
+                crate::nip11::ensure(
+                    &[note_relays.clone(), people_relays.clone()].concat(),
+                    FIND_INFO_WAIT,
+                )
+                .await;
+                let people_relays = searchable(people_relays);
+                let note_relays = searchable(note_relays);
+                let people = async {
+                    if q.text.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut found =
+                        Self::people_from(active, &people_relays, &q.text, FIND_PEOPLE).await;
+                    // The closest names first, people you follow first
+                    // among equals, then the relays' own order.
+                    found.sort_by_key(|p| {
+                        let score =
+                            crate::search::name_score(&p.name, &p.handle, &p.nip05, &q.text);
+                        (
+                            std::cmp::Reverse(score),
+                            !active.follows.contains(&p.pubkey),
+                        )
+                    });
+                    for p in this.search_people(&q.text) {
+                        if found.len() >= FIND_PEOPLE {
+                            break;
+                        }
+                        if !found.iter().any(|f| f.pubkey == p.pubkey) {
+                            found.push(p);
+                        }
+                    }
+                    found
+                };
+                let notes = async {
+                    let mut authors = Vec::new();
+                    for raw in &q.by {
+                        if let Some(pk) = this.resolve_person(active, &people_relays, raw).await {
+                            authors.push(pk);
+                        }
+                    }
+                    let mut mentions = Vec::new();
+                    for raw in &q.mentions {
+                        if let Some(pk) = this.resolve_person(active, &people_relays, raw).await {
+                            mentions.push(pk);
+                        }
+                    }
+                    // Someone named who can't be found: nothing, rather
+                    // than notes by anyone.
+                    if authors.len() < q.by.len() || mentions.len() < q.mentions.len() {
+                        return Vec::new();
+                    }
+                    let mut filter = Filter::new().kind(Kind::TextNote);
+                    if !mentions.is_empty() {
+                        filter = filter.pubkeys(mentions);
+                    }
+                    if !q.tags.is_empty() {
+                        filter = filter.hashtags(q.tags.clone());
+                    }
+                    if let Some(t) = q.since {
+                        filter = filter.since(Timestamp::from(t));
+                    }
+                    if let Some(t) = q.until {
+                        filter = filter.until(Timestamp::from(t));
+                    }
+                    let (relays, filter, local_text) = if authors.is_empty() {
+                        if !q.askable() {
+                            return Vec::new();
+                        }
+                        let filter = if q.text.is_empty() {
+                            filter
+                        } else {
+                            filter.search(&q.text)
+                        };
+                        let limit = if q.post_filters() {
+                            FIND_NOTES * 4
+                        } else {
+                            FIND_NOTES
+                        };
+                        (note_relays.clone(), filter.limit(limit), false)
+                    } else {
+                        let lists = active.pool.relay_lists(&authors).await;
+                        let mut relays: Vec<String> = Vec::new();
+                        for pk in &authors {
+                            for url in lists
+                                .get(&pk.to_hex())
+                                .map(|l| l.write.clone())
+                                .unwrap_or_default()
+                            {
+                                if !relays.contains(&url) {
+                                    relays.push(url);
+                                }
+                            }
+                        }
+                        if relays.is_empty() {
+                            relays = active.pool.read_relays();
+                        }
+                        let filter = filter.authors(authors).limit((FIND_NOTES * 4).max(120));
+                        (relays, filter, true)
+                    };
+                    let mut notes: Vec<Event> = active
+                        .pool
+                        .get_from(&relays, &filter)
+                        .await
+                        .into_iter()
+                        .filter(|e| !local_text || q.text_matches(e))
+                        .filter(|e| q.passes(e))
+                        .collect();
+                    {
+                        let muted = this.muted.lock();
+                        notes.retain(|e| !muted.contains(&e.pubkey));
+                    }
+                    let mut notes = this.drop_deleted(notes);
+                    notes.sort_by_key(|e| std::cmp::Reverse(e.created_at.as_secs()));
+                    notes.truncate(FIND_NOTES);
+                    notes
+                };
+                let (people, notes) = tokio::join!(people, notes);
+                let profiles = Self::profiles_for(active, &notes).await;
+                Ok(FeedEvent::Found {
+                    people,
+                    notes,
+                    profiles,
+                })
+            })
+        })
+    }
+
+    /// People whose profiles match, from NIP-50 search relays: each
+    /// person's newest profile, in the relays' order.
+    async fn people_from(
+        active: &Active,
+        relays: &[String],
+        text: &str,
+        limit: usize,
+    ) -> Vec<Profile> {
+        let filter = Filter::new()
+            .kind(Kind::Metadata)
+            .search(text)
+            .limit(limit * 2);
+        let events = active.pool.get_from(relays, &filter).await;
+        let mut newest: Vec<Event> = Vec::new();
+        for ev in events {
+            match newest.iter_mut().find(|e| e.pubkey == ev.pubkey) {
+                Some(cur) if cur.created_at < ev.created_at => *cur = ev,
+                Some(_) => {}
+                None => newest.push(ev),
+            }
+        }
+        newest
+            .iter()
+            .filter_map(Profile::from_event)
+            .take(limit)
+            .collect()
+    }
+
+    /// `by:` or `p:` to a key: written out (npub, nprofile, hex), else the
+    /// best name match among the people already known, else the best among
+    /// what the search relays find. Among equal names someone you follow
+    /// wins, then the relays' own order.
+    async fn resolve_person(
+        &self,
+        active: &Active,
+        people_relays: &[String],
+        raw: &str,
+    ) -> Option<PublicKey> {
+        if let Some(pk) = crate::search::key_of(raw) {
+            return Some(pk);
+        }
+        let best = |found: Vec<Profile>| {
+            found
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let score = crate::search::name_score(&p.name, &p.handle, &p.nip05, raw);
+                    let followed = active.follows.contains(&p.pubkey);
+                    (score, followed, std::cmp::Reverse(i), p.pubkey)
+                })
+                .max()
+        };
+        if let Some((score, _, _, pk)) = best(self.search_people(raw))
+            && score > 0
+        {
+            return Some(pk);
+        }
+        best(Self::people_from(active, people_relays, raw, 20).await).map(|(.., pk)| pk)
+    }
+
+    /// The search relays: for notes, and for people. The user's choice
+    /// (prefs.json), else search.rs's defaults.
+    pub fn search_relays() -> (Vec<String>, Vec<String>) {
+        let prefs = crate::config::prefs();
+        let read = |key: &str, default: &[&str]| -> Vec<String> {
+            prefs
+                .as_deref()
+                .and_then(|v| v.get(key))
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| default.iter().map(|s| s.to_string()).collect())
+        };
+        (
+            read("search_note_relays", &crate::search::NOTE_RELAYS),
+            read("search_people_relays", &crate::search::PEOPLE_RELAYS),
+        )
+    }
+
+    /// Choose the search relays. An empty list goes back to the defaults.
+    pub fn set_search_relays(notes: Vec<String>, people: Vec<String>) {
+        let now = Timestamp::now().as_secs();
+        write_prefs_overlay(&[
+            (
+                "search_note_relays".to_string(),
+                serde_json::json!(notes),
+                now,
+            ),
+            (
+                "search_people_relays".to_string(),
+                serde_json::json!(people),
+                now,
+            ),
+        ]);
+    }
+
+    // --- one relay --------------------------------------------------------------
+
+    /// One relay's own timeline, every kind Satori shows: the newest page,
+    /// or the page at and before `until` (inclusive, as NIP-01's is: the
+    /// caller leaves out what it already showed). A page of `PAGE`; `FeedEvent::Older`
+    /// says whether there's more. Mutes and deletions apply as on every
+    /// feed. A relay the network guard refuses answers nothing.
+    pub fn relay_feed(self: &Arc<Self>, url: String, until: Option<u64>) -> FeedRx {
+        let this = Arc::clone(self);
+        self.feed_task(move |active| {
+            Box::pin(async move {
+                let mut filter = Filter::new()
+                    .kinds(crate::store::visible_kinds())
+                    .limit(PAGE + 1);
+                if let Some(t) = until {
+                    filter = filter.until(Timestamp::from(t));
+                }
+                let notes: Vec<Event> = active
+                    .pool
+                    .get_from(std::slice::from_ref(&url), &filter)
+                    .await
+                    .into_iter()
+                    .collect();
+                // Nothing at all from a relay that isn't connected is no
+                // answer, not an empty relay.
+                if notes.is_empty() && !active.pool.is_connected(&url).await {
+                    return Err(LoginError::Other(
+                        "Couldn't connect to the relay.".to_string(),
+                    ));
+                }
+                let notes = {
+                    let muted = this.muted.lock();
+                    notes
+                        .into_iter()
+                        .filter(|ev| !muted.contains(&ev.pubkey))
+                        .collect::<Vec<_>>()
+                };
+                let mut notes = this.drop_deleted(notes);
+                notes.sort_by_key(|e| std::cmp::Reverse(e.created_at.as_secs()));
+                let has_more = notes.len() > PAGE;
+                notes.truncate(PAGE);
+                let profiles = Self::profiles_for(active, &notes).await;
+                Ok(FeedEvent::Older(FeedPage { notes, profiles }, has_more))
+            })
+        })
+    }
+
+    /// What these relays say about themselves (NIP-11), asking the ones
+    /// not known yet and waiting at most `wait`. Every relay gets a row;
+    /// one that hasn't said is just its address.
+    pub fn relay_infos(
+        self: &Arc<Self>,
+        urls: Vec<String>,
+        wait: std::time::Duration,
+    ) -> mpsc::UnboundedReceiver<Vec<crate::nip11::RelayInfo>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.rt.spawn(async move {
+            crate::nip11::ensure(&urls, wait).await;
+            let infos = urls
+                .into_iter()
+                .map(|u| {
+                    crate::nip11::info(&u).unwrap_or(crate::nip11::RelayInfo {
+                        url: u,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let _ = tx.send(infos);
+        });
+        rx
+    }
+
+    /// Relays starred while browsing (prefs.json, this device only), in
+    /// the order they were starred.
+    pub fn relay_favorites() -> Vec<String> {
+        crate::config::prefs()
+            .as_deref()
+            .and_then(|v| v.get("relay_favorites"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Star or unstar a relay. Returns whether it's starred now.
+    pub fn set_relay_favorite(url: &str, on: bool) -> bool {
+        let key = crate::outbox::relay_key(url);
+        let mut list = Self::relay_favorites();
+        list.retain(|u| crate::outbox::relay_key(u) != key);
+        if on {
+            list.push(url.to_string());
+            if list.len() > MAX_FAVORITES {
+                list.remove(0);
+            }
+        }
+        write_prefs_overlay(&[(
+            "relay_favorites".to_string(),
+            serde_json::json!(list),
+            Timestamp::now().as_secs(),
+        )]);
+        on
     }
 
     // --- profiles ---------------------------------------------------------------
