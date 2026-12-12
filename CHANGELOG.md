@@ -6,9 +6,17 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
-## 0.19.0 - unreleased
+## 0.19.0 - 2026-12-12
 
-Fixes: Undo repost now takes a repost back. Before, the menu offered it and nothing happened. Two quick changes to your follows, mutes, bookmarks or pins could lose the second one. Replies, reactions and reposts now also reach relays you run on your own network. If you follow no one, your feed is empty instead of showing every post Satori had stored. Podcast episodes show their audio link again, and all-day calendar events show their days instead of a plain post. Answering one event no longer replaces your answer to another. Search now skips relays that say they can't search.
+Reply from the thread. A box at the bottom of every thread answers the post you opened, so you can write while you read the replies. Undo puts your words back in the box, and a reply you don't finish is kept as a draft. To answer another reply, use its own reply button, as before. Articles have the same box.
+
+Whole conversations. Threads and articles now find replies to replies, however deep they go, and look on the author's relays too. Article comments look and work like replies in a thread: nested, with their own buttons, quotes and pictures. Replies more than three levels down wait behind a line such as "4 more replies"; click it, or press `e`, to open them in place. When a conversation is too long to load at once, "Load older replies" fetches the rest.
+
+In columns mode the sidebar no longer has a Feed button, since all it could do was add a column. Use + to add one.
+
+Fixes: your comments on photos, videos, polls and articles now name the post they answer, so other apps can show them in the right place; before, Satori marked them as replies to a comment. Connecting a wallet or signer whose relay address isn't secure now says what's wrong, instead of offering an "allow" button that led back to the same message. The Notifications icon is a bell again, not a hook. Undo repost now takes a repost back. Before, the menu offered it and nothing happened. Two quick changes to your follows, mutes, bookmarks or pins could lose the second one. Replies, reactions and reposts now also reach relays you run on your own network. If you follow no one, your feed is empty instead of showing every post Satori had stored. Podcast episodes show their audio link again, and all-day calendar events show their days instead of a plain post. Answering one event no longer replaces your answer to another. Search now skips relays that say they can't search.
+
+Drafts sync more reliably. Satori could count too few relays before replacing a draft, or before deciding you have no private relays; it now counts them all. If it can't check your relays for drafts, the Drafts page says so instead of looking empty, and it now tells you when your signer or your private relay list is the problem. When a lost relay comes back, drafts sync within about a minute instead of up to 15. Relays that were down when your computer woke from sleep now reconnect; before, they could stay disconnected until you restarted Satori.
 
 ## 0.18.0 - 2026-12-10
 
