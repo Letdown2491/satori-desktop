@@ -318,12 +318,7 @@ impl Core {
                             crate::routing::targets(&active.pool, &active.write_relays, &p.event)
                                 .await;
                         let report = active.pool.publish(&p.event, &targets).await;
-                        for r in &report.ok {
-                            crate::relay_latency::record_write_result(r, true);
-                        }
-                        for (r, _m) in &report.failed {
-                            crate::relay_latency::record_write_result(r, false);
-                        }
+                        report.remember();
                         if report.accepted() {
                             crate::outbox_queue::remove(&p.event);
                             settled.push(p.token);
@@ -895,12 +890,7 @@ impl Core {
         targets: Vec<String>,
     ) -> Result<()> {
         let report = active.pool.publish(event, &targets).await;
-        for r in &report.ok {
-            crate::relay_latency::record_write_result(r, true);
-        }
-        for (r, _m) in &report.failed {
-            crate::relay_latency::record_write_result(r, false);
-        }
+        report.remember();
         if report.accepted() {
             crate::outbox_queue::remove(event);
             Ok(())
@@ -944,12 +934,7 @@ impl Core {
                 let targets =
                     crate::routing::targets(&active.pool, &active.write_relays, &item.event).await;
                 let report = active.pool.publish(&item.event, &targets).await;
-                for r in &report.ok {
-                    crate::relay_latency::record_write_result(r, true);
-                }
-                for (r, _m) in &report.failed {
-                    crate::relay_latency::record_write_result(r, false);
-                }
+                report.remember();
                 if report.accepted() {
                     crate::outbox_queue::remove(&item.event);
                     let short = &item.event.id.to_string()[..8];

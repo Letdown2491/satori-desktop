@@ -255,6 +255,29 @@ impl Render for Root {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Every relay connection takes three open files, and the usual limit is
+/// 1,024. At the limit nothing connects until a restart. Some launchers
+/// also pass on hundreds of their own open files (#147). A program that
+/// doesn't use `select` may raise its limit as far as the system allows.
+fn raise_file_limit() {
+    const ENOUGH: libc::rlim_t = 65_536;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls get a valid rlimit.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        let want = limit.rlim_max.min(ENOUGH);
+        if limit.rlim_cur < want {
+            limit.rlim_cur = want;
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
 fn main() {
     // Before anything that could panic (D129).
     satori_core::diag::install_crash_log();
@@ -262,6 +285,7 @@ fn main() {
     satori_core::config::secure_data_dir();
     // The cold-start clock (D116): every boot mark measures from here.
     satori_core::diag::boot_start();
+    raise_file_limit();
     // The vacuum door (WS3, issue #23): an offline store rebuild, run
     // INSTEAD of the app — two writers on one LMDB is corruption. The
     // rebuild copies every surviving event into a fresh env, verifies
@@ -431,9 +455,9 @@ fn main() {
             }
         })
         .detach();
-        // The suspend watchdog (DESIGN.md §3.4): after sleep/hibernate,
-        // reconnect the relays in seconds instead of the SDK's backoff.
-        core.spawn_suspend_watchdog();
+        // The connection watchdog (DESIGN.md §3.4): after sleep or a
+        // network change, replace the connections that died with it.
+        core.spawn_connection_watchdog();
         // Store retention: prune past-retention events shortly after
         // launch, then daily.
         core.spawn_store_prune();

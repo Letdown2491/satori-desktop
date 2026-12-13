@@ -50,6 +50,8 @@ pub struct MockRelay {
     events: Arc<Mutex<Vec<Event>>>,
     /// Total WS connections ever accepted (reconnect detection).
     conns_seen: Arc<std::sync::atomic::AtomicUsize>,
+    /// Connections up to this one are dead ([`MockRelay::go_dead`]).
+    dead_up_to: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MockRelay {
@@ -77,6 +79,18 @@ impl MockRelay {
     pub async fn spawn_at(addr: std::net::SocketAddr) -> Self {
         let listener = tokio::net::TcpListener::bind(addr).await.expect("rebind");
         Self::serve(listener, false)
+    }
+
+    /// Every connection open now goes dead without closing, as after
+    /// sleep: nothing is read or answered, pings included. New ones work.
+    pub fn go_dead(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.dead_up_to.store(self.conns_seen(), SeqCst);
+    }
+
+    /// Connections accepted so far.
+    pub fn conns_seen(&self) -> usize {
+        self.conns_seen.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn set_mode(&self, mode: Mode) {
@@ -113,12 +127,15 @@ impl MockRelay {
         let conns_accept = conns.clone();
         let events_accept = events.clone();
         let seen_accept = conns_seen.clone();
+        let dead_up_to = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dead_accept = dead_up_to.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
                     continue;
                 };
-                seen_accept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let nth = seen_accept.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let dead_in = dead_accept.clone();
                 let (mut sink, mut peer) = ws.split();
                 let subs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
                 // Broadcast pump: frames the relay "sends" land here.
@@ -143,6 +160,9 @@ impl MockRelay {
                     // Pings/Pongs/Binary frames must NOT end the pump
                     // (the SDK pings its relays) — skip, don't exit.
                     while let Some(msg) = peer.next().await {
+                        if nth <= dead_in.load(std::sync::atomic::Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
                         let Ok(Message::Text(text)) = msg else {
                             continue;
                         };
@@ -318,6 +338,7 @@ impl MockRelay {
             conns,
             events,
             conns_seen,
+            dead_up_to,
         }
     }
 
@@ -548,6 +569,100 @@ mod tests {
             .wait_for_connection(std::time::Duration::from_secs(40))
             .await;
         assert!(relay.status().is_connected(), "{}", relay.status());
+    }
+
+    /// #147: a post into a connection that died without closing still goes
+    /// out, over a new one, and only once. The relay isn't blamed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_post_into_a_dead_connection_goes_out_on_a_new_one() {
+        let (_guard, mock, pool, url) = pool_with_mock("dead-post").await;
+        let k = Keys::generate();
+        let to = [url.clone()];
+        assert!(pool.publish(&note(&k, 100, vec![]), &to).await.accepted());
+        mock.go_dead();
+        let report = pool.publish(&note(&k, 200, vec![]), &to).await;
+        assert!(report.accepted(), "{report:?}");
+        assert_eq!(mock.stored(Kind::TextNote).len(), 2);
+
+        // Dead again at once: no second replacement, and no blame.
+        let before = mock.conns_seen();
+        mock.go_dead();
+        for at in 300..303 {
+            let report = pool.publish(&note(&k, at, vec![]), &to).await;
+            assert!(!report.accepted());
+            report.remember();
+        }
+        assert_eq!(mock.conns_seen(), before, "not replaced over and over");
+        assert!(!crate::relay_latency::is_write_dead(&url));
+    }
+
+    /// #147: a write relay that left the pool and came back as a read
+    /// relay was refused by the SDK ("write actions are disabled") for the
+    /// rest of the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_left_and_came_back_still_takes_posts() {
+        let (_guard, _mock, pool, url) = pool_with_mock("write-back").await;
+        let k = Keys::generate();
+        let to = [url.clone()];
+        assert!(pool.publish(&note(&k, 100, vec![]), &to).await.accepted());
+        pool.set_reads(&[]).await;
+        crate::net_guard::allow_direct_url(&url);
+        let report = pool.publish(&note(&k, 150, vec![]), &to).await;
+        assert!(report.accepted(), "still a write relay: {report:?}");
+        pool.set_reads(&to).await;
+        pool.set_reads(&[]).await;
+        crate::net_guard::allow_direct_url(&url);
+        pool.set_reads(&to).await;
+        let report = pool.publish(&note(&k, 200, vec![]), &to).await;
+        assert!(report.accepted(), "{report:?}");
+    }
+
+    /// #147: a read that no relay answers is asked again on new
+    /// connections.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_from_dead_connections_is_asked_again() {
+        let (_guard, one, pool, url) = pool_with_mock("dead-read").await;
+        let two = MockRelay::spawn().await;
+        crate::net_guard::allow_direct_url(&two.url());
+        let both = vec![url, two.url()];
+        pool.connect_reads(both.clone()).await.unwrap();
+        one.wait_conns_seen(1).await;
+        two.wait_conns_seen(1).await;
+        let ev = note(&Keys::generate(), 100, vec![]);
+        let wanted = Filter::new().id(ev.id);
+        two.seed([ev.clone()]);
+        assert!(pool.get_from(&both, &Filter::new().limit(1)).await.len() == 1);
+        one.go_dead();
+        two.go_dead();
+        let got = pool.get_from(&both, &wanted).await;
+        assert_eq!(got.iter().map(|e| e.id).collect::<Vec<_>>(), vec![ev.id]);
+        // A relay that refuses has answered: nothing is replaced.
+        let before = one.conns_seen() + two.conns_seen();
+        one.set_mode(Mode::Closes);
+        two.set_mode(Mode::Closes);
+        assert!(pool.get_from(&both, &wanted).await.is_empty());
+        assert_eq!(one.conns_seen() + two.conns_seen(), before);
+    }
+
+    /// #147: waking replaces connections that still say they're connected,
+    /// and live subscriptions go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waking_replaces_a_dead_connection_and_keeps_its_subscriptions() {
+        let (_guard, mock, pool, url) = pool_with_mock("dead-wake").await;
+        let live = Filter::new().kind(Kind::TextNote);
+        pool.client().subscribe(vec![live]).await.unwrap();
+        mock.wait_open_subs(1).await;
+        // The SDK tells a new connection from an old one by whole seconds.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        mock.go_dead();
+        assert!(pool.is_connected(&url).await, "it still says so");
+        let mut notifications = pool.client().notifications();
+        pool.reconnect_all().await;
+        mock.wait_conns_seen(2).await;
+        mock.wait_open_subs(2).await;
+        let ev = note(&Keys::generate(), 100, vec![]);
+        mock.publish(&ev);
+        assert!(delivered(&mut notifications, ev.id).await);
     }
 
     fn note(keys: &Keys, at: u64, tags: Vec<Tag>) -> Event {

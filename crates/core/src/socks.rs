@@ -84,7 +84,8 @@ pub async fn spawn(use_: Use) -> std::io::Result<ScreeningSocks> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
-        while let Ok((stream, peer)) = listener.accept().await {
+        loop {
+            let (stream, peer) = accept(&listener).await;
             // Only the process itself may use the guard: a
             // loopback listener is reachable by every local
             // user, and this server dials ARBITRARY hosts.
@@ -95,6 +96,23 @@ pub async fn spawn(use_: Use) -> std::io::Result<ScreeningSocks> {
         }
     });
     Ok(ScreeningSocks { addr, task })
+}
+
+/// The next connection. A failed accept is not the end of the listener:
+/// the usual cause is running out of open files for a moment, and giving
+/// up there left nothing able to connect until a restart (#147).
+pub(crate) async fn accept(
+    listener: &tokio::net::TcpListener,
+) -> (tokio::net::TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(conn) => return conn,
+            Err(e) => {
+                crate::dlog!("transport: a connection wasn't taken ({})", e.kind());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
 }
 
 async fn serve_conn(stream: tokio::net::TcpStream, use_: Use) {
@@ -143,21 +161,65 @@ async fn serve_conn(stream: tokio::net::TcpStream, use_: Use) {
         return;
     }
     // Registered while it lives, so a privacy mode change can close it.
-    let (live, closed) = Live::register(target.host(), via_tor);
-    let (mut ord, mut owr) = outbound.into_split();
-    // tokio's split halves are unidirectional — no copy_bidirectional;
-    // two opposing copies, joined.
-    let up = tokio::io::copy(&mut rd, &mut owr);
-    let down = tokio::io::copy(&mut ord, &mut wr);
+    let (live, closed) = Live::register(target.host(), target.port(), via_tor);
     tokio::select! {
-        _ = async { tokio::join!(up, down) } => {}
-        // Its route changed: hang up, and the client dials again the new way.
+        _ = pipe(rd.reunite(wr).expect("two halves of one stream"), outbound) => {}
+        // Its route changed, or it's being replaced: hang up, and the
+        // client dials again.
         _ = closed => {}
     }
     drop(live);
-    let _ = owr.shutdown().await;
-    drop(ord);
 }
+
+/// How long one direction may go on after the other has ended.
+const LINGER: Duration = Duration::from_secs(5);
+
+/// Carry bytes both ways, and pass on each side's goodbye: when one hangs
+/// up, the other hears it. Waiting for both to end kept a connection the
+/// relay had closed looking alive until the next ping failed, and one to a
+/// dead relay open for good (#147).
+async fn pipe(near: tokio::net::TcpStream, far: tokio::net::TcpStream) {
+    let (mut near_in, mut near_out) = near.into_split();
+    let (mut far_in, mut far_out) = far.into_split();
+    let up = async {
+        let sent = tokio::io::copy(&mut near_in, &mut far_out).await;
+        let _ = far_out.shutdown().await;
+        sent.is_ok()
+    };
+    let down = async {
+        let got = tokio::io::copy(&mut far_in, &mut near_out).await;
+        let _ = near_out.shutdown().await;
+        got.is_ok()
+    };
+    tokio::pin!(up, down);
+    // A clean end lets the other direction finish; an error ends both.
+    tokio::select! {
+        clean = &mut up => if clean {
+            let _ = tokio::time::timeout(LINGER, down).await;
+        },
+        clean = &mut down => if clean {
+            let _ = tokio::time::timeout(LINGER, up).await;
+        },
+    }
+}
+
+/// Notice a dead connection in well under a minute. After sleep, or when
+/// the network changes, nothing closes it: bytes go out and no answer
+/// comes. Best effort, the connection works without.
+fn notice_when_dead(stream: &tokio::net::TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock.set_tcp_keepalive(&probes);
+    // The same for bytes sent and never acknowledged, which probes skip.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = sock.set_tcp_user_timeout(Some(UNANSWERED));
+}
+
+/// How long sent bytes may go unacknowledged.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNANSWERED: Duration = Duration::from_secs(20);
 
 /// The connections the transport carries, with the way each was dialed.
 static LIVE: parking_lot::Mutex<Vec<LiveConn>> = parking_lot::Mutex::new(Vec::new());
@@ -166,6 +228,7 @@ static NEXT_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 struct LiveConn {
     id: u64,
     host: String,
+    port: u16,
     via_tor: bool,
     close: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -174,12 +237,17 @@ struct LiveConn {
 struct Live(u64);
 
 impl Live {
-    fn register(host: String, via_tor: bool) -> (Live, tokio::sync::oneshot::Receiver<()>) {
+    fn register(
+        host: String,
+        port: u16,
+        via_tor: bool,
+    ) -> (Live, tokio::sync::oneshot::Receiver<()>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = NEXT_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LIVE.lock().push(LiveConn {
             id,
             host,
+            port,
             via_tor,
             close: Some(tx),
         });
@@ -209,6 +277,34 @@ pub fn reroute() -> usize {
         }
     }
     closed
+}
+
+/// Close connections that can't be trusted any more: all of them after
+/// sleep or a network change, or those to `only` (relay addresses) when
+/// they stopped answering. A dead one still says it's connected, so
+/// asking it proves nothing. Clients dial again on their own.
+pub fn hang_up(only: Option<&[String]>) -> usize {
+    let only: Option<Vec<(String, u16)>> =
+        only.map(|urls| urls.iter().filter_map(|u| far_end(u)).collect());
+    let mut closed = 0;
+    for c in LIVE.lock().iter_mut() {
+        let meant = only
+            .as_ref()
+            .is_none_or(|o| o.iter().any(|(h, p)| *h == c.host && *p == c.port));
+        if meant && let Some(tx) = c.close.take() {
+            let _ = tx.send(());
+            closed += 1;
+        }
+    }
+    closed
+}
+
+/// The host and port a relay address is dialed at.
+fn far_end(url: &str) -> Option<(String, u16)> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let host = host.trim_end_matches('.').to_string();
+    Some((host, url.port_or_known_default()?))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,7 +389,10 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Result<tokio::net::TcpStream, Re
             }
             tokio::select! {
                 tried = tries.next() => match tried {
-                    Some(Ok(stream)) => return Ok(stream),
+                    Some(Ok(stream)) => {
+                        notice_when_dead(&stream);
+                        return Ok(stream);
+                    }
                     Some(Err(_)) => {}
                     None => return Err(Refusal::Unreachable),
                 },
@@ -372,6 +471,12 @@ impl Target {
         match self {
             Target::Ip(ip, _) => ip.to_string(),
             Target::Domain(name, _) => name.trim_end_matches('.').to_string(),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        match self {
+            Target::Ip(_, port) | Target::Domain(_, port) => *port,
         }
     }
 }
@@ -643,9 +748,9 @@ mod tests {
         let _one = TOR_TESTS.lock().await;
         use crate::privacy::PrivacyMode::*;
         *crate::tor::TEST_SETUP.lock() = Some((Some("127.0.0.1:9050"), Off));
-        let (direct, mut direct_closed) = Live::register("relay.example".into(), false);
-        let (onion, mut onion_closed) = Live::register("abcdef.onion".into(), true);
-        let (home, mut home_closed) = Live::register("192.168.1.4".into(), false);
+        let (direct, mut direct_closed) = Live::register("relay.example".into(), 443, false);
+        let (onion, mut onion_closed) = Live::register("abcdef.onion".into(), 443, true);
+        let (home, mut home_closed) = Live::register("192.168.1.4".into(), 443, false);
         assert_eq!(reroute(), 0, "nothing changed");
         *crate::tor::TEST_SETUP.lock() = Some((Some("127.0.0.1:9050"), Strict));
         reroute();
@@ -667,6 +772,121 @@ mod tests {
             "gone once it ends"
         );
         *crate::tor::TEST_SETUP.lock() = None;
+    }
+
+    /// A connection through the transport to a local far end, and that
+    /// far end's side of it.
+    async fn piped() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let far = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let out = tokio::net::TcpStream::connect(far.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (far_side, _) = far.accept().await.unwrap();
+        let near = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let client = tokio::net::TcpStream::connect(near.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (inner, _) = near.accept().await.unwrap();
+        tokio::spawn(pipe(inner, out));
+        (client, far_side)
+    }
+
+    /// #147: a relay that hangs up must not look connected. The pipe used
+    /// to wait for both directions to end, so the client never heard.
+    #[tokio::test]
+    async fn a_far_end_hanging_up_reaches_the_client() {
+        let (mut client, mut far) = piped().await;
+        far.write_all(b"bye").await.unwrap();
+        drop(far);
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut got))
+            .await
+            .expect("the client hears the hang-up")
+            .unwrap();
+        assert_eq!(got, b"bye", "and what was sent before it");
+    }
+
+    /// #147: a connection the client gave up must not stay open because
+    /// the far end is dead and never answers.
+    #[tokio::test]
+    async fn a_client_leaving_frees_the_connection() {
+        let (client, mut far) = piped().await;
+        drop(client);
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), far.read(&mut buf)).await;
+        assert_eq!(read.expect("the far end hears it").unwrap(), 0);
+        // It never hangs up itself, and is let go all the same.
+        let gone = tokio::time::timeout(LINGER + Duration::from_secs(3), async {
+            while far.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        gone.await.expect("the far socket is closed");
+    }
+
+    /// #147: running out of open files ended the accept loop, and then
+    /// nothing connected until a restart. In its own process, because the
+    /// limit is the whole process's.
+    #[test]
+    fn running_out_of_files_does_not_end_the_transport() {
+        const CHILD: &str = "SATORI_TEST_FILE_LIMIT";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("socks::tests::running_out_of_files_does_not_end_the_transport")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{said}");
+            return;
+        }
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let server = spawn(Use::Relay).await.unwrap();
+            let early = tokio::net::TcpSocket::new_v4().unwrap();
+            let mut full = Vec::new();
+            while let Ok(f) = std::fs::File::open("/dev/null") {
+                full.push(f);
+            }
+            let mut c = early.connect(server.addr()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(full);
+            c.write_all(&[5, 1, 0]).await.unwrap();
+            let mut reply = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(3), c.read_exact(&mut reply))
+                .await
+                .expect("it still answers")
+                .expect("it still answers");
+            assert_eq!(reply, [5, 0]);
+        });
+    }
+
+    /// Only the relays named, by host and port, however they're spelled.
+    #[test]
+    fn hanging_up_closes_only_the_relays_named() {
+        let (_a, mut a) = Live::register("hang-a.example".into(), 443, false);
+        let (_b, mut b) = Live::register("hang-b.example".into(), 443, false);
+        let (_c, mut c) = Live::register("hang-a.example".into(), 7777, false);
+        let named = ["wss://Hang-A.example/".to_string(), "junk".into()];
+        assert_eq!(hang_up(Some(&named)), 1);
+        assert!(a.try_recv().is_ok());
+        assert!(b.try_recv().is_err() && c.try_recv().is_err());
+        assert_eq!(hang_up(Some(&named)), 0, "once each");
+        assert_eq!(
+            far_end("ws://[::1]:7777"),
+            Some(("::1".to_string(), 7777)),
+            "spelled as it's dialed"
+        );
     }
 
     /// A name's first address may be dead (broken IPv6 is the usual case):

@@ -141,7 +141,8 @@ pub fn spawn(origin: String) -> Result<RangeProxy, std::io::Error> {
             }
         };
         let _ = tx.send(Ok(addr));
-        while let Ok((stream, peer)) = listener.accept().await {
+        loop {
+            let (stream, peer) = crate::socks::accept(&listener).await;
             // Only the process itself may use the door: this
             // server fetches ARBITRARY origins.
             if !peer.ip().is_loopback() {

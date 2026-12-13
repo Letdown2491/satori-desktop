@@ -6,6 +6,12 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## 0.19.1 - 2026-12-12
+
+Satori recovers from lost connections by itself. Fetches and posts could get stuck until you restarted it. After sleep, or when you change networks or turn a VPN on or off, Satori now replaces its relay connections, and your signer's and wallet's too, and sends any waiting posts right away. If no relay answers a post or a refresh, it reconnects and tries again at once, and your post still goes out only once.
+
+Fixes: running out of open files for a moment no longer stops Satori from connecting to anything until a restart. Satori notices much sooner when a relay hangs up. A relay removed from your list and added back no longer refuses your posts. Relays are no longer skipped for 10 minutes because your own connection was down.
+
 ## 0.19.0 - 2026-12-12
 
 Reply from the thread. A box at the bottom of every thread answers the post you opened, so you can write while you read the replies. Undo puts your words back in the box, and a reply you don't finish is kept as a draft. To answer another reply, use its own reply button, as before. Articles have the same box.

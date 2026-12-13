@@ -35,7 +35,7 @@ nostr-lmdb = { path = "vendor/nostr-lmdb" }
 gpui-video-player = { path = "vendor/gpui-video-player" }
 
 [workspace.package]
-version = "0.19.0"
+version = "0.19.1"
 edition = "2024"
 license = "MIT"
 authors = ["Letdown2491"]
@@ -87,6 +87,7 @@ chrono = "0.4"
 # classifier behind the lookalike-character spam signal.
 regex = "1"
 libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
 unicode-script = "0.5"
 
 # Daily-driver release: stripped (the 25GB debug tree is dev-only), thin

@@ -63,6 +63,16 @@ const READ_BUDGET: Duration = Duration::from_secs(4);
 /// Longest `fetch_answered` waits for a connection before it gives up.
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const NOT_CONNECTED: &str = "not connected";
+/// The least time between replacing one relay's connection because it
+/// didn't answer (#147). Every new connection costs a handshake and sends
+/// its subscriptions again.
+const REPLACE_EVERY: Duration = Duration::from_secs(60);
+/// A read of this many relays is a feed's, worth a log line when empty.
+const WIDE: usize = 10;
+/// Between steps of replacing a connection.
+const SETTLE: Duration = Duration::from_millis(50);
+/// Longest a retry waits for its relays to connect again.
+const BACK_WAIT: Duration = Duration::from_secs(5);
 /// Adaptive-budget ends (pool.ts PAGE_MAX_WAIT / LIST_CEILING): a
 /// profiled-empty relay bails fast to the floor; a rich-but-truncating
 /// one gets rope toward the ceiling.
@@ -295,6 +305,9 @@ pub struct Pool {
     allow_loopback: bool,
     pub store: Store,
     identity: PoolIdentity,
+    /// When each relay's connection was last replaced, by `relay_key`
+    /// (`REPLACE_EVERY`).
+    replaced: Mutex<HashMap<String, Instant>>,
     /// Relays added for ROUTED reads (url -> last routed use), evicted when
     /// idle, capped, and swept at session teardown (ROUTED_IDLE/ROUTED_CAP).
     routed: Mutex<HashMap<String, Instant>>,
@@ -368,6 +381,7 @@ impl Pool {
             identity,
             #[cfg(test)]
             allow_loopback: false,
+            replaced: Mutex::new(HashMap::new()),
             routed: Mutex::new(HashMap::new()),
             reads: Mutex::new(BTreeSet::new()),
             writes: Mutex::new(BTreeSet::new()),
@@ -775,8 +789,6 @@ impl Pool {
         limit: usize,
     ) -> BTreeSet<Event> {
         let mut queries = Vec::new();
-        // The client reference copies into every timed shard future.
-        let client = &self.client;
         self.trim_routed().await;
         for (url, author_set) in route {
             // Bad relay = skip; read-scoped capability (add_relay is
@@ -818,49 +830,121 @@ impl Pool {
                 if let Some(u) = until {
                     filter = filter.until(u);
                 }
-                // ONE relay per query, manually targeted — the fan-out's
-                // whole point. fetch_events(filter) without the target is
-                // a client-level req that went to EVERY read relay per
-                // shard (the routing was silently undone); manual targets
-                // also give per-shard attribution for the latency profile
-                // and seen-on memory.
-                let shard_url = url.as_str().to_string();
-                queries.push(async move {
-                    let started = std::time::Instant::now();
-                    let res = client
-                        .fetch_events(ReqTarget::manual(vec![(shard_url.as_str(), vec![filter])]))
-                        .timeout(budget)
-                        .into_future()
-                        .await;
-                    (shard_url, budget, started.elapsed(), res)
-                });
+                queries.push((url.as_str().to_string(), budget, filter));
             }
         }
-        let results = futures_util::future::join_all(queries).await;
+        self.ask(queries).await
+    }
+
+    /// Run `queries`, one relay each, and merge what comes back. If not one
+    /// relay answered, our own connections are the likely problem: replace
+    /// them and ask once more (#147).
+    async fn ask(&self, queries: Vec<(String, Duration, Filter)>) -> BTreeSet<Event> {
+        let mut asked = self.ask_once(&queries).await;
+        if queries.len() > 1 && !asked.iter().any(|a| a.reply == Reply::Answered) {
+            let urls = asked.iter().filter(|a| !a.heard).map(|a| a.url.clone());
+            let back = self.recover(&urls.collect::<Vec<_>>()).await;
+            crate::dlog!("read: {}; reconnected: {back}", tally(&asked));
+            if back {
+                let again = self.ask_once(&queries).await;
+                crate::dlog!("read again: {}", tally(&again));
+                // Keep anything the first round did deliver.
+                asked.extend(again);
+            }
+        } else if queries.len() >= WIDE && asked.iter().all(|a| a.events.is_empty()) {
+            crate::dlog!("read: nothing new; {}", tally(&asked));
+        }
+        // When no relay answered, that says nothing about any one of them.
+        let fair = asked.iter().any(|a| a.reply == Reply::Answered)
+            || (queries.len() == 1 && self.any_connected().await);
         let mut merged: BTreeSet<Event> = BTreeSet::new();
-        for (url, budget, elapsed, res) in results {
+        for a in asked {
+            let url = a.url.as_str();
+            // The latency profile measures DELIVERY (the raw count, the
+            // tombstone/expiry filtering below is not the relay's fault).
             // `truncated` = rode to the hard cap while (evidently) still
             // delivering — TS's finish()-on-timer flag, read off the clock
             // (nostr-sdk merges internally; the EOSE-quiet tail is not
             // observable, so ms is time-to-complete, a slightly LOOSER
             // measure than pool.ts's time-to-last-event).
-            let truncated = elapsed >= budget;
-            let events = res.unwrap_or_default();
-            relay_latency::record(&url, elapsed.as_millis() as u64, truncated, events.len());
-            for ev in &events {
-                seen::record(&ev.pubkey, &[url.as_str()]);
+            if fair || !a.events.is_empty() {
+                relay_latency::record(
+                    url,
+                    a.elapsed.as_millis() as u64,
+                    a.truncated,
+                    a.events.len(),
+                );
+            }
+            for ev in &a.events {
+                seen::record(&ev.pubkey, &[url]);
                 // Per-event provenance (the phase-2 sidecar): which relay
                 // carried THIS event — the deletion sweep's targeted ask.
-                seen_event::record(&ev.id, url.as_str());
+                seen_event::record(&ev.id, url);
                 // Author-keyed relay hints (WS1, RelayHintStore.kt):
                 // provenance + e/p-tag relay urls, feeding the
                 // no-kind-10002 routing fallback (get_routed /
                 // subscribe_routed seed their route from these).
-                hints::observe(ev, url.as_str());
+                hints::observe(ev, url);
             }
-            merged.extend(consume_and_filter(events, url.as_str()));
+            merged.extend(consume_and_filter(a.events, url));
         }
         merged
+    }
+
+    /// ONE relay per query, manually targeted — the fan-out's whole point.
+    /// fetch_events(filter) without the target is a client-level req that
+    /// went to EVERY read relay per shard (the routing was silently
+    /// undone); manual targets also give per-shard attribution for the
+    /// latency profile and seen-on memory.
+    async fn ask_once(&self, queries: &[(String, Duration, Filter)]) -> Vec<Asked> {
+        let client = &self.client;
+        futures_util::future::join_all(queries.iter().map(|(url, budget, filter)| async move {
+            let started = Instant::now();
+            let before = self.received(url).await;
+            let res = client
+                .fetch_events(ReqTarget::manual(vec![(
+                    url.as_str(),
+                    vec![filter.clone()],
+                )]))
+                .timeout(*budget)
+                .into_future()
+                .await;
+            let elapsed = started.elapsed();
+            // A failed read comes back as an empty success, so what
+            // happened shows only in the clock and the connection.
+            let connected = matches!(
+                client.relay(url.as_str()).await,
+                Ok(Some(relay)) if relay.status().is_connected()
+            );
+            let truncated = elapsed >= *budget;
+            Asked {
+                url: url.clone(),
+                elapsed,
+                truncated,
+                heard: connected && self.received(url).await > before,
+                reply: match (connected, truncated) {
+                    (false, _) => Reply::NotConnected,
+                    (true, true) => Reply::Late,
+                    (true, false) => Reply::Answered,
+                },
+                events: res.unwrap_or_default(),
+            }
+        }))
+        .await
+    }
+
+    /// Bytes received from a relay so far. If they grow, its connection is
+    /// alive, however slow the relay is.
+    async fn received(&self, url: &str) -> usize {
+        match self.client.relay(url).await {
+            Ok(Some(relay)) => relay.stats().bytes_received(),
+            _ => 0,
+        }
+    }
+
+    async fn any_connected(&self) -> bool {
+        let relays = self.client.relays().all().await;
+        relays.values().any(|r| r.status().is_connected())
     }
 
     /// The `pool.get(urls, filter, maxWait)` port (feeds.ts resolveEvent /
@@ -873,7 +957,6 @@ impl Pool {
     /// denials/blasters only; an unprofiled relay races normally.
     pub async fn get_from(&self, urls: &[String], filter: &Filter) -> BTreeSet<Event> {
         let mut queries = Vec::new();
-        let client = &self.client;
         for url in urls {
             // Same screen + read-scoped add as fetch_route (an un-added
             // url is rejected at REQ time). The session's own reads were
@@ -889,50 +972,86 @@ impl Pool {
             }
             let url = own.as_ref().unwrap_or(url);
             let budget = relay_latency::budget(url, PAGE_BUDGET, READ_BUDGET, CEILING_BUDGET);
-            let shard_url = url.clone();
-            let filter = filter.clone();
-            queries.push(async move {
-                let started = std::time::Instant::now();
-                let res = client
-                    .fetch_events(ReqTarget::manual(vec![(shard_url.as_str(), vec![filter])]))
-                    .timeout(budget)
-                    .into_future()
-                    .await;
-                (shard_url, budget, started.elapsed(), res)
-            });
+            queries.push((url.clone(), budget, filter.clone()));
         }
-        let results = futures_util::future::join_all(queries).await;
-        let mut merged: BTreeSet<Event> = BTreeSet::new();
-        for (url, budget, elapsed, res) in results {
-            // `truncated` = rode to the hard cap while (evidently) still
-            // delivering — TS's finish()-on-timer flag, read off the clock
-            // (nostr-sdk merges internally; the EOSE-quiet tail is not
-            // observable, so ms is time-to-complete, a slightly LOOSER
-            // measure than pool.ts's time-to-last-event).
-            let truncated = elapsed >= budget;
-            let events = res.unwrap_or_default();
-            // The latency profile measures DELIVERY (the raw count, the
-            // tombstone/expiry filtering below is not the relay's fault).
-            relay_latency::record(&url, elapsed.as_millis() as u64, truncated, events.len());
-            for ev in &events {
-                seen::record(&ev.pubkey, &[url.as_str()]);
-                // Per-event provenance (the phase-2 sidecar), same as
-                // fetch_route.
-                seen_event::record(&ev.id, url.as_str());
-                // Same hint feed as fetch_route (WS1).
-                hints::observe(ev, url.as_str());
-            }
-            merged.extend(consume_and_filter(events, url.as_str()));
-        }
-        merged
+        self.ask(queries).await
     }
 
     /// Dial every relay that isn't connected now, instead of when its
-    /// reconnect delay ends. For waking from sleep.
+    /// reconnect delay ends.
     pub async fn redial(&self) {
-        const SETTLE: Duration = Duration::from_millis(50);
+        self.dial(None).await;
+    }
+
+    /// Replace every connection, after sleep or a network change. A dead
+    /// one still says it's connected, sometimes for minutes, so they all
+    /// go (#147; D85 thought sleep always left them disconnected). Live
+    /// subscriptions are sent again, and bring what was missed.
+    pub async fn reconnect_all(&self) {
         let all = self.client.relays().all().await;
-        futures_util::future::join_all(all.into_values().map(|relay| async move {
+        let urls: Vec<String> = all.keys().map(|u| u.to_string()).collect();
+        self.replace(&urls).await;
+    }
+
+    /// Replace the connections to `urls`, which have all gone silent.
+    /// Skips those replaced less than [`REPLACE_EVERY`] ago. True once one
+    /// of them is connected, so asking again makes sense.
+    async fn recover(&self, urls: &[String]) -> bool {
+        let due: Vec<String> = {
+            let held = self.replaced.lock();
+            urls.iter()
+                .filter(|u| {
+                    held.get(&outbox::relay_key(u))
+                        .is_none_or(|at| at.elapsed() >= REPLACE_EVERY)
+                })
+                .cloned()
+                .collect()
+        };
+        if due.is_empty() {
+            return false;
+        }
+        self.replace(&due).await;
+        let deadline = Instant::now() + BACK_WAIT;
+        loop {
+            for url in &due {
+                if let Ok(Some(relay)) = self.client.relay(url.as_str()).await
+                    && relay.status().is_connected()
+                {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn replace(&self, urls: &[String]) {
+        let keys: HashSet<String> = urls.iter().map(|u| outbox::relay_key(u)).collect();
+        {
+            let mut held = self.replaced.lock();
+            held.retain(|_, at| at.elapsed() < REPLACE_EVERY);
+            held.extend(keys.iter().map(|k| (k.clone(), Instant::now())));
+        }
+        // The transport hangs up first: the SDK then ends what was waiting
+        // on the connection, instead of letting it run out its time.
+        crate::socks::hang_up(Some(urls));
+        tokio::time::sleep(SETTLE).await;
+        self.dial(Some(&keys)).await;
+    }
+
+    /// Dial relays now: those not connected, or all of `fresh`, which lose
+    /// the connection they have.
+    async fn dial(&self, fresh: Option<&HashSet<String>>) {
+        let all = self.client.relays().all().await;
+        let all = all.into_iter().filter(|(url, _)| {
+            fresh.is_none_or(|keys| keys.contains(&outbox::relay_key(&url.to_string())))
+        });
+        futures_util::future::join_all(all.map(|(_, relay)| async move {
+            if fresh.is_some() && relay.status().is_connected() {
+                relay.disconnect();
+            }
             // `connect` does nothing while the old connection task is still
             // ending, and leaves the relay Pending with no task at all. So
             // give the task time to end, and check that a new one started.
@@ -1205,26 +1324,21 @@ impl Pool {
             }
             (k, r, f)
         };
-        let new_targets: Vec<String> = {
-            let reg = self.writes.lock();
-            known
-                .iter()
-                .filter(|u| !reg.contains(*u))
-                .cloned()
-                .collect()
-        };
-        if !new_targets.is_empty() {
-            for url in &new_targets {
+        // Every time, not once per relay: one that left the pool and came
+        // back as a read relay has lost the write capability, and refused
+        // every post until a restart (#147). Connecting does nothing for
+        // one that's already connected.
+        for url in &known {
+            if self.writes.lock().insert(url.clone()) {
                 // Own write relays are user-chosen (NIP-65): dial direct.
                 crate::net_guard::allow_direct_url(url);
-                let _ = self
-                    .client
-                    .add_relay(url.clone())
-                    .capabilities(RelayCapabilities::WRITE)
-                    .await;
-                self.writes.lock().insert(url.clone());
             }
-            self.client.connect().await;
+            let _ = self
+                .client
+                .add_relay(url.clone())
+                .capabilities(RelayCapabilities::WRITE)
+                .and_connect()
+                .await;
         }
         for url in &routed_known {
             // Capability upsell only (add_relay merges): this socket
@@ -1251,31 +1365,29 @@ impl Pool {
             self.client.connect().await;
         }
         let short = &event.id.to_string()[..8];
-        let mut report = PublishReport::default();
-        match self.client.send_event(event).to(targets.clone()).await {
-            Ok(output) => {
-                for (url, status) in output.success {
-                    let u = url.to_string();
-                    if matches!(status, EventSendStatus::Ack(_)) {
-                        report.ok.push(u);
-                    } else {
-                        // `Sent` (no OK waited) never occurs under our
-                        // default wait-for-OK; if it ever does, treat it
-                        // as unaccepted.
-                        report.failed.push((u, "sent, no OK".into()));
-                    }
-                }
-                for (url, msg) in output.failed {
-                    report.failed.push((url.to_string(), clean_reason(&msg)));
+        let mut before = Vec::with_capacity(targets.len());
+        for url in &targets {
+            before.push(self.received(url).await);
+        }
+        let mut report = self.send_once(event, &targets).await;
+        // Not one relay said anything, yes or no: the connections are the
+        // likely problem. Replace them and send the same event once more.
+        // Relays know it by its id, so it can't post twice (#147).
+        if report.unheard() {
+            let mut dead = Vec::new();
+            for (url, before) in targets.iter().zip(before) {
+                if self.received(url).await <= before {
+                    dead.push(url.clone());
                 }
             }
-            // Top-level failure (no relay reported anything at all).
-            Err(e) => {
-                let reason = clean_reason(&e.to_string());
-                for t in &targets {
-                    report.failed.push((t.clone(), reason.clone()));
-                }
+            let back = self.recover(&dead).await;
+            crate::dlog!("publish: {}; reconnected: {back}", report.tally());
+            if back {
+                report = self.send_once(event, &targets).await;
+                crate::dlog!("publish again: {}", report.tally());
             }
+        } else if !report.accepted() {
+            crate::dlog!("publish: {}", report.tally());
         }
         for r in &report.ok {
             eprintln!("[core] publish {short}: ok {r}");
@@ -1315,6 +1427,68 @@ impl Pool {
         }
         report
     }
+
+    async fn send_once(&self, event: &Event, targets: &[String]) -> PublishReport {
+        let mut report = PublishReport::default();
+        match self.client.send_event(event).to(targets.to_vec()).await {
+            Ok(output) => {
+                for (url, status) in output.success {
+                    let u = url.to_string();
+                    if matches!(status, EventSendStatus::Ack(_)) {
+                        report.ok.push(u);
+                    } else {
+                        // `Sent` (no OK waited) never occurs under our
+                        // default wait-for-OK; if it ever does, treat it
+                        // as unaccepted.
+                        report.failed.push((u, "sent, no OK".into()));
+                    }
+                }
+                for (url, msg) in output.failed {
+                    report.failed.push((url.to_string(), clean_reason(&msg)));
+                }
+            }
+            // Top-level failure (no relay reported anything at all).
+            Err(e) => {
+                let reason = clean_reason(&e.to_string());
+                for t in targets {
+                    report.failed.push((t.clone(), reason.clone()));
+                }
+            }
+        }
+        report
+    }
+}
+
+/// What one relay did with a read.
+struct Asked {
+    url: String,
+    elapsed: Duration,
+    /// Ran out its time.
+    truncated: bool,
+    /// Sent something meanwhile, if only for another request.
+    heard: bool,
+    reply: Reply,
+    events: BTreeSet<Event>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    Answered,
+    /// Connected, but didn't finish in time.
+    Late,
+    NotConnected,
+}
+
+/// Counts for the log, never addresses.
+fn tally(asked: &[Asked]) -> String {
+    let count = |r| asked.iter().filter(|a| a.reply == r).count();
+    format!(
+        "{} asked, {} answered, {} late, {} not connected",
+        asked.len(),
+        count(Reply::Answered),
+        count(Reply::Late),
+        count(Reply::NotConnected)
+    )
 }
 
 /// What [`Pool::fetch_answered`] got.
@@ -1350,6 +1524,47 @@ impl PublishReport {
     pub fn accepted(&self) -> bool {
         !self.ok.is_empty()
     }
+
+    /// No relay said yes or no: they were silent or not connected.
+    fn unheard(&self) -> bool {
+        !self.accepted() && !self.failed.is_empty() && self.failed.iter().all(|(_, m)| silent(m))
+    }
+
+    /// Counts for the log, never addresses or a relay's own words.
+    fn tally(&self) -> String {
+        let quiet = self.failed.iter().filter(|(_, m)| silent(m)).count();
+        format!(
+            "{} accepted, {} refused, {quiet} silent or not connected",
+            self.ok.len(),
+            self.failed.len() - quiet
+        )
+    }
+
+    /// Remember how each relay did. If none accepted, the problem may well
+    /// be ours, so that counts against nobody (#147).
+    pub fn remember(&self) {
+        for url in &self.ok {
+            relay_latency::record_write_result(url, true);
+        }
+        if self.accepted() {
+            for (url, _) in &self.failed {
+                relay_latency::record_write_result(url, false);
+            }
+        }
+    }
+}
+
+/// The SDK's own reasons for getting no answer. Anything else is the
+/// relay's.
+fn silent(reason: &str) -> bool {
+    [
+        "timeout",
+        "relay not connected",
+        "relay is initialized but not ready",
+        "premature exit",
+        "can't send message to the transport dispatcher",
+    ]
+    .contains(&reason)
 }
 
 /// The publish gate (WS2, issue #4): the outgoing half of the chokepoint.

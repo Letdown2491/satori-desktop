@@ -1350,51 +1350,32 @@ impl Core {
         });
     }
 
-    /// Suspend watchdog (DESIGN.md §3.4): after sleep/hibernate every relay
-    /// socket is dead. A wall-clock jump far larger than the monotonic one
-    /// means the machine slept: force-retry every non-connected relay so
-    /// reads recover in seconds, not on the SDK's timer (≤55s ping + up to
-    /// 60s backoff). The old poke called client().connect() — a NO-OP for
-    /// Disconnected relays, which is exactly what every relay is after
-    /// sleep (the SDK's can_connect() accepts only Initialized /
-    /// Terminated / Sleeping; D85 audit, verified in nostr-relay-pool's
-    /// source). disconnect() lands Terminated — waking the SDK's sleeping
-    /// retry loop — and connect() dials immediately; healthy relays are
-    /// untouched, so a spurious fire (manual clock jump) costs nothing.
-    /// One probe per 30s for the process lifetime; skipped while logged
-    /// out. Call once, from main, on the Arc'd core.
-    pub fn spawn_suspend_watchdog(self: &Arc<Self>) {
+    /// Connection watchdog (DESIGN.md §3.4): after sleep, or when the
+    /// network changes, every connection is dead but can go on saying it's
+    /// connected for minutes. So replace them all, the signer's and the
+    /// wallet's too, and send queued posts now (#147). Changes that come
+    /// close together are one replacement. Looks every 5 s; skipped while
+    /// logged out. Call once, from main, on the Arc'd core.
+    pub fn spawn_connection_watchdog(self: &Arc<Self>) {
         let this = Arc::clone(self);
         self.rt.spawn(async move {
-            let mut last_wall = std::time::SystemTime::now();
-            let mut last_mono = std::time::Instant::now();
+            let mut watch = crate::online::Watch::new();
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                let wall = std::time::SystemTime::now();
-                let mono = std::time::Instant::now();
-                let wall_d = wall.duration_since(last_wall).unwrap_or_default();
-                let mono_d = mono.duration_since(last_mono);
-                last_wall = wall;
-                last_mono = mono;
-                // CLOCK_MONOTONIC freezes in sleep; the wall clock doesn't.
-                // 25s, not 90s (D85): the diff is per-probe-window, so a
-                // 60s lid-close used to slip every window entirely — and
-                // with the force-retry below, a spurious fire is free.
-                if wall_d.saturating_sub(mono_d) <= std::time::Duration::from_secs(25) {
+                tokio::time::sleep(crate::online::LOOK_EVERY).await;
+                let Some(why) = watch.look() else {
                     continue;
-                }
-                // The pool() getter would BUILD a pool while logged out —
-                // read the raw field and skip when there's nothing to poke.
+                };
+                // The pool() getter would BUILD a pool while logged out:
+                // read the raw field, and skip when there's none.
                 let Some(pool) = this.pool.lock().clone() else {
                     continue;
                 };
-                crate::dlog!(
-                    "watchdog: wall jumped {:?} vs monotonic {:?}, machine slept; reconnecting relays",
-                    wall_d, mono_d
-                );
-                pool.redial().await;
-                // (The NWC wallet needs no poke: its socket rides its own
-                // nostr-sdk client with the same auto-reconnect, D85.)
+                crate::dlog!("watchdog: {why}; replacing connections");
+                // Everything the transport carries: the signer and the
+                // wallet have their own clients, which dial again alone.
+                crate::socks::hang_up(None);
+                pool.reconnect_all().await;
+                crate::outbox_queue::hurry();
             }
         });
     }

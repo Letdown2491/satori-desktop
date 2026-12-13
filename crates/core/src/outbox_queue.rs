@@ -233,6 +233,18 @@ pub(crate) fn reschedule(event: &Event, at: u64) {
     }
 }
 
+/// The connection is back: every item is due now. Attempts unchanged.
+pub(crate) fn hurry() {
+    let now = now_secs();
+    let mut held = outbox().lock();
+    for p in held.map.values_mut() {
+        if p.next_try_at > now {
+            p.next_try_at = now;
+            FILE.dirty.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The oldest due item, if any (the drainer processes one at a time).
 pub(crate) fn next_due(now: u64) -> Option<Pending> {
     let held = outbox().lock();
