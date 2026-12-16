@@ -2,7 +2,7 @@
 //! video on a dark fade, never below it, so starting or stopping a video
 //! never changes the post's size.
 //!
-//! Play/Pause · time · progress · sound · save · open in browser · close
+//! Play/Pause · time · progress · sound · save · full screen · close
 //!
 //! They show on hover and while the video is paused or has ended, and hide
 //! while it plays and the pointer is elsewhere. A click on the bar seeks;
@@ -41,6 +41,10 @@ pub struct Hooks {
     pub save: Action,
     /// Close the player.
     pub close: Action,
+    /// Full screen, or back to the post: whether the player is full
+    /// screen now, and what the button does. None hides the button (a
+    /// full-screen video with no post to go back to).
+    pub screen: Option<(bool, Action)>,
 }
 
 /// Light text on the dark fade, in both themes.
@@ -267,7 +271,6 @@ pub fn controls(url: &str, video: &Video, box_w: f32, hooks: Hooks) -> AnyElemen
             .into_any_element()
     };
 
-    let browser = url.to_string();
     let (save, close) = (hooks.save.clone(), hooks.close.clone());
     div()
         .id(SharedString::from(format!("vc-{id}")))
@@ -312,16 +315,19 @@ pub fn controls(url: &str, video: &Video, box_w: f32, hooks: Hooks) -> AnyElemen
                 move |window, cx| save(window, cx),
             ))
         })
-        .child(button(
-            format!("vc-open-{id}"),
-            "Open in browser",
-            VideoGlyph::External,
-            move |_, cx| {
-                if crate::views::content::web_url(&browser) {
-                    cx.open_url(&browser);
-                }
-            },
-        ))
+        .when_some(hooks.screen, |d, (full, go)| {
+            let (name, glyph) = if full {
+                ("Exit full screen", VideoGlyph::Shrink)
+            } else {
+                ("Full screen", VideoGlyph::Expand)
+            };
+            d.child(button(
+                format!("vc-screen-{id}"),
+                name,
+                glyph,
+                move |window, cx| go(window, cx),
+            ))
+        })
         .child(button(
             format!("vc-close-{id}"),
             "Close video",

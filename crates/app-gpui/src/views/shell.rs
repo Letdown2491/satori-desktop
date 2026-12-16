@@ -496,7 +496,9 @@ pub struct Shell {
     lightbox_sharp: Option<String>,
     /// The video overlay (Phase 3) — full-screen player over any pane:
     /// the URL + its imeta mime (the inline gate rode the Nav).
-    video_overlay: Option<(String, Option<String>)>,
+    /// The full-screen video: its address, and whether it came from a
+    /// post's player (#99), so it can go back there still playing.
+    video_overlay: Option<(String, bool)>,
     /// The zap amount sheet (bolt hold / right-click) — a floating card
     /// over the pane, not a page: zapping never costs you your place.
     zap_overlay: Option<Entity<ZapSheet>>,
@@ -758,6 +760,7 @@ impl Shell {
             Nav::Pop => this.back(cx),
             Nav::SetTheme(dark) => this.set_theme(*dark, cx),
             Nav::SaveVideo(url) => this.save_video(url.clone(), cx),
+            Nav::FullScreenVideo(url) => this.full_screen_video(url.clone(), cx),
             Nav::OpenMediaMenu(url, video, at) => {
                 this.media_menu = Some(MediaMenu {
                     url: url.clone(),
@@ -2229,14 +2232,39 @@ impl Shell {
             }
             return;
         }
-        self.video_overlay = Some((url.clone(), mime.clone()));
+        self.video_overlay = Some((url.clone(), false));
         crate::video::open(url, mime, cx);
         cx.notify();
+    }
+
+    /// A post's playing video goes full screen (#99): the same player,
+    /// so it keeps its place and never reloads.
+    fn full_screen_video(&mut self, url: String, cx: &mut Context<Self>) {
+        if crate::video::active(&url).is_some() {
+            crate::video::set_full_screen(Some(url.clone()));
+            self.video_overlay = Some((url, true));
+            cx.notify();
+        }
+    }
+
+    /// Back to the post from full screen, still playing. A video that
+    /// didn't come from a post has nowhere to go back to, so it closes.
+    fn exit_full_screen(&mut self, cx: &mut Context<Self>) {
+        crate::video::set_full_screen(None);
+        match self.video_overlay.take() {
+            Some((_, true)) => cx.notify(),
+            Some(_) => {
+                crate::video::close(cx);
+                cx.notify();
+            }
+            None => {}
+        }
     }
 
     /// The video overlay closes: the player's pipeline tears down with it
     /// (video.rs close — deferred drop, off the UI thread).
     fn close_video(&mut self, cx: &mut Context<Self>) {
+        crate::video::set_full_screen(None);
         if self.video_overlay.take().is_some() {
             crate::video::close(cx);
             cx.notify();
@@ -2821,6 +2849,8 @@ impl Render for Shell {
                 if shell.video_overlay.is_some() {
                     if ev.keystroke.key == "escape" {
                         shell.close_video(cx);
+                    } else if ev.keystroke.key == "f" && !ev.keystroke.modifiers.modified() {
+                        shell.exit_full_screen(cx);
                     } else if !ev.keystroke.modifiers.modified() {
                         // #99: Space, m and the arrows run the player.
                         crate::video::key(&ev.keystroke.key, true);
@@ -2870,6 +2900,13 @@ impl Render for Shell {
                         && crate::video::key(&ev.keystroke.key, false)
                     {
                         window.refresh();
+                        return;
+                    }
+                    // f: the playing video, full screen.
+                    if ev.keystroke.key == "f"
+                        && let Some(url) = crate::video::playing_url()
+                    {
+                        shell.full_screen_video(url, cx);
                         return;
                     }
                     if ev.keystroke.key == "n" {
@@ -2976,8 +3013,8 @@ impl Render for Shell {
                     cx,
                 ))
             })
-            .when_some(self.video_overlay.clone(), |d, (url, _mime)| {
-                d.child(video_overlay(&url, window.viewport_size(), cx))
+            .when_some(self.video_overlay.clone(), |d, (url, from_post)| {
+                d.child(video_overlay(&url, from_post, window.viewport_size(), cx))
             })
             .when_some(self.zap_overlay.clone(), |d, sheet| {
                 d.child(card_overlay("zap", sheet, 420., None, cx))
@@ -3706,6 +3743,21 @@ impl Shell {
                     }
                 }),
             ))
+            .when(video, |d| {
+                let browser = menu.url.clone();
+                d.child(Self::me_row(
+                    "Open in browser",
+                    "media-menu-browser",
+                    theme::ink(),
+                    cx.listener(move |shell, _, _, cx| {
+                        shell.media_menu = None;
+                        if crate::views::content::web_url(&browser) {
+                            cx.open_url(&browser);
+                        }
+                        cx.notify();
+                    }),
+                ))
+            })
             .child(Self::me_row(
                 "Copy address",
                 "media-menu-copy",
@@ -4546,6 +4598,7 @@ fn lightbox_overlay(
 /// pipeline tears down via close_video).
 fn video_overlay(
     url: &str,
+    from_post: bool,
     viewport: gpui::Size<Pixels>,
     cx: &mut Context<Shell>,
 ) -> impl IntoElement {
@@ -4576,8 +4629,18 @@ fn video_overlay(
                     let u = save_url.clone();
                     save_shell.update(cx, |shell, cx| shell.save_video(u, cx));
                 }),
-                close: std::rc::Rc::new(move |_, cx| {
-                    shell.update(cx, |shell, cx| shell.close_video(cx));
+                close: {
+                    let shell = shell.clone();
+                    std::rc::Rc::new(move |_, cx| {
+                        shell.update(cx, |shell, cx| shell.close_video(cx));
+                    })
+                },
+                screen: from_post.then(|| {
+                    let action: crate::views::video_controls::Action =
+                        std::rc::Rc::new(move |_, cx| {
+                            shell.update(cx, |shell, cx| shell.exit_full_screen(cx));
+                        });
+                    (true, action)
                 }),
             };
             let toggle = v.clone();

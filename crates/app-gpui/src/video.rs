@@ -135,6 +135,29 @@ pub fn playing() -> Option<Video> {
     (!p.preview).then(|| p.video.clone())
 }
 
+/// The video shown full screen, if any (#99): its post draws a quiet box
+/// instead, so one player never paints in two places.
+static FULL: RwLock<Option<String>> = RwLock::new(None);
+
+/// Record which video is full screen (None when none is).
+pub fn set_full_screen(url: Option<String>) {
+    if let Ok(mut g) = FULL.write() {
+        *g = url;
+    }
+}
+
+/// Whether `url` is the video shown full screen.
+pub fn full_screen(url: &str) -> bool {
+    FULL.read().ok().is_some_and(|g| g.as_deref() == Some(url))
+}
+
+/// The playing video's address, unless it's a preview.
+pub fn playing_url() -> Option<String> {
+    let guard = ACTIVE.read().ok()?;
+    let p = guard.as_ref()?;
+    (!p.preview).then(|| p.url.clone())
+}
+
 /// A key for the playing video (#99): Space plays or pauses, "m"
 /// mutes, and with `skip`, the arrows step 5 seconds. True when used.
 pub fn key(key: &str, skip: bool) -> bool {

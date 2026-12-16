@@ -224,7 +224,7 @@ fn poll(b: &mut PathBuilder, g: &Grid) {
     }
 }
 
-// Video controls (#99): play, pause, sound, replay, save, open, close.
+// Video controls (#99): play, pause, sound, replay, save, full screen, close.
 fn play(b: &mut PathBuilder, g: &Grid) {
     b.move_to(g.p(8.0, 5.0));
     b.line_to(g.p(19.0, 12.0));
@@ -292,17 +292,32 @@ fn save(b: &mut PathBuilder, g: &Grid) {
     b.line_to(g.p(19.0, 20.0));
 }
 
-fn external(b: &mut PathBuilder, g: &Grid) {
-    b.move_to(g.p(19.0, 13.0));
-    b.line_to(g.p(19.0, 19.0));
-    b.line_to(g.p(5.0, 19.0));
-    b.line_to(g.p(5.0, 5.0));
-    b.line_to(g.p(11.0, 5.0));
-    b.move_to(g.p(14.0, 4.0));
-    b.line_to(g.p(20.0, 4.0));
-    b.line_to(g.p(20.0, 10.0));
-    b.move_to(g.p(20.0, 4.0));
-    b.line_to(g.p(11.0, 13.0));
+// Full screen: four corners pointing out.
+fn expand(b: &mut PathBuilder, g: &Grid) {
+    for (x, y, dx, dy) in [
+        (4.0, 4.0, 1.0, 1.0),
+        (20.0, 4.0, -1.0, 1.0),
+        (4.0, 20.0, 1.0, -1.0),
+        (20.0, 20.0, -1.0, -1.0),
+    ] {
+        b.move_to(g.p(x, y + 5.0 * dy));
+        b.line_to(g.p(x, y));
+        b.line_to(g.p(x + 5.0 * dx, y));
+    }
+}
+
+// Exit full screen: four corners pointing in.
+fn shrink(b: &mut PathBuilder, g: &Grid) {
+    for (x, y, dx, dy) in [
+        (9.0, 9.0, -1.0, -1.0),
+        (15.0, 9.0, 1.0, -1.0),
+        (9.0, 15.0, -1.0, 1.0),
+        (15.0, 15.0, 1.0, 1.0),
+    ] {
+        b.move_to(g.p(x, y + 5.0 * dy));
+        b.line_to(g.p(x, y));
+        b.line_to(g.p(x + 5.0 * dx, y));
+    }
 }
 
 fn cross(b: &mut PathBuilder, g: &Grid) {
@@ -321,7 +336,8 @@ pub enum VideoGlyph {
     SoundOff,
     Replay,
     Save,
-    External,
+    Expand,
+    Shrink,
     Close,
 }
 
@@ -334,7 +350,8 @@ pub fn video_icon(which: VideoGlyph, color: u32, size_px: f32) -> impl IntoEleme
         VideoGlyph::SoundOff => sound_off,
         VideoGlyph::Replay => replay,
         VideoGlyph::Save => save,
-        VideoGlyph::External => external,
+        VideoGlyph::Expand => expand,
+        VideoGlyph::Shrink => shrink,
         VideoGlyph::Close => cross,
     };
     icon(glyph, color, size_px)

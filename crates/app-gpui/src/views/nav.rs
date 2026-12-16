@@ -61,4 +61,6 @@ pub enum Nav {
     OpenMediaMenu(String, bool, gpui::Point<gpui::Pixels>),
     /// Save video (#128) from the player's own control (#99).
     SaveVideo(String),
+    /// The playing video, full screen (#99): the same player, moved.
+    FullScreenVideo(String),
 }

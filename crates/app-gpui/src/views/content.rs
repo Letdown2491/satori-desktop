@@ -1782,18 +1782,40 @@ fn video_tile<V: EventEmitter<Nav> + 'static>(
     // The inline player is live for this URL: the element paints the frame
     // (the crate aspect-fits inside the box it's given), and its controls
     // sit over the bottom of the box, all sealed against the tile's click.
+    if crate::video::active(url).is_some() && crate::video::full_screen(url) {
+        return sized(div().id(seg_id("video-full", url)))
+            .flex_none()
+            .rounded(px(theme::R_MEDIA))
+            .border_1()
+            .border_color(rgb(theme::hairline()))
+            .bg(rgb(0x000000))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(theme::T_SMALL))
+            .text_color(rgb(0xb8b2a6))
+            .child("Playing full screen")
+            .into_any_element();
+    }
     if let Some(v) = crate::video::active(url) {
         crate::video::learn_shape(url, v.aspect_ratio());
         // The controls sit over the bottom of the box (#99); a click on the
         // video itself plays or pauses it and never opens the thread.
         let hooks = {
-            let (handle, save_url) = (handle.clone(), url.to_string());
+            let (saver, save_url) = (handle.clone(), url.to_string());
             crate::views::video_controls::Hooks {
                 save: std::rc::Rc::new(move |_, cx| {
                     let u = save_url.clone();
-                    handle.update(cx, |_, cx| cx.emit(Nav::SaveVideo(u)));
+                    saver.update(cx, |_, cx| cx.emit(Nav::SaveVideo(u)));
                 }),
                 close: std::rc::Rc::new(|_, cx| crate::video::close(cx)),
+                screen: Some((false, {
+                    let (handle, u) = (handle.clone(), url.to_string());
+                    std::rc::Rc::new(move |_, cx| {
+                        let u = u.clone();
+                        handle.update(cx, |_, cx| cx.emit(Nav::FullScreenVideo(u)));
+                    })
+                })),
             }
         };
         let toggle = v.clone();

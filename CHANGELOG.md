@@ -16,7 +16,7 @@ Changed: a profile no longer says "You follow" under the name, since the Follow 
 
 Fixes: a quoted post that can't be found now says "Post not found." instead of showing "…" forever. Opening an `naddr` link, such as an Attestr link, now asks the relay the link names and the author's relays, so posts kept only there open.
 
-Proper video controls. Videos now have play and pause, the time, a bar you can click or drag to skip, sound on and off, save, open in browser and close, all over the bottom of the video, out of the way until you point at it. Clicking the video plays or pauses it, and Space and m work from the keyboard. The full-screen player fills the window and the arrows skip 5 seconds (#99).
+Proper video controls. Videos now have play and pause, the time, a bar you can click or drag to skip, sound on and off, save, full screen and close, all over the bottom of the video, out of the way until you point at it. Clicking the video plays or pauses it, and Space, m and f work from the keyboard. Full screen picks up right where the video was and goes back to the post still playing; there the arrows skip 5 seconds. Open in browser is in the video's right-click menu (#99).
 
 Pictures and videos in their real shape. They're no longer cropped or padded with bars, and they fit the column they're in, narrow or wide. Small pictures stay their own size. In feeds, a picture taller than a 3:4 portrait shows its top with a note saying how much is hidden; opening the post or the picture shows all of it. Videos keep one size from the moment they appear, and a tall video gets narrower instead of growing past the window. Photo carousels keep one size, so the arrows stay put (#98).
 
