@@ -548,6 +548,40 @@ pub fn release(owner: EntityId, cx: &mut gpui::App) {
     cx.global_mut::<Cache>().release(owner.as_u64());
 }
 
+/// Who posted each Blossom picture (#143, NIP-B7): filled where a note's
+/// pictures and a profile's avatar are worked out, read when one is
+/// fetched, so a dead server's picture is looked for on its author's other
+/// media servers. Keyed by address, so the lightbox and every other view
+/// showing the same picture heal it too. Bounded, oldest first.
+type AuthorBook = (
+    HashMap<String, nostr::prelude::PublicKey>,
+    std::collections::VecDeque<String>,
+);
+static AUTHORS: std::sync::OnceLock<parking_lot::Mutex<AuthorBook>> = std::sync::OnceLock::new();
+const AUTHORS_KEPT: usize = 8192;
+
+/// Note that `author` posted the picture at `url`. Only Blossom addresses
+/// are kept: no other address can be looked for elsewhere.
+pub fn remember_author(url: &str, author: nostr::prelude::PublicKey) {
+    if satori_core::media::blossom_target(url).is_none() {
+        return;
+    }
+    let mut guard = AUTHORS.get_or_init(Default::default).lock();
+    let (map, order) = &mut *guard;
+    if map.insert(url.to_string(), author).is_none() {
+        order.push_back(url.to_string());
+        while order.len() > AUTHORS_KEPT {
+            if let Some(old) = order.pop_front() {
+                map.remove(&old);
+            }
+        }
+    }
+}
+
+fn author_of(url: &str) -> Option<nostr::prelude::PublicKey> {
+    AUTHORS.get()?.lock().0.get(url).copied()
+}
+
 pub fn fetch(core: &Arc<Core>, url: String, view: EntityId, cx: &mut gpui::App) {
     if url.is_empty() {
         return;
@@ -679,7 +713,12 @@ pub fn fetch(core: &Arc<Core>, url: String, view: EntityId, cx: &mut gpui::App) 
             cx.spawn(async move |cx| {
                 let st = match kind {
                     Kind::Plain => {
-                        let rx = core2.fetch_image(url.clone());
+                        // A known author lets a dead Blossom picture heal
+                        // from their other media servers (#143).
+                        let rx = match author_of(&url) {
+                            Some(author) => core2.fetch_image_from(url.clone(), author),
+                            None => core2.fetch_image(url.clone()),
+                        };
                         let outcome = {
                             let mut rx = rx;
                             rx.recv().await
@@ -904,6 +943,19 @@ pub fn avatar(snap: &Snapshot, url: &str, name: &str, size_px: f32) -> AnyElemen
 
 #[cfg(test)]
 mod tests {
+
+    /// #143: only Blossom addresses are kept for healing, each under the
+    /// author who posted it.
+    #[test]
+    fn remembers_who_posted_a_blossom_picture() {
+        let who = nostr::prelude::Keys::generate().public_key();
+        let blossom = "https://cdn.example/1aa5cbda3bfa7ee875418062e5e8cf4078d573c480b7bab9cedb564a00307da1.jpg";
+        remember_author(blossom, who);
+        assert_eq!(author_of(blossom), Some(who));
+        remember_author("https://cdn.example/photo.jpg", who);
+        assert_eq!(author_of("https://cdn.example/photo.jpg"), None);
+    }
+
     use super::*;
 
     /// A Ready entry with an arbitrary decoded size — the SIZE is what the

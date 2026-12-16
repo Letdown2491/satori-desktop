@@ -225,6 +225,8 @@ impl ProfileView {
             if let Some(h) = &p.banner_blurhash {
                 painted.push(crate::poster::blurhash_key(h));
             }
+            media::remember_author(&p.picture, p.pubkey);
+            media::remember_author(&p.banner, p.pubkey);
             media::fetch(&self.core, p.picture.clone(), viewer, cx);
             media::fetch(&self.core, p.banner.clone(), viewer, cx);
             // NIP-92: the banner's blurhash placeholder decodes locally

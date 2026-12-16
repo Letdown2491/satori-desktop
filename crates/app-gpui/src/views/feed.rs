@@ -1571,6 +1571,7 @@ impl Feed {
         if url.is_empty() {
             return;
         }
+        media::remember_author(&url, profile.pubkey);
         media::fetch(&self.core, url, cx.entity_id(), cx);
     }
 
@@ -2315,6 +2316,7 @@ pub(crate) fn set_new_posts_hidden(hidden: bool) {
 fn card_media_urls(ev: &Event, profiles: &HashMap<PublicKey, Profile>) -> Vec<String> {
     fn one(note: &Event, profiles: &HashMap<PublicKey, Profile>, urls: &mut Vec<String>) {
         if let Some(p) = profiles.get(&note.pubkey) {
+            media::remember_author(&p.picture, p.pubkey);
             urls.push(p.picture.clone());
         }
         urls.extend(content::media_urls_cached(note).iter().cloned());

@@ -387,7 +387,11 @@ fn media_assets_with(parsed: Option<&article::ArticleData>, ev: &Event) -> Vec<M
 /// before the switch — painting already-fetched bytes breaks no new
 /// ground.
 pub fn media_urls(ev: &Event) -> Vec<String> {
-    media_urls_from(&media_assets(ev), ev)
+    let urls = media_urls_from(&media_assets(ev), ev);
+    for url in &urls {
+        crate::media::remember_author(url, ev.pubkey);
+    }
+    urls
 }
 
 /// The note's first link worth a PREVIEW CARD (D73): an http(s) URL that
