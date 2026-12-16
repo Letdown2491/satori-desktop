@@ -218,7 +218,21 @@ pub(crate) fn client() -> &'static reqwest::Client {
 /// and every transport-level failure are Transient; the other 4xx are
 /// verdicts (a 404 will not heal by Tuesday).
 async fn guarded_get(url: &str, range: Option<usize>) -> Result<reqwest::Response, MediaError> {
-    let mut req = http().get(url).timeout(ATTEMPT_BUDGET);
+    guarded_send(url, range, Some(ATTEMPT_BUDGET)).await
+}
+
+/// The guarded GET with a chosen overall budget. A saved video has none
+/// (#128): a big file on a slow link can take far longer than a picture's
+/// budget, and the client's idle read timeout still ends a stalled one.
+async fn guarded_send(
+    url: &str,
+    range: Option<usize>,
+    budget: Option<Duration>,
+) -> Result<reqwest::Response, MediaError> {
+    let mut req = http().get(url);
+    if let Some(budget) = budget {
+        req = req.timeout(budget);
+    }
     if let Some(cap) = range {
         // A ranged GET: a server that honors it replies 206 with a
         // within-cap content-length, so read_capped's declared-length
@@ -588,7 +602,7 @@ pub async fn download(
     if !is_safe_media_url(url) {
         return Download::Failed("Satori can't download from that address.".into());
     }
-    let res = match guarded_get(url, None).await {
+    let res = match guarded_send(url, None, None).await {
         Ok(r) => r,
         Err(MediaError::Transient) => {
             return Download::Failed(
@@ -603,9 +617,13 @@ pub async fn download(
     if total.is_some_and(|t| t > MAX_VIDEO_BYTES) {
         return Download::Failed("This video is too large to save.".into());
     }
+    // Into a partial file beside the destination, renamed over it only
+    // once it's whole and checked: a failed or stopped download never
+    // harms a file the person chose to replace.
+    let part = partial_path(&dest);
     let file = {
-        let dest = dest.clone();
-        tokio::task::spawn_blocking(move || std::fs::File::create(dest)).await
+        let part = part.clone();
+        tokio::task::spawn_blocking(move || std::fs::File::create(part)).await
     };
     let Ok(Ok(mut file)) = file else {
         return Download::Failed("Satori couldn't write the file there.".into());
@@ -662,10 +680,29 @@ pub async fn download(
             };
         }
     };
+    let outcome = if outcome == Download::Done {
+        let part = part.clone();
+        match tokio::task::spawn_blocking(move || std::fs::rename(part, dest)).await {
+            Ok(Ok(())) => Download::Done,
+            _ => Download::Failed("Satori couldn't write the file there.".into()),
+        }
+    } else {
+        outcome
+    };
     if outcome != Download::Done {
-        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(dest)).await;
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(part)).await;
     }
     outcome
+}
+
+/// The partial file a download writes before it's renamed into place:
+/// `.name.part` in the same folder, so the rename never crosses disks.
+fn partial_path(dest: &std::path::Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".into());
+    dest.with_file_name(format!(".{name}.part"))
 }
 
 /// The whole poster job (D32, D72's fourth rung): cache read-through, the
@@ -1764,6 +1801,15 @@ mod tests {
     }
 
     /// A save dialog's file name gets the picture's own type.
+    #[test]
+    fn a_download_writes_beside_its_destination() {
+        let p = super::partial_path(std::path::Path::new("/home/me/Videos/clip.mp4"));
+        assert_eq!(
+            p,
+            std::path::PathBuf::from("/home/me/Videos/.clip.mp4.part")
+        );
+    }
+
     #[test]
     fn a_picture_names_its_extension() {
         assert_eq!(picture_extension(&real_png(10, 10)), "png");

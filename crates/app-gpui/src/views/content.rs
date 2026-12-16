@@ -1826,6 +1826,14 @@ fn video_tile<V: EventEmitter<Nav> + 'static>(
             handle,
         )
         .group(crate::views::video_controls::group(url))
+        .on_mouse_move({
+            let u = url.to_string();
+            move |_, window, _| {
+                if crate::views::video_controls::stir(&u) {
+                    window.refresh();
+                }
+            }
+        })
         .flex_none()
         .relative()
         .overflow_hidden()

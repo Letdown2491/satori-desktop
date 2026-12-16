@@ -97,9 +97,8 @@ changed in each release, including the next one.
   Lightning addresses you can click to copy. The Network page lists who
   you follow and mute, and the Lists page shows your named lists
   (read-only).
-- **Video:** plays inside the app when you click, one at a time. Satori
-  may fetch the start of a video for its preview. Gif posts play when you
-  hover over them.
+- **Pictures:** shown in their real shape, never cropped, with very tall ones shortened in feeds. Click one for a full-window view that loads a sharper copy on big screens. Right-click any picture or video to save it. Pictures on a dead Blossom server are found on the poster's other servers (NIP-B7).
+- **Video:** plays inside the app when you click, one at a time, with controls over the video for the time, skipping, sound, full screen and saving. Space, m and f work from the keyboard. Satori may fetch the start of a video for its preview. Gif posts play when you hover over them.
 - **Relays:** choose your read and write relays (NIP-65). Satori finds
   other people's posts through their relays, and signs in (NIP-42) only
   to the relays in your list and your private relays.

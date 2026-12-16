@@ -4401,7 +4401,15 @@ fn save_name(url: &str, ext: &str) -> String {
     if clean.is_empty() {
         return format!("satori.{ext}");
     }
-    if clean.contains('.') {
+    // Keep the address's own extension only when it names a picture or
+    // video; anything else ("photo.php") gets the file's real one.
+    const MEDIA: [&str; 12] = [
+        "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "mp4", "webm", "mov", "m4v", "mkv",
+    ];
+    let known = clean
+        .rsplit_once('.')
+        .is_some_and(|(_, e)| MEDIA.contains(&e.to_ascii_lowercase().as_str()));
+    if known {
         clean.to_string()
     } else {
         format!("{clean}.{ext}")
@@ -4647,6 +4655,14 @@ fn video_overlay(
             div()
                 .id("vid-player")
                 .group(crate::views::video_controls::group(url))
+                .on_mouse_move({
+                    let u = url.to_string();
+                    move |_, window, _| {
+                        if crate::views::video_controls::stir(&u) {
+                            window.refresh();
+                        }
+                    }
+                })
                 .relative()
                 .w(px(w))
                 .h(px(h))
@@ -4782,6 +4798,14 @@ mod tests {
         assert_eq!(
             super::save_name("https://cdn.example/..%2F..", "jpg"),
             "2F.jpg"
+        );
+        assert_eq!(
+            super::save_name("https://cdn.example/photo.php?id=4", "jpg"),
+            "photo.php.jpg"
+        );
+        assert_eq!(
+            super::save_name("https://cdn.example/Clip.MP4", "mp4"),
+            "Clip.MP4"
         );
     }
 }

@@ -4,8 +4,9 @@
 //!
 //! Play/Pause · time · progress · sound · save · full screen · close
 //!
-//! They show on hover and while the video is paused or has ended, and hide
-//! while it plays and the pointer is elsewhere. A click on the bar seeks;
+//! They show while the video is paused or has ended, and while it plays
+//! they show when the pointer moves over it and fade two seconds after it
+//! stops (docs/design.md, Media). A click on the bar seeks;
 //! a drag moves the mark and seeks once, on release. A video of unknown
 //! length says it can't be seeked instead of showing a bar that does
 //! nothing. In a narrow box the time goes first, then save.
@@ -25,6 +26,32 @@ use parking_lot::Mutex;
 use crate::a11y::A11y;
 use crate::icons::{VideoGlyph, video_icon};
 use crate::theme;
+
+/// How long the controls stay up after the pointer last moved.
+const AWAKE_FOR: Duration = Duration::from_secs(2);
+
+/// When the pointer last moved over each playing video.
+fn stirred() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static STIRRED: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    STIRRED.get_or_init(Default::default)
+}
+
+/// The pointer moved over the video at `url`: its controls come up. True
+/// when they were down, so the caller redraws.
+pub fn stir(url: &str) -> bool {
+    let mut book = stirred().lock();
+    let was = book.get(url).is_some_and(|t| t.elapsed() < AWAKE_FOR);
+    book.retain(|_, t| t.elapsed() < AWAKE_FOR);
+    book.insert(url.to_string(), std::time::Instant::now());
+    !was
+}
+
+fn awake(url: &str) -> bool {
+    stirred()
+        .lock()
+        .get(url)
+        .is_some_and(|t| t.elapsed() < AWAKE_FOR)
+}
 
 /// The hover group a player carries, so its controls show on hover.
 pub fn group(url: &str) -> SharedString {
@@ -290,9 +317,15 @@ pub fn controls(url: &str, video: &Video, box_w: f32, hooks: Hooks) -> AnyElemen
             gpui::linear_color_stop(gpui::Hsla::from(rgb(0x000000)).opacity(0.75), 0.6),
         ))
         .text_color(rgb(ON_DARK))
-        // Hidden while playing unless the pointer is over the video.
+        // While playing: up only while the pointer is over the video and
+        // has moved in the last two seconds.
         .when(!always, |d| {
-            d.opacity(0.0).group_hover(group(url), |s| s.opacity(1.0))
+            let d = d.opacity(0.0);
+            if awake(url) || drag().lock().as_ref().is_some_and(|(u, _)| u == url) {
+                d.group_hover(group(url), |s| s.opacity(1.0))
+            } else {
+                d
+            }
         })
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(play)

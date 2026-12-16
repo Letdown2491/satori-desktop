@@ -175,7 +175,7 @@ If a reply was opened, it starts at the top of the screen with earlier posts abo
 ## Media
 
 - **Images:** rounded 12, never cropped to a fixed shape in the opened post. Feeds limit very tall images and say how much is hidden (#98).
-- **Video:** the play button, time and controls sit over the video, and fade after two seconds of playing. Both apps keep a video's size fixed while it loads (#113). Desktop moves its controls from under the video (#99).
+- **Video:** the play button, time and controls sit over the video, and fade after two seconds of playing. Both apps keep a video's size fixed while it loads (#113). Desktop moved its controls from under the video in 0.20 (#99): they show while the pointer moves over a playing video, and its full screen keeps the video playing where it was.
 - **Alt text:** an "ALT" badge on images that have it, which opens the description.
 
 ## Payment targets
