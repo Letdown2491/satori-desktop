@@ -6,6 +6,10 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## Unreleased
+
+Attestations. When someone vouches for a post or a person, or disputes one, Satori now shows it: who said it, what they said (valid, invalid, revoked or still checking), for how long it holds, and their reason, under the post they mean. Each one says it is the issuer's claim and that Satori hasn't checked it, with a chip saying whether you follow them or they're in your network. Profiles list what people say about that person, those in your network first. Attestations have their own feed type, and Settings, Content can hide them. Satori only reads attestations; it doesn't make them.
+
 ## 0.19.1 - 2026-12-12
 
 Satori recovers from lost connections by itself. Fetches and posts could get stuck until you restarted it. After sleep, or when you change networks or turn a VPN on or off, Satori now replaces its relay connections, and your signer's and wallet's too, and sends any waiting posts right away. If no relay answers a post or a refresh, it reconnects and tries again at once, and your post still goes out only once.

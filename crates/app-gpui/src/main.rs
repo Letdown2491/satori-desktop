@@ -164,12 +164,15 @@ impl Root {
                 kind,
                 author,
                 identifier,
+                relays,
             } => {
                 // naddr: resolve against relays first (newest wins, NIP-01
                 // addressable semantics), then open what came back — an
                 // article for 30023, the thread containing it for anything
                 // else that resolved.
-                let mut rx = self.core.event_by_address(kind, author, identifier);
+                let mut rx = self
+                    .core
+                    .event_by_address_hinted(kind, author, identifier, relays);
                 let shell2 = shell.clone();
                 cx.spawn(async move |_, cx| {
                     let Some(FeedEvent::One(Some(ev), _)) = rx.recv().await else {

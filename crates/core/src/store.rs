@@ -19,7 +19,7 @@ type NostrResult<T> = Result<T, DbError>;
 
 /// The content-kind catalog (content-prefs.ts:40-55): label + the kinds it
 /// groups. All default visible; prefs.json `content_hidden` hides.
-pub const CATALOG: [(&str, &[u16]); 14] = [
+pub const CATALOG: [(&str, &[u16]); 15] = [
     ("Notes", &[1]),
     ("Reposts", &[6]),
     ("Pictures", &[20]),
@@ -34,6 +34,7 @@ pub const CATALOG: [(&str, &[u16]); 14] = [
     ("Calendar", &[31922, 31923]),
     ("Highlights", &[9802]),
     ("Goals", &[9041]),
+    ("Attestations", &[31871]),
 ];
 
 /// The kinds currently visible (prefs.json `content_hidden: [kind]`).
@@ -56,7 +57,7 @@ pub fn visible_kinds() -> Vec<Kind> {
 
 /// The content kinds the following feed carries (content-prefs.ts catalog's
 /// default surface).
-pub const FEED_KINDS: [Kind; 17] = [
+pub const FEED_KINDS: [Kind; 18] = [
     Kind::TextNote,      // 1
     Kind::Repost,        // 6
     Kind::Custom(20),    // picture (NIP-68)
@@ -74,6 +75,7 @@ pub const FEED_KINDS: [Kind; 17] = [
     Kind::Custom(31923), // calendar time
     Kind::Custom(9802),  // highlight (NIP-84)
     Kind::Custom(9041),  // zap goal (NIP-75)
+    Kind::Custom(31871), // attestation (Attestr draft, read-only)
 ];
 
 /// The app's LMDB store (nostr-lmdb). `Clone` is a handle clone — the

@@ -4,6 +4,7 @@
 //! | module | NIP |
 //! |---|---|
 //! | `article` | 23 — long-form metadata |
+//! | `attestation` | Attestr draft — kind 31871 attestations (read-only) |
 //! | `comment` | 22 — generic comments (kind 1111) |
 //! | `imeta` | 68/71/92 — media metadata |
 //! | `poll` | 88 — poll options + tally |
@@ -21,6 +22,7 @@
 //! NIP-96 stays rejected; Blossom only (matches the web app).
 
 pub mod article;
+pub mod attestation;
 pub mod calendar;
 pub mod classified;
 pub mod comment;

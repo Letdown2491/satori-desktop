@@ -116,6 +116,41 @@ fn verified(b: &mut PathBuilder, g: &Grid) {
     b.line_to(g.p(7.5, 12.3));
 }
 
+// Attestations (#148): a shield, with the issuer's stated status inside
+// (a check, a cross, a dot for "not settled"). Outline only.
+fn shield(b: &mut PathBuilder, g: &Grid) {
+    b.move_to(g.p(12.0, 3.0));
+    b.line_to(g.p(19.0, 6.0));
+    b.line_to(g.p(19.0, 11.0));
+    b.curve_to(g.p(12.0, 21.0), g.p(18.5, 17.5));
+    b.curve_to(g.p(5.0, 11.0), g.p(5.5, 17.5));
+    b.line_to(g.p(5.0, 6.0));
+    b.close();
+}
+
+fn shield_check(b: &mut PathBuilder, g: &Grid) {
+    shield(b, g);
+    b.move_to(g.p(8.8, 12.0));
+    b.line_to(g.p(11.0, 14.2));
+    b.line_to(g.p(15.3, 9.6));
+}
+
+fn shield_cross(b: &mut PathBuilder, g: &Grid) {
+    shield(b, g);
+    b.move_to(g.p(9.5, 9.5));
+    b.line_to(g.p(14.5, 14.5));
+    b.move_to(g.p(14.5, 9.5));
+    b.line_to(g.p(9.5, 14.5));
+}
+
+fn shield_dot(b: &mut PathBuilder, g: &Grid) {
+    shield(b, g);
+    b.move_to(g.p(12.0, 8.5));
+    b.line_to(g.p(12.0, 12.5));
+    b.move_to(g.p(12.0, 15.0));
+    b.line_to(g.p(12.0, 15.6));
+}
+
 // The timeframe clock: a face + hands (feather clock) — the notifications
 // strip's window dropdown marks that its scope is TIME.
 fn clock(b: &mut PathBuilder, g: &Grid) {
@@ -264,6 +299,26 @@ pub fn chevron_icon(open: bool, color: u32) -> impl IntoElement {
 }
 
 /// The verified tick after a name (D149).
+/// The Attestations feed type's glyph (#148).
+pub fn shield_icon(color: u32) -> impl IntoElement {
+    icon(shield, color, 16.0)
+}
+
+/// An attestation's status glyph: check (valid), cross (invalid or
+/// revoked), dot (verifying or unknown).
+pub fn attestation_icon(
+    status: satori_core::nip::attestation::Status,
+    color: u32,
+) -> impl IntoElement {
+    use satori_core::nip::attestation::Status;
+    let glyph: Glyph = match status {
+        Status::Valid => shield_check,
+        Status::Invalid | Status::Revoked => shield_cross,
+        Status::Verifying | Status::Unknown => shield_dot,
+    };
+    icon(glyph, color, 18.0)
+}
+
 pub fn verified_icon(color: u32) -> impl IntoElement {
     icon(verified, color, 14.0)
 }

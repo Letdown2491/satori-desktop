@@ -36,16 +36,19 @@ pub(crate) enum FeedType {
     Photos,
     Videos,
     Polls,
+    /// Kind 31871 attestations (#148): what people vouch for or dispute.
+    Attestations,
 }
 
 impl FeedType {
     /// The type filter's order (Android's list, after All).
-    pub(crate) const TYPES: [FeedType; 5] = [
+    pub(crate) const TYPES: [FeedType; 6] = [
         FeedType::Notes,
         FeedType::Articles,
         FeedType::Photos,
         FeedType::Videos,
         FeedType::Polls,
+        FeedType::Attestations,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -55,6 +58,7 @@ impl FeedType {
             FeedType::Photos => "Photos",
             FeedType::Videos => "Videos",
             FeedType::Polls => "Polls",
+            FeedType::Attestations => "Attestations",
         }
     }
 
@@ -66,6 +70,7 @@ impl FeedType {
             FeedType::Photos => "photos",
             FeedType::Videos => "videos",
             FeedType::Polls => "polls",
+            FeedType::Attestations => "attestations",
         }
     }
 
@@ -83,6 +88,7 @@ impl FeedType {
             FeedType::Photos => &[20],
             FeedType::Videos => &[21, 22],
             FeedType::Polls => &[1068],
+            FeedType::Attestations => &[31871],
         };
         kinds.iter().map(|k| Kind::Custom(*k)).collect()
     }

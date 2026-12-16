@@ -36,6 +36,8 @@ pub enum UriTarget {
         kind: u16,
         author: PublicKey,
         identifier: String,
+        /// The naddr's relay hints, asked first.
+        relays: Vec<String>,
     },
 }
 
@@ -67,6 +69,7 @@ pub fn uri_target(raw: &str) -> Option<UriTarget> {
                 kind: c.coordinate.kind.as_u16(),
                 author: c.coordinate.public_key,
                 identifier: c.coordinate.identifier,
+                relays: c.relays.iter().map(|r| r.to_string()).collect(),
             },
         }),
         Err(_) => None,
@@ -320,6 +323,7 @@ mod tests {
                 kind,
                 author,
                 identifier,
+                ..
             }) => {
                 assert_eq!(kind, 30023);
                 assert_eq!(author, pk());

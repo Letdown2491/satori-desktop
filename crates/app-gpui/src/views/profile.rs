@@ -18,6 +18,7 @@ use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, FeedRx, Profile};
 
 use super::{content, feed::Feed, nav::Nav, states};
+use crate::a11y::A11y;
 use crate::{icons, media, theme};
 use satori_core::wot::Verdict;
 
@@ -102,6 +103,12 @@ pub struct ProfileView {
     /// The author's NIP-A3 payment targets (D93): one cold fetch at
     /// open, chips under the lightning pointer.
     pay_targets: Vec<satori_core::nip::payto::PaymentTarget>,
+    /// Attestations about this person (#148), newest first, asked once
+    /// with the first page of notes; and whether the ones from outside
+    /// the network are shown.
+    attestations: Vec<Event>,
+    attestations_asked: bool,
+    attestations_outside_open: bool,
 }
 
 impl EventEmitter<Nav> for ProfileView {}
@@ -144,6 +151,9 @@ impl ProfileView {
             photo_cache: vec![],
             video_cache: vec![],
             pay_targets: Vec::new(),
+            attestations: Vec::new(),
+            attestations_asked: false,
+            attestations_outside_open: false,
             core,
         };
         // The header's NIP-A3 chips (D93): one cold fetch at open.
@@ -332,6 +342,13 @@ impl ProfileView {
                 self.status.clear();
                 self.error = None;
                 self.want_names(&self.notes, cx);
+                // Attestations about them (#148): once, naming the notes
+                // this page shows (a key-change post is usually recent).
+                if !self.attestations_asked {
+                    self.attestations_asked = true;
+                    let ids = self.notes.iter().map(|n| n.id).collect();
+                    self.pump(self.core.attestations_about(self.who, ids), cx);
+                }
             }
             // The strips' next page (endless scroll): dedupe by id — the
             // store page may hand back rows the page boundary already
@@ -364,6 +381,12 @@ impl ProfileView {
                 // §4.3: transient — Retry re-asks the profile + strips.
                 self.error = Some(states::PaneError::transient("The profile", &e));
             }
+            FeedEvent::Attestations(found, profiles) => {
+                for p in profiles {
+                    self.profiles.insert(p.pubkey, p);
+                }
+                self.attestations = found;
+            }
             FeedEvent::Profiles(profiles) => {
                 // The mention pump's landings (want_names): merge; the
                 // trailing notify repaints the bodies.
@@ -375,6 +398,192 @@ impl ProfileView {
         }
         self.list.reset(self.row_count());
         cx.notify();
+    }
+
+    /// The attestations panel (#148): what people say about this person,
+    /// those in your network first. The rest (outside it, or not yet
+    /// known: unknown never reads as outside) fold behind a Show row. Nothing at all renders when no one has said anything.
+    fn attestation_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use satori_core::nip::attestation::{self, Status};
+        const NETWORK_ROWS: usize = 3;
+        const OUTSIDE_ROWS: usize = 5;
+        if self.attestations.is_empty() {
+            return None;
+        }
+        let in_network = |pk: &PublicKey| {
+            matches!(
+                satori_core::wot::verdict(pk),
+                Verdict::SelfUser | Verdict::Follow | Verdict::Trusted
+            )
+        };
+        let (network, outside): (Vec<&Event>, Vec<&Event>) = self
+            .attestations
+            .iter()
+            .partition(|ev| in_network(&ev.pubkey));
+        let name = self
+            .profile
+            .as_ref()
+            .map(|p| p.display())
+            .unwrap_or_else(|| "this person".to_string());
+        let all_valid = network
+            .iter()
+            .all(|ev| attestation::parse(ev).is_some_and(|a| a.status == Status::Valid));
+        let title = match network.len() {
+            0 => format!("Attestations about {name}"),
+            1 if all_valid => format!("1 person in your network vouches for {name}"),
+            n if all_valid => format!("{n} people in your network vouch for {name}"),
+            1 => format!("1 attestation about {name} from your network"),
+            n => format!("{n} attestations about {name} from your network"),
+        };
+        let row = |ev: &Event| -> Option<AnyElement> {
+            let a = attestation::parse(ev)?;
+            let id = ev.id;
+            let who = super::content::display_name(self.profiles.get(&ev.pubkey), &ev.pubkey);
+            let note = satori_core::manager::plain_snippet(&a.note, 160);
+            Some(
+                div()
+                    .id(SharedString::from(format!("att-row-{id}")))
+                    .cursor_pointer()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::hairline()))
+                    .hover(|s| s.bg(rgb(theme::washi())))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Nav::OpenThread(id))))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(theme::T_UI))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ink()))
+                                    .child(who),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(super::cards::status_color(a.status)))
+                                    .child(a.status.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::muted()))
+                                    .child(crate::timefmt::stamp_text(ev.created_at.as_secs())),
+                            )
+                            .children(
+                                super::cards::trust_label(&ev.pubkey)
+                                    .filter(|l| *l != "You")
+                                    .map(super::cards::trust_chip),
+                            ),
+                    )
+                    .when(!note.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(theme::T_UI))
+                                .text_color(rgb(theme::ink()))
+                                .child(note),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        };
+        let mut panel = div()
+            .w_full()
+            .mt_2()
+            .rounded(px(theme::R_INPUT))
+            .border_1()
+            .border_color(rgb(theme::hairline()))
+            .bg(rgb(theme::panel()))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icons::shield_icon(theme::muted()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(theme::T_UI))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ink()))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::T_SMALL))
+                                    .text_color(rgb(theme::muted()))
+                                    .child("Their claims. Satori hasn't checked them."),
+                            ),
+                    ),
+            )
+            .children(network.iter().take(NETWORK_ROWS).filter_map(|ev| row(ev)));
+        if network.len() > NETWORK_ROWS {
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(rgb(theme::hairline()))
+                    .text_size(px(theme::T_SMALL))
+                    .text_color(rgb(theme::muted()))
+                    .child(format!(
+                        "and {} more from your network",
+                        network.len() - NETWORK_ROWS
+                    )),
+            );
+        }
+        if !outside.is_empty() {
+            let open = self.attestations_outside_open;
+            if open {
+                panel = panel.children(outside.iter().take(OUTSIDE_ROWS).filter_map(|ev| row(ev)));
+            }
+            let label = match (open, outside.len()) {
+                (true, _) => "Hide the ones from others".to_string(),
+                (false, 1) => "1 more from someone else".to_string(),
+                (false, n) => format!("{n} more from others"),
+            };
+            panel = panel.child(
+                div()
+                    .id("att-outside")
+                    .a11y_button(if open { "Hide" } else { "Show" }.to_string())
+                    .cursor_pointer()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::hairline()))
+                    .flex()
+                    .justify_between()
+                    .text_size(px(theme::T_SMALL))
+                    .text_color(rgb(theme::muted()))
+                    .hover(|s| s.text_color(rgb(theme::ink())))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.attestations_outside_open = !this.attestations_outside_open;
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .child(div().text_color(rgb(theme::vermilion())).child(if open {
+                        "Hide"
+                    } else {
+                        "Show"
+                    })),
+            );
+        }
+        Some(panel.into_any_element())
     }
 
     // --- the strips' projections (Phase 2 §4.3) -------------------------------
@@ -699,6 +908,7 @@ impl Render for ProfileView {
                 }
             })
             .flatten();
+        let attest_panel = self.attestation_panel(cx);
         let ctx = content::Body {
             media: &media,
             quotes: &quotes,
@@ -1073,7 +1283,8 @@ impl Render for ProfileView {
                             })
                             .when(!about.is_empty(), |d| {
                                 d.child(about_flow(&about, &ctx, &handle))
-                            }),
+                            })
+                            .when_some(attest_panel, |d, panel| d.child(panel)),
                     ),
             )
             .child(

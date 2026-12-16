@@ -983,6 +983,14 @@ impl Core {
                 e.author,
             ),
             Ok(Nip19::EventId(id)) => self.event_by_id(id, Vec::new(), None),
+            // An naddr (an attestation's addressable target): the newest
+            // version at the coordinate.
+            Ok(Nip19::Coordinate(c)) => self.event_by_address_hinted(
+                u16::from(c.coordinate.kind),
+                c.coordinate.public_key,
+                c.coordinate.identifier,
+                c.relays.iter().map(|r| r.to_string()).collect(),
+            ),
             _ => {
                 let (tx, rx) = mpsc::unbounded_channel();
                 let _ = tx.send(FeedEvent::One(None, None));
@@ -1292,12 +1300,17 @@ impl Core {
 
     /// The newest version of an addressable event: the store, then the
     /// relays. Expired and deleted ones don't count, in the store either.
+    /// The relays are `resolve_event`'s: the naddr's hints, the author's
+    /// declared write relays and the ones we've seen them on, then the
+    /// pool's own set. Before, only the pool's set was asked, so an
+    /// address kept on its author's relays alone never resolved.
     pub(super) async fn resolve_address(
         &self,
         active: &Active,
         kind: u16,
         author: PublicKey,
         d: &str,
+        hints: Vec<String>,
     ) -> Option<Event> {
         let stored = active
             .pool
@@ -1315,7 +1328,26 @@ impl Core {
             .kind(Kind::from_u16(kind))
             .identifier(d)
             .limit(1);
-        let fetched = active.pool.get(filter).await.unwrap_or_default();
+        let mut primary = hints;
+        let lists = active.pool.relay_lists(&[author]).await;
+        if let Some(list) = lists.get(&author.to_string()) {
+            primary.extend(list.write.iter().cloned());
+        }
+        primary.extend(seen::for_pubkey(&author));
+        primary.retain(|u| !relay_latency::is_read_dead(u));
+        primary.sort();
+        primary.dedup();
+        let mut fetched: Vec<Event> = if primary.is_empty() {
+            Vec::new()
+        } else {
+            active
+                .pool
+                .get_from(&primary, &filter)
+                .await
+                .into_iter()
+                .collect()
+        };
+        fetched.extend(active.pool.get(filter).await.unwrap_or_default());
         // Relays can answer with several versions, and the set is ordered
         // by id, not date (#104). Only events at this address count.
         crate::edits::newest_at(fetched, kind, &author, d)
@@ -1328,11 +1360,23 @@ impl Core {
         author: PublicKey,
         identifier: String,
     ) -> FeedRx {
+        self.event_by_address_hinted(kind, author, identifier, Vec::new())
+    }
+
+    /// `event_by_address` with an naddr's relay hints asked first (an
+    /// Attestr link names the relay that keeps the attestation).
+    pub fn event_by_address_hinted(
+        self: &Arc<Self>,
+        kind: u16,
+        author: PublicKey,
+        identifier: String,
+        hints: Vec<String>,
+    ) -> FeedRx {
         let this = Arc::clone(self);
         self.feed_task(move |active| {
             Box::pin(async move {
                 let ev = this
-                    .resolve_address(active, kind, author, &identifier)
+                    .resolve_address(active, kind, author, &identifier, hints)
                     .await;
                 // (no explicit save: the SDK persists what it receives)
                 let profile = match &ev {

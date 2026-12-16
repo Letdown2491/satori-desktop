@@ -210,6 +210,9 @@ pub enum FeedEvent {
     },
     /// One event by id (repost target resolution), + author profile.
     One(Option<Event>, Option<Profile>),
+    /// Attestations about one person (`Core::attestations_about`): the
+    /// newest version of each, newest first, and the issuers' profiles.
+    Attestations(Vec<Event>, Vec<Profile>),
     /// A focused reply's ancestor chain (the thread pane's context above
     /// the focus), root first; re-sent as each hop resolves. `true` =
     /// the walk stopped at an unreachable parent (deleted, or no relay

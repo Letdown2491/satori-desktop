@@ -4,6 +4,8 @@ use super::*;
 
 /// Notes a search shows.
 const FIND_NOTES: usize = 30;
+/// How many of a profile's notes one attestation ask names (#148).
+const ATTESTED_NOTES_CAP: usize = 50;
 /// People a search shows.
 const FIND_PEOPLE: usize = 20;
 /// How long a search waits to learn which search relays can search.
@@ -535,6 +537,47 @@ impl Core {
                 notes.truncate(PAGE);
                 let profiles = Self::profiles_for(active, &notes).await;
                 Ok(FeedEvent::Older(FeedPage { notes, profiles }, has_more))
+            })
+        })
+    }
+
+    /// Attestations about `who` (kind 31871, #148): person attestations
+    /// naming them and attestations of `notes`, their notes the profile
+    /// already shows. Asked of the relays the profile page already uses,
+    /// never a provider, so it tells no one more than opening the
+    /// profile does. Store hits come back with what the relays add.
+    pub fn attestations_about(self: &Arc<Self>, who: PublicKey, notes: Vec<EventId>) -> FeedRx {
+        use crate::nip::attestation;
+        self.feed_task(move |active| {
+            Box::pin(async move {
+                let kind = Kind::Custom(attestation::KIND);
+                let limit = crate::outbox::QUERY_LIMIT;
+                let mut filters = vec![Filter::new().kind(kind).pubkey(who).limit(limit)];
+                // A bounded ask: the notes a profile page has loaded.
+                let notes: Vec<EventId> = notes.into_iter().take(ATTESTED_NOTES_CAP).collect();
+                if !notes.is_empty() {
+                    filters.push(Filter::new().kind(kind).events(notes.clone()).limit(limit));
+                }
+                let mut found: Vec<Event> = Vec::new();
+                for filter in filters {
+                    if let Ok(saved) = active.pool.store.events(filter.clone()).await {
+                        found.extend(saved);
+                    }
+                    if let Ok(fetched) = active.pool.get(filter).await {
+                        found.extend(fetched);
+                    }
+                }
+                let wanted: std::collections::HashSet<EventId> = notes.into_iter().collect();
+                found.retain(|ev| {
+                    !crate::nip40::is_expired(ev)
+                        && !crate::deletions::is_deleted(ev)
+                        && crate::filter::judge(ev).is_none()
+                        && attestation::is_about(ev, &who, &wanted)
+                });
+                found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+                let found = attestation::newest(found);
+                let profiles = Self::profiles_for(active, &found).await;
+                Ok(FeedEvent::Attestations(found, profiles))
             })
         })
     }

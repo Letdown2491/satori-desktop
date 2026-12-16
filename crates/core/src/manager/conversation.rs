@@ -481,7 +481,8 @@ impl Core {
                         this.resolve_event(&active, id, hints, author).await
                     }
                     Some(Ref::Address { kind, author, d }) => {
-                        this.resolve_address(&active, kind, author, &d).await
+                        this.resolve_address(&active, kind, author, &d, Vec::new())
+                            .await
                     }
                     // A page on the web, or the root.
                     Some(Ref::Url(_)) | None => return,

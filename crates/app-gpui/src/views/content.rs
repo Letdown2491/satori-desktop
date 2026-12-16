@@ -549,6 +549,15 @@ pub(crate) fn youtube_thumb(url: &str) -> Option<String> {
 /// Standalone note/nevent references in reading order (quote embed
 /// candidates; note_card.rs takes the first 3).
 pub fn note_refs(ev: &Event) -> Vec<String> {
+    // An attestation's target is its one embed (#148): the card draws it,
+    // and the shared quote resolver fetches it like any quote.
+    if u16::from(ev.kind) == satori_core::nip::attestation::KIND {
+        return satori_core::nip::attestation::parse(ev)
+            .and_then(|a| a.target)
+            .and_then(|t| t.bech32())
+            .into_iter()
+            .collect();
+    }
     ev.content
         .split('\n')
         .filter_map(standalone_ref)
@@ -2547,7 +2556,7 @@ fn carousel<V: EventEmitter<Nav> + 'static>(
 
 /// Compact embed card for quotes: left rule, name + time + clamped text
 /// (embed_card; the GTK thumbnail is skipped — the text carries it in P2).
-fn embed_card<V: EventEmitter<Nav> + 'static>(
+pub(crate) fn embed_card<V: EventEmitter<Nav> + 'static>(
     bech: &str,
     e: &Embed,
     handle: Entity<V>,

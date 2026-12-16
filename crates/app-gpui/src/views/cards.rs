@@ -16,7 +16,9 @@ use gpui::{
     ClipboardItem, Div, Entity, FontWeight, SharedString, div, prelude::*, px, relative, rgb,
 };
 use nostr::prelude::*;
-use satori_core::nip::{calendar, classified, fields, goal, highlight, podcast, poll, repo, wiki};
+use satori_core::nip::{
+    attestation, calendar, classified, fields, goal, highlight, podcast, poll, repo, wiki,
+};
 
 use super::content::{self, Body};
 use super::feed::Feed;
@@ -75,6 +77,7 @@ pub fn is_feed_kind(kind: Kind) -> bool {
             | 31923
             | 9802
             | 9041
+            | 31871
     )
 }
 
@@ -107,6 +110,7 @@ pub fn row_body(ev: &Event, ctx: &Body, feed: &Entity<Feed>, st: &CardState) -> 
         31922 | 31923 => calendar_card(ev, ctx, feed, st),
         9802 => highlight_card(ev, ctx, feed, st),
         9041 => goal_card(ev, ctx, feed, st),
+        31871 => attestation_card(ev, ctx, feed),
         _ => {
             // Unknown-but-advertised (NIP-31): an `alt` tag describes the
             // event in its author's words — render that, muted, no
@@ -1005,6 +1009,148 @@ fn highlight_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>, _st: &CardState) 
             }
         }
         _ => {}
+    }
+    card
+}
+
+// --- attestation (kind 31871, #148) ------------------------------------------
+
+/// What the trust graph says about a person, as a chip's words: the
+/// shared verdict vocabulary (wot.rs). Unknown says nothing: the graph
+/// declining to answer is not a judgment.
+pub(crate) fn trust_label(pk: &PublicKey) -> Option<&'static str> {
+    use satori_core::wot::Verdict;
+    match satori_core::wot::verdict(pk) {
+        Verdict::SelfUser => Some("You"),
+        Verdict::Follow => Some("You follow"),
+        Verdict::Trusted => Some("In your network"),
+        Verdict::NotInNetwork => Some("Not in your network"),
+        Verdict::Unknown => None,
+    }
+}
+
+/// The status's color: a claim of validity in the ok green, a claim
+/// against in the error red, the rest quiet. The words carry the status
+/// too, never the color alone.
+pub(crate) fn status_color(status: attestation::Status) -> u32 {
+    match status {
+        attestation::Status::Valid => theme::ok(),
+        attestation::Status::Invalid => theme::err(),
+        attestation::Status::Verifying => theme::warn(),
+        attestation::Status::Revoked | attestation::Status::Unknown => theme::muted(),
+    }
+}
+
+/// "Valid 14 Dec 2026 to 14 Jun 2027", or one end alone.
+pub(crate) fn validity_text(a: &attestation::Attestation) -> Option<String> {
+    let day = crate::timefmt::day;
+    match (a.valid_from, a.valid_to) {
+        (Some(f), Some(t)) => Some(format!("Valid {} to {}", day(f), day(t))),
+        (Some(f), None) => Some(format!("Valid from {}", day(f))),
+        (None, Some(t)) => Some(format!("Valid until {}", day(t))),
+        (None, None) => None,
+    }
+}
+
+/// A pill naming the issuer's place in the trust graph.
+pub(crate) fn trust_chip(text: &str) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(theme::hairline()))
+        .bg(rgb(theme::washi()))
+        .text_size(px(theme::T_SMALL))
+        .text_color(rgb(theme::muted()))
+        .child(text.to_string())
+}
+
+/// An attestation: the issuer's stated status, whose claim it is and where
+/// they sit in your network, the validity window, what was attested (a
+/// quote embed through the shared resolver, or the person), and the
+/// issuer's explanation. Satori checks nothing: the card says so.
+fn attestation_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
+    let Some(a) = attestation::parse(ev) else {
+        return generic_card(ev);
+    };
+    let color = status_color(a.status);
+    let mut card = div().w_full().flex().flex_col().gap_2().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(crate::icons::attestation_icon(a.status, color))
+            .child(
+                div()
+                    .text_size(px(theme::T_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(color))
+                    .child(format!("Attestation: {}", a.status.label())),
+            ),
+    );
+    let issuer = ev.pubkey;
+    let claim = if satori_core::wot::verdict(&issuer) == satori_core::wot::Verdict::SelfUser {
+        "Your claim. Satori hasn't checked it.".to_string()
+    } else {
+        match ctx.profiles.get(&issuer) {
+            Some(p) => format!("{}'s claim. Satori hasn't checked it.", p.display()),
+            None => "Their claim. Satori hasn't checked it.".to_string(),
+        }
+    };
+    card = card.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(theme::T_SMALL))
+                    .text_color(rgb(theme::muted()))
+                    .child(claim),
+            )
+            .children(trust_label(&issuer).filter(|l| *l != "You").map(trust_chip)),
+    );
+    if let Some(window) = validity_text(&a) {
+        card = card.child(meta_line(window));
+    }
+    match &a.target {
+        Some(attestation::Target::Person(pk)) => {
+            let pk = *pk;
+            let name = super::content::display_name(ctx.profiles.get(&pk), &pk);
+            let feed = feed.downgrade();
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("att-person-{}", ev.id)))
+                    .cursor_pointer()
+                    .pl_3()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(rgb(theme::hairline()))
+                    .hover(|s| s.border_color(rgb(theme::vermilion())))
+                    .text_size(px(theme::T_UI))
+                    .text_color(rgb(theme::ink()))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = feed.update(cx, |_, cx| cx.emit(Nav::OpenProfile(pk)));
+                    })
+                    .child(format!("About {name}")),
+            );
+        }
+        Some(target) => {
+            if let Some(bech) = target.bech32() {
+                card = card.child(match ctx.quotes.get(&bech) {
+                    Some(Some(e)) => super::content::embed_card(&bech, e, feed.clone()),
+                    _ => meta_line("…").into_any_element(),
+                });
+            }
+        }
+        None => card = card.child(meta_line("Names no post or person.")),
+    }
+    if !a.note.is_empty() {
+        card = card.child(content::word_flow(&a.note, &[], ctx, feed));
     }
     card
 }

@@ -197,6 +197,18 @@ pub fn ensure(secs: u64, cx: &mut gpui::App) {
 
 /// The absolute form — local time, ISO-ish, the mode a timestamp reader
 /// actually wants when a note is weeks old.
+/// A calendar day in local time ("14 Dec 2026"), for dates that are
+/// not timestamps of a post (an attestation's validity window).
+pub(crate) fn day(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%-d %b %Y")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn date(secs: u64) -> String {
     chrono::DateTime::from_timestamp(secs as i64, 0)
         .map(|d| {

@@ -100,10 +100,13 @@ impl SearchView {
                 kind,
                 author,
                 identifier,
+                relays,
             } => {
                 let generation = self.generation;
                 self.status = "Opening…".into();
-                let mut rx = self.core.event_by_address(kind, author, identifier);
+                let mut rx = self
+                    .core
+                    .event_by_address_hinted(kind, author, identifier, relays);
                 cx.spawn(async move |this, cx| {
                     if let Some(FeedEvent::One(Some(ev), _)) = rx.recv().await {
                         let _ = this.update(cx, |this, cx| {
