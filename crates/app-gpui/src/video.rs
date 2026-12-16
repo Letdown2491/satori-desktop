@@ -127,6 +127,45 @@ pub fn active(url: &str) -> Option<Video> {
     (p.url == url).then(|| p.video.clone())
 }
 
+/// The playing video's handle, whatever its url, unless it's the GIF
+/// picker's preview: the one the keyboard controls (#99).
+pub fn playing() -> Option<Video> {
+    let guard = ACTIVE.read().ok()?;
+    let p = guard.as_ref()?;
+    (!p.preview).then(|| p.video.clone())
+}
+
+/// A key for the playing video (#99): Space plays or pauses, "m"
+/// mutes, and with `skip`, the arrows step 5 seconds. True when used.
+pub fn key(key: &str, skip: bool) -> bool {
+    let Some(v) = playing() else {
+        return false;
+    };
+    match key {
+        "space" => {
+            if v.eos() {
+                let _ = v.seek(std::time::Duration::ZERO, false);
+                v.set_paused(false);
+            } else {
+                v.set_paused(!v.paused());
+            }
+        }
+        "m" => v.set_muted(!v.muted()),
+        "left" | "right" if skip && !v.duration().is_zero() => {
+            let step = std::time::Duration::from_secs(5);
+            let at = v.position();
+            let to = if key == "left" {
+                at.saturating_sub(step)
+            } else {
+                (at + step).min(v.duration())
+            };
+            let _ = v.seek(to, false);
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Can this video play inline (Phase 3 §5)? Video by extension or imeta
 /// mime, never a YouTube watch/shorts page (GStreamer can't stream those —
 /// they stay browser links), never under strict Tor (the facade rule),
@@ -323,20 +362,6 @@ fn open_inner(url: String, mime: Option<String>, preview: bool, cx: &mut gpui::A
         cx.update(|cx| cx.set_global(Signal));
     })
     .detach();
-}
-
-/// Play/pause the active player (the control row's toggle). Interior
-/// mutability — the handle's methods take &self.
-pub fn toggle(cx: &mut gpui::App) {
-    let Some(video) = ACTIVE
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|p| p.video.clone()))
-    else {
-        return;
-    };
-    video.set_paused(!video.paused());
-    cx.set_global(Signal);
 }
 
 /// Stop and drop the active player (the ✕ control, Esc in the overlay).

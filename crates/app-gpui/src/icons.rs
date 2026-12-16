@@ -224,6 +224,122 @@ fn poll(b: &mut PathBuilder, g: &Grid) {
     }
 }
 
+// Video controls (#99): play, pause, sound, replay, save, open, close.
+fn play(b: &mut PathBuilder, g: &Grid) {
+    b.move_to(g.p(8.0, 5.0));
+    b.line_to(g.p(19.0, 12.0));
+    b.line_to(g.p(8.0, 19.0));
+    b.close();
+}
+
+fn pause(b: &mut PathBuilder, g: &Grid) {
+    for x in [9.0, 15.0] {
+        b.move_to(g.p(x, 5.0));
+        b.line_to(g.p(x, 19.0));
+    }
+}
+
+fn speaker(b: &mut PathBuilder, g: &Grid) {
+    b.move_to(g.p(4.0, 9.0));
+    b.line_to(g.p(8.0, 9.0));
+    b.line_to(g.p(13.0, 5.0));
+    b.line_to(g.p(13.0, 19.0));
+    b.line_to(g.p(8.0, 15.0));
+    b.line_to(g.p(4.0, 15.0));
+    b.close();
+}
+
+fn sound_on(b: &mut PathBuilder, g: &Grid) {
+    speaker(b, g);
+    b.move_to(g.p(16.0, 9.0));
+    b.curve_to(g.p(16.0, 15.0), g.p(18.5, 12.0));
+    b.move_to(g.p(18.5, 6.5));
+    b.curve_to(g.p(18.5, 17.5), g.p(22.5, 12.0));
+}
+
+fn sound_off(b: &mut PathBuilder, g: &Grid) {
+    speaker(b, g);
+    b.move_to(g.p(16.5, 9.5));
+    b.line_to(g.p(21.0, 14.5));
+    b.move_to(g.p(21.0, 9.5));
+    b.line_to(g.p(16.5, 14.5));
+}
+
+fn replay(b: &mut PathBuilder, g: &Grid) {
+    // Most of a circle, opening at the top right, with its arrowhead.
+    let n = 40;
+    for i in 0..=n {
+        let a = -1.2 + (i as f32 / n as f32) * (std::f32::consts::TAU - 1.0);
+        let pt = g.p(12.0 + 7.0 * a.cos(), 12.0 + 7.0 * a.sin());
+        if i == 0 {
+            b.move_to(pt);
+        } else {
+            b.line_to(pt);
+        }
+    }
+    b.move_to(g.p(14.6, 2.6));
+    b.line_to(g.p(14.6, 6.4));
+    b.line_to(g.p(18.4, 6.4));
+}
+
+fn save(b: &mut PathBuilder, g: &Grid) {
+    b.move_to(g.p(12.0, 4.0));
+    b.line_to(g.p(12.0, 15.0));
+    b.move_to(g.p(7.0, 10.0));
+    b.line_to(g.p(12.0, 15.0));
+    b.line_to(g.p(17.0, 10.0));
+    b.move_to(g.p(5.0, 20.0));
+    b.line_to(g.p(19.0, 20.0));
+}
+
+fn external(b: &mut PathBuilder, g: &Grid) {
+    b.move_to(g.p(19.0, 13.0));
+    b.line_to(g.p(19.0, 19.0));
+    b.line_to(g.p(5.0, 19.0));
+    b.line_to(g.p(5.0, 5.0));
+    b.line_to(g.p(11.0, 5.0));
+    b.move_to(g.p(14.0, 4.0));
+    b.line_to(g.p(20.0, 4.0));
+    b.line_to(g.p(20.0, 10.0));
+    b.move_to(g.p(20.0, 4.0));
+    b.line_to(g.p(11.0, 13.0));
+}
+
+fn cross(b: &mut PathBuilder, g: &Grid) {
+    b.move_to(g.p(6.0, 6.0));
+    b.line_to(g.p(18.0, 18.0));
+    b.move_to(g.p(18.0, 6.0));
+    b.line_to(g.p(6.0, 18.0));
+}
+
+/// The video control glyphs (#99), by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoGlyph {
+    Play,
+    Pause,
+    SoundOn,
+    SoundOff,
+    Replay,
+    Save,
+    External,
+    Close,
+}
+
+/// A video control's glyph at `size_px`.
+pub fn video_icon(which: VideoGlyph, color: u32, size_px: f32) -> impl IntoElement {
+    let glyph: Glyph = match which {
+        VideoGlyph::Play => play,
+        VideoGlyph::Pause => pause,
+        VideoGlyph::SoundOn => sound_on,
+        VideoGlyph::SoundOff => sound_off,
+        VideoGlyph::Replay => replay,
+        VideoGlyph::Save => save,
+        VideoGlyph::External => external,
+        VideoGlyph::Close => cross,
+    };
+    icon(glyph, color, size_px)
+}
+
 fn rect(b: &mut PathBuilder, g: &Grid, x: f32, y: f32, w: f32, h: f32) {
     b.move_to(g.p(x, y));
     b.line_to(g.p(x + w, y));

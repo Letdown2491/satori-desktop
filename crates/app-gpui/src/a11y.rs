@@ -29,6 +29,13 @@ pub trait A11y: StatefulInteractiveElement + Sized {
         self.role(Role::Image).aria_label(label)
     }
 
+    /// A slider (the video's progress bar, #99): named, with its value
+    /// read as part of the name.
+    fn a11y_slider(self, label: &str, value: &str) -> Self {
+        self.role(Role::Slider)
+            .aria_label(SharedString::from(format!("{label}, {value}")))
+    }
+
     /// A navigation entry (the rail): selected when it is the current
     /// page.
     fn a11y_tab(self, label: impl Into<SharedString>, selected: bool) -> Self {

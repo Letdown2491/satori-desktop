@@ -757,6 +757,7 @@ impl Shell {
             Nav::OpenWallet => this.open_wallet(cx),
             Nav::Pop => this.back(cx),
             Nav::SetTheme(dark) => this.set_theme(*dark, cx),
+            Nav::SaveVideo(url) => this.save_video(url.clone(), cx),
             Nav::OpenMediaMenu(url, video, at) => {
                 this.media_menu = Some(MediaMenu {
                     url: url.clone(),
@@ -2820,6 +2821,10 @@ impl Render for Shell {
                 if shell.video_overlay.is_some() {
                     if ev.keystroke.key == "escape" {
                         shell.close_video(cx);
+                    } else if !ev.keystroke.modifiers.modified() {
+                        // #99: Space, m and the arrows run the player.
+                        crate::video::key(&ev.keystroke.key, true);
+                        window.refresh();
                     }
                     cx.notify();
                     return;
@@ -2860,6 +2865,13 @@ impl Render for Shell {
                     return;
                 }
                 if !ev.keystroke.modifiers.modified() {
+                    // #99: Space plays or pauses the playing video, m mutes it.
+                    if matches!(ev.keystroke.key.as_str(), "space" | "m")
+                        && crate::video::key(&ev.keystroke.key, false)
+                    {
+                        window.refresh();
+                        return;
+                    }
                     if ev.keystroke.key == "n" {
                         shell.open_composer(None, None, cx);
                     }
@@ -2965,7 +2977,7 @@ impl Render for Shell {
                 ))
             })
             .when_some(self.video_overlay.clone(), |d, (url, _mime)| {
-                d.child(video_overlay(&url, cx))
+                d.child(video_overlay(&url, window.viewport_size(), cx))
             })
             .when_some(self.zap_overlay.clone(), |d, sheet| {
                 d.child(card_overlay("zap", sheet, 420., None, cx))
@@ -4532,10 +4544,71 @@ fn lightbox_overlay(
 /// lightbox — the crate's element aspect-fit inside a centered box, the
 /// control row under it (⏸/▶, ↗ browser), ✕/Esc/backdrop close (the
 /// pipeline tears down via close_video).
-fn video_overlay(url: &str, cx: &mut Context<Shell>) -> impl IntoElement {
+fn video_overlay(
+    url: &str,
+    viewport: gpui::Size<Pixels>,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement {
     let video = crate::video::active(url);
-    let paused_now = video.as_ref().is_some_and(|v| v.paused());
-    let browser = url.to_string();
+    // The player as large as the window allows at its own shape, with the
+    // controls over its bottom edge (#99), as in a post.
+    let room = (
+        (f32::from(viewport.width) - 64.0).max(120.0),
+        (f32::from(viewport.height) - 96.0).max(120.0),
+    );
+    let player = match video {
+        Some(v) => {
+            let ar = v.aspect_ratio();
+            let ar = if ar.is_finite() && ar > 0.0 {
+                ar
+            } else {
+                16.0 / 9.0
+            };
+            let (w, h) = if room.0 / ar <= room.1 {
+                (room.0, room.0 / ar)
+            } else {
+                (room.1 * ar, room.1)
+            };
+            let shell = cx.entity();
+            let (save_shell, save_url) = (shell.clone(), url.to_string());
+            let hooks = crate::views::video_controls::Hooks {
+                save: std::rc::Rc::new(move |_, cx| {
+                    let u = save_url.clone();
+                    save_shell.update(cx, |shell, cx| shell.save_video(u, cx));
+                }),
+                close: std::rc::Rc::new(move |_, cx| {
+                    shell.update(cx, |shell, cx| shell.close_video(cx));
+                }),
+            };
+            let toggle = v.clone();
+            div()
+                .id("vid-player")
+                .group(crate::views::video_controls::group(url))
+                .relative()
+                .w(px(w))
+                .h(px(h))
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if toggle.eos() {
+                        let _ = toggle.seek(std::time::Duration::ZERO, false);
+                        toggle.set_paused(false);
+                    } else {
+                        toggle.set_paused(!toggle.paused());
+                    }
+                    window.refresh();
+                })
+                .child(crate::video::element(&v, w, h))
+                .child(crate::views::video_controls::controls(url, &v, w, hooks))
+                .into_any_element()
+        }
+        None => div()
+            .text_size(px(theme::T_SMALL))
+            .text_color(rgb(0xb8b2a6))
+            .child("Loading the video…")
+            .into_any_element(),
+    };
 
     div()
         .absolute()
@@ -4545,99 +4618,41 @@ fn video_overlay(url: &str, cx: &mut Context<Shell>) -> impl IntoElement {
         .flex()
         .flex_col()
         .font_family(theme::sans())
-        // Top bar: the mark + close.
+        // Top bar: close.
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .px_4()
                 .py_2()
                 .child(
                     div()
-                        .text_size(px(theme::T_SMALL))
-                        .text_color(rgb(0xb8b2a6))
-                        .child("▶"),
-                )
-                .child(
-                    div()
                         .id("vid-close")
+                        .a11y_button("Close video")
                         .cursor_pointer()
-                        .px_2()
-                        .text_size(px(theme::T_UI))
-                        .text_color(rgb(0xb8b2a6))
+                        .p(px(4.0))
                         .on_click(cx.listener(|shell, _, _, cx| shell.close_video(cx)))
-                        .child("✕"),
+                        .child(crate::icons::video_icon(
+                            crate::icons::VideoGlyph::Close,
+                            0xb8b2a6,
+                            18.0,
+                        )),
                 ),
         )
-        // Middle: the player centered in the spare space, its control row
-        // directly beneath.
+        // The rest: the player centered; a click on the dark around it
+        // closes, pipeline with it.
         .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_2()
-                        .child(match video {
-                            Some(v) => crate::video::element(&v, content::COL_W - 64.0, 480.0)
-                                .into_any_element(),
-                            None => div()
-                                .text_size(px(theme::T_SMALL))
-                                .text_color(rgb(0xb8b2a6))
-                                .child("…")
-                                .into_any_element(),
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_4()
-                        .py_2()
-                        .child(
-                            div()
-                                .id("vid-toggle")
-                                .cursor_pointer()
-                                .text_size(px(theme::t_body()))
-                                .text_color(rgb(0xb8b2a6))
-                                .on_click(|_, _, cx| {
-                                    cx.stop_propagation();
-                                    crate::video::toggle(cx);
-                                })
-                                .child(if paused_now { "▶" } else { "⏸" }),
-                        )
-                        .child(
-                            div()
-                                .id("vid-browser")
-                                .cursor_pointer()
-                                .text_size(px(theme::t_body()))
-                                .text_color(rgb(0xb8b2a6))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    if crate::views::content::web_url(&browser) {
-                                        cx.open_url(&browser);
-                                    }
-                                })
-                                .child("↗"),
-                        ),
-                ),
-        )
-        .child(
-            // Clicking the dark closes (lightbox.rs Esc), pipeline with it.
             div()
                 .id("vid-backdrop")
                 .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
-                .on_click(cx.listener(|shell, _, _, cx| shell.close_video(cx))),
+                .on_click(cx.listener(|shell, _, _, cx| shell.close_video(cx)))
+                .child(player),
         )
 }
 

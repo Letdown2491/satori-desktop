@@ -1784,14 +1784,26 @@ fn video_tile<V: EventEmitter<Nav> + 'static>(
     // sit over the bottom of the box, all sealed against the tile's click.
     if let Some(v) = crate::video::active(url) {
         crate::video::learn_shape(url, v.aspect_ratio());
-        let paused_now = v.paused();
-        let browser_target = url.to_string();
+        // The controls sit over the bottom of the box (#99); a click on the
+        // video itself plays or pauses it and never opens the thread.
+        let hooks = {
+            let (handle, save_url) = (handle.clone(), url.to_string());
+            crate::views::video_controls::Hooks {
+                save: std::rc::Rc::new(move |_, cx| {
+                    let u = save_url.clone();
+                    handle.update(cx, |_, cx| cx.emit(Nav::SaveVideo(u)));
+                }),
+                close: std::rc::Rc::new(|_, cx| crate::video::close(cx)),
+            }
+        };
+        let toggle = v.clone();
         return media_menu_on(
             sized(div().id(seg_id("video-player", url))),
             url,
             true,
             handle,
         )
+        .group(crate::views::video_controls::group(url))
         .flex_none()
         .relative()
         .overflow_hidden()
@@ -1799,6 +1811,17 @@ fn video_tile<V: EventEmitter<Nav> + 'static>(
         .border_1()
         .border_color(rgb(theme::hairline()))
         .bg(rgb(0x000000))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            if toggle.eos() {
+                let _ = toggle.seek(std::time::Duration::ZERO, false);
+                toggle.set_paused(false);
+            } else {
+                toggle.set_paused(!toggle.paused());
+            }
+            window.refresh();
+        })
         .child(
             div()
                 .size_full()
@@ -1807,60 +1830,9 @@ fn video_tile<V: EventEmitter<Nav> + 'static>(
                 .justify_center()
                 .child(crate::video::element(&v, box_w, box_h)),
         )
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_2()
-                .py_1()
-                .bg(rgb(theme::panel()))
-                .opacity(0.9)
-                .child(
-                    div()
-                        .id(seg_id("vp-toggle", url))
-                        .cursor_pointer()
-                        .text_size(px(theme::T_UI))
-                        .text_color(rgb(theme::ink()))
-                        .on_click(|_, _, cx| {
-                            cx.stop_propagation();
-                            crate::video::toggle(cx);
-                        })
-                        .child(if paused_now { "▶" } else { "⏸" }),
-                )
-                .child(
-                    div()
-                        .id(seg_id("vp-close", url))
-                        .cursor_pointer()
-                        .text_size(px(theme::T_UI))
-                        .text_color(rgb(theme::muted()))
-                        .hover(|s| s.text_color(rgb(theme::ink())))
-                        .on_click(|_, _, cx| {
-                            cx.stop_propagation();
-                            crate::video::close(cx);
-                        })
-                        .child("✕"),
-                )
-                .child(
-                    div()
-                        .id(seg_id("vp-browser", url))
-                        .cursor_pointer()
-                        .text_size(px(theme::T_UI))
-                        .text_color(rgb(theme::muted()))
-                        .hover(|s| s.text_color(rgb(theme::ink())))
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            if crate::views::content::web_url(&browser_target) {
-                                cx.open_url(&browser_target);
-                            }
-                        })
-                        .child("↗"),
-                ),
-        )
+        .child(crate::views::video_controls::controls(
+            url, &v, box_w, hooks,
+        ))
         .into_any_element();
     }
 

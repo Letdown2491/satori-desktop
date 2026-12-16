@@ -59,4 +59,6 @@ pub enum Nav {
     /// A picture's or video's own menu (#128): a right-click on it. The
     /// bool says it's a video.
     OpenMediaMenu(String, bool, gpui::Point<gpui::Pixels>),
+    /// Save video (#128) from the player's own control (#99).
+    SaveVideo(String),
 }
