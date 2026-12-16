@@ -11,15 +11,17 @@
 use std::{collections::HashMap, collections::HashSet, sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, Context, Div, Entity, EventEmitter, FontWeight, ListAlignment, ListScrollEvent,
-    ListState, ObjectFit, Render, SharedString, Window, div, img, list, prelude::*, px, rgb,
+    AnyElement, Context, Div, Entity, EventEmitter, Focusable, FontWeight, ListAlignment,
+    ListScrollEvent, ListState, ObjectFit, Render, SharedString, Window, div, img, list,
+    prelude::*, px, rgb,
 };
 use nostr::prelude::*;
-use satori_core::manager::{Core, FeedEvent, FeedRx, Profile};
+use satori_core::manager::{Core, FeedEvent, FeedRx, Profile, PublishEvent};
 
 use super::{content, feed::Feed, nav::Nav, states};
 use crate::a11y::A11y;
 use crate::{icons, media, theme};
+use satori_core::nip::attestation::Vouch;
 use satori_core::wot::Verdict;
 
 /// Which profile surface is up: the notes body or the media strips
@@ -109,6 +111,14 @@ pub struct ProfileView {
     attestations: Vec<Event>,
     attestations_asked: bool,
     attestations_outside_open: bool,
+    /// The vouch form (#148): open, its optional reason, and the publish
+    /// in flight or its error.
+    vouch_open: bool,
+    /// The form asks to confirm a compromised-key claim.
+    vouch_confirm: bool,
+    vouch_reason: Entity<crate::input::Input>,
+    vouch_busy: bool,
+    vouch_error: Option<String>,
 }
 
 impl EventEmitter<Nav> for ProfileView {}
@@ -154,6 +164,15 @@ impl ProfileView {
             attestations: Vec::new(),
             attestations_asked: false,
             attestations_outside_open: false,
+            vouch_open: false,
+            vouch_confirm: false,
+            vouch_reason: cx.new(|cx| {
+                let mut input = crate::input::Input::new(cx);
+                input.multiline = false;
+                input
+            }),
+            vouch_busy: false,
+            vouch_error: None,
             core,
         };
         // The header's NIP-A3 chips (D93): one cold fetch at open.
@@ -399,6 +418,247 @@ impl ProfileView {
         cx.notify();
     }
 
+    /// The signed-in user's key, if any.
+    fn me(&self) -> Option<PublicKey> {
+        self.core
+            .me()
+            .and_then(|hex| PublicKey::from_hex(&hex).ok())
+    }
+
+    /// What the user says about this person now (#148): vouching,
+    /// withdrawn, compromised, or nothing.
+    fn my_vouch(&self) -> Option<Vouch> {
+        let me = self.me()?;
+        satori_core::nip::attestation::vouch_state(&self.attestations, &me, &self.who)
+    }
+
+    /// Publish the user's new word on this person, then re-ask the panel
+    /// so the stored result shows. A failure keeps the form open with the
+    /// error.
+    fn send_vouch(&mut self, vouch: Vouch, cx: &mut Context<Self>) {
+        if self.vouch_busy {
+            return;
+        }
+        let reason = self.vouch_reason.read(cx).content.clone();
+        self.vouch_busy = true;
+        self.vouch_error = None;
+        let mut rx = self.core.set_vouch(self.who, vouch, &reason);
+        cx.spawn(async move |this, cx| {
+            let mut error = None;
+            let mut done = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    PublishEvent::Committed { .. } => done = true,
+                    PublishEvent::Failed { error: e, .. } => error = Some(e),
+                    _ => {}
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.vouch_busy = false;
+                if done && error.is_none() {
+                    this.vouch_open = false;
+                    this.vouch_confirm = false;
+                    this.vouch_reason.update(cx, |i, cx| i.clear(cx));
+                    this.pump(this.core.attestations_about(this.who), cx);
+                } else {
+                    this.vouch_error =
+                        Some(error.unwrap_or_else(|| "Couldn't publish. Try again.".into()));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn display_name(&self) -> String {
+        self.profile
+            .as_ref()
+            .map(|p| p.display())
+            .unwrap_or_else(|| "this person".to_string())
+    }
+
+    /// The vouch form (#148), under the header: what happens, an optional
+    /// reason, and buttons that say what they do. Saying a key was
+    /// compromised asks once more: it's a public claim that warns people.
+    fn vouch_form(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.vouch_open || self.is_me {
+            return None;
+        }
+        let name = self.display_name();
+        let current = self.my_vouch();
+        let (title, hint, placeholder): (String, String, &str) = if self.vouch_confirm {
+            (
+                format!("Say that {name}'s key was compromised?"),
+                "This is public, and apps like Nevermore warn the people who follow them. Only say it if you know."
+                    .into(),
+                "What happened (optional)",
+            )
+        } else {
+            match current {
+                Some(Vouch::Vouch) => (
+                    format!("Change your vouch for {name}"),
+                    "Everyone who saw your vouch will see the change.".into(),
+                    "Why, for example: they lost their key (optional)",
+                ),
+                Some(Vouch::Compromised) => (
+                    format!("You said {name}'s key was compromised"),
+                    "You can take that back, or vouch for them again.".into(),
+                    "Why (optional)",
+                ),
+                _ => (
+                    format!("Vouch for {name}"),
+                    "Your vouch is public. You can withdraw it at any time.".into(),
+                    "Why you vouch for them (optional)",
+                ),
+            }
+        };
+        // The actions: (id, label, what it publishes, primary). Confirming
+        // a compromise is its own step.
+        let actions: Vec<(&'static str, &'static str, Vouch, bool)> = if self.vouch_confirm {
+            vec![(
+                "vouch-compromised-yes",
+                "Their key was compromised",
+                Vouch::Compromised,
+                true,
+            )]
+        } else {
+            match current {
+                Some(Vouch::Vouch) => {
+                    vec![("vouch-withdraw", "Withdraw vouch", Vouch::Withdraw, true)]
+                }
+                Some(Vouch::Compromised) => vec![
+                    ("vouch-withdraw", "Take it back", Vouch::Withdraw, false),
+                    ("vouch-again", "Vouch", Vouch::Vouch, true),
+                ],
+                _ => vec![("vouch-send", "Vouch", Vouch::Vouch, true)],
+            }
+        };
+        self.vouch_reason
+            .update(cx, |i, _| i.set_placeholder(placeholder));
+        let focus = self.vouch_reason.clone();
+        let busy = self.vouch_busy;
+        let button = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .px_3()
+                .py_1()
+                .rounded(px(theme::R_EMBED))
+                .border_1()
+                .border_color(rgb(theme::hairline()))
+                .text_size(px(theme::T_SMALL))
+                .text_color(rgb(if primary {
+                    theme::vermilion()
+                } else {
+                    theme::muted()
+                }))
+                .hover(|s| s.border_color(rgb(theme::muted())))
+                .a11y_button(label.to_string())
+                .child(if busy && primary {
+                    "Publishing…"
+                } else {
+                    label
+                })
+        };
+        let mut row = div().flex().flex_wrap().gap_2();
+        for (id, label, vouch, primary) in actions {
+            row = row.child(
+                button(id, label, primary)
+                    .on_click(cx.listener(move |this, _, _, cx| this.send_vouch(vouch, cx))),
+            );
+        }
+        row = row.child(
+            button(
+                "vouch-cancel",
+                if self.vouch_confirm { "Back" } else { "Cancel" },
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.vouch_confirm {
+                    this.vouch_confirm = false;
+                } else {
+                    this.vouch_open = false;
+                }
+                this.vouch_error = None;
+                cx.notify();
+            })),
+        );
+        Some(
+            div()
+                .w_full()
+                .mt_2()
+                .p_3()
+                .rounded(px(theme::R_INPUT))
+                .border_1()
+                .border_color(rgb(theme::hairline()))
+                .bg(rgb(theme::panel()))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(theme::T_UI))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::ink()))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::T_SMALL))
+                        .text_color(rgb(theme::muted()))
+                        .child(hint),
+                )
+                .child(
+                    div()
+                        .id("vouch-reason")
+                        .cursor_text()
+                        .min_h(px(30.))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(theme::R_EMBED))
+                        .bg(rgb(theme::washi()))
+                        .border_1()
+                        .border_color(rgb(theme::hairline()))
+                        .child(self.vouch_reason.clone())
+                        .on_click(move |_, window, cx| {
+                            let fh = focus.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }),
+                )
+                .children(self.vouch_error.clone().map(|e| {
+                    div()
+                        .text_size(px(theme::T_SMALL))
+                        .text_color(rgb(theme::vermilion()))
+                        .child(e)
+                }))
+                .child(row)
+                // The stronger claim, a step away (it asks to confirm).
+                .when(
+                    !self.vouch_confirm && current != Some(Vouch::Compromised),
+                    |d| {
+                        d.child(
+                            div()
+                                .id("vouch-compromised")
+                                .cursor_pointer()
+                                .a11y_button("Was their key compromised?".to_string())
+                                .text_size(px(theme::T_SMALL))
+                                .text_color(rgb(theme::muted()))
+                                .underline()
+                                .hover(|s| s.text_color(rgb(theme::ink())))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.vouch_confirm = true;
+                                    this.vouch_error = None;
+                                    cx.notify();
+                                }))
+                                .child("Was their key compromised?"),
+                        )
+                    },
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The attestations panel (#148): what people say about this person,
     /// those in your network first. The rest (outside it, or not yet
     /// known: unknown never reads as outside) fold behind a Show row. Nothing at all renders when no one has said anything.
@@ -409,10 +669,23 @@ impl ProfileView {
         if self.attestations.is_empty() {
             return None;
         }
+        // The user's own vouch is its own line, first; it doesn't count
+        // toward "N people in your network".
+        let me = self.me();
+        let mine = self.my_vouch();
+        let is_my_vouch = |ev: &Event| {
+            mine.is_some()
+                && Some(ev.pubkey) == me
+                && attestation::parse(ev)
+                    .and_then(|a| a.target)
+                    .and_then(|t| t.person())
+                    == Some(self.who)
+        };
         let in_network = |pk: &PublicKey| satori_core::wot::verdict(pk).in_network();
         let (network, outside): (Vec<&Event>, Vec<&Event>) = self
             .attestations
             .iter()
+            .filter(|ev| !is_my_vouch(ev))
             .partition(|ev| in_network(&ev.pubkey));
         let name = self
             .profile
@@ -457,7 +730,7 @@ impl ProfileView {
                                 div()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(super::cards::status_color(a.status)))
-                                    .child(a.status.label()),
+                                    .child(a.label()),
                             )
                             .child(
                                 div()
@@ -515,6 +788,24 @@ impl ProfileView {
                             ),
                     ),
             )
+            .children(mine.map(|v| {
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::hairline()))
+                    .text_size(px(theme::T_UI))
+                    .text_color(rgb(if v == Vouch::Withdraw {
+                        theme::muted()
+                    } else {
+                        theme::ink()
+                    }))
+                    .child(match v {
+                        Vouch::Vouch => format!("You vouch for {name}."),
+                        Vouch::Withdraw => format!("You withdrew your vouch for {name}."),
+                        Vouch::Compromised => format!("You said {name}'s key was compromised."),
+                    })
+            }))
             .children(network.iter().take(NETWORK_ROWS).filter_map(|ev| row(ev)));
         if network.len() > NETWORK_ROWS {
             panel = panel.child(
@@ -884,8 +1175,8 @@ impl Render for ProfileView {
                     .core
                     .verdict(&self.who)
                     .with_count(self.core.shared_follows(&self.who));
+                // A follow shows nothing: the Following button says it.
                 match v {
-                    Verdict::Follow => Some("You follow".to_string()),
                     Verdict::Trusted => Some(format!("In your network · {shared} shared follows")),
                     Verdict::NotInNetwork => Some("Outside your network".to_string()),
                     _ => None,
@@ -893,6 +1184,13 @@ impl Render for ProfileView {
             })
             .flatten();
         let attest_panel = self.attestation_panel(cx);
+        let vouch_form = self.vouch_form(cx);
+        let vouch_label = match self.my_vouch() {
+            Some(Vouch::Vouch) => "Vouched",
+            Some(Vouch::Compromised) => "Key compromised",
+            _ => "Vouch",
+        };
+        let vouching = self.my_vouch() == Some(Vouch::Vouch);
         let ctx = content::Body {
             media: &media,
             quotes: &quotes,
@@ -1195,6 +1493,39 @@ impl Render for ProfileView {
                                                             d.text_color(rgb(theme::vermilion()))
                                                                 .child("Mute")
                                                         }),
+                                                )
+                                                // Vouch (#148): opens the form
+                                                // under the header; nothing
+                                                // publishes from here.
+                                                .child(
+                                                    div()
+                                                        .id("vouch")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded(px(theme::R_EMBED))
+                                                        .border_1()
+                                                        .border_color(rgb(theme::hairline()))
+                                                        .hover(|s| {
+                                                            s.border_color(rgb(theme::muted()))
+                                                        })
+                                                        .text_size(px(theme::T_SMALL))
+                                                        .text_color(rgb(
+                                                            if vouching
+                                                                || vouch_label == "Key compromised"
+                                                            {
+                                                                theme::muted()
+                                                            } else {
+                                                                theme::vermilion()
+                                                            },
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.vouch_open = !this.vouch_open;
+                                                            this.vouch_confirm = false;
+                                                            this.vouch_error = None;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(vouch_label),
                                                 ),
                                         )
                                     })
@@ -1268,6 +1599,7 @@ impl Render for ProfileView {
                             .when(!about.is_empty(), |d| {
                                 d.child(about_flow(&about, &ctx, &handle))
                             })
+                            .when_some(vouch_form, |d, form| d.child(form))
                             .when_some(attest_panel, |d, panel| d.child(panel)),
                     ),
             )

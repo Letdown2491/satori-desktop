@@ -564,7 +564,14 @@ impl Core {
             };
             let kind = Kind::Custom(attestation::KIND);
             let limit = crate::outbox::QUERY_LIMIT;
-            let mut filters = vec![Filter::new().kind(kind).pubkey(who).limit(limit)];
+            // By person (`p`), and about their profile (`a` = `0:<key>:`,
+            // the draft's way to name someone, which often comes without
+            // a `p`).
+            let profile = Coordinate::new(Kind::Metadata, who);
+            let mut filters = vec![
+                Filter::new().kind(kind).pubkey(who).limit(limit),
+                Filter::new().kind(kind).coordinate(&profile).limit(limit),
+            ];
             // A bounded ask: the notes a profile page shows first.
             let notes: Vec<EventId> = active
                 .pool
@@ -579,15 +586,17 @@ impl Core {
                 filters.push(Filter::new().kind(kind).events(notes.clone()).limit(limit));
             }
             let wanted: std::collections::HashSet<EventId> = notes.into_iter().collect();
+            // The current version of each (a newer one may name nothing:
+            // the draft's bare revocation), then the gates.
             let keep = |mut found: Vec<Event>| {
-                found.retain(|ev| {
+                found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+                let mut current = attestation::current_about(found, &who, &wanted);
+                current.retain(|ev| {
                     !crate::nip40::is_expired(ev)
                         && !crate::deletions::is_deleted(ev)
                         && crate::filter::judge(ev).is_none()
-                        && attestation::is_about(ev, &who, &wanted)
                 });
-                found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-                attestation::newest(found)
+                current
             };
             let mut saved: Vec<Event> = Vec::new();
             for filter in &filters {
@@ -608,6 +617,25 @@ impl Core {
             let mut all = saved;
             for evs in fetched.into_iter().flatten() {
                 all.extend(evs);
+            }
+            // Newer versions of what was found, by author and `d`: a
+            // revocation that names nothing can't be found any other way.
+            let found = keep(all.clone());
+            if !found.is_empty() {
+                let authors: Vec<PublicKey> = found.iter().map(|e| e.pubkey).collect();
+                let ds: Vec<String> = found.iter().filter_map(|e| e.tags.identifier()).collect();
+                let versions = Filter::new()
+                    .kind(kind)
+                    .authors(authors)
+                    .identifiers(ds)
+                    .since(found.iter().map(|e| e.created_at).min().unwrap_or_default())
+                    .limit(limit);
+                if let Ok(evs) = active.pool.store.events(versions.clone()).await {
+                    all.extend(evs);
+                }
+                if let Ok(evs) = active.pool.get(versions).await {
+                    all.extend(evs);
+                }
             }
             let merged = keep(all);
             let same =

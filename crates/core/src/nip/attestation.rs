@@ -1,6 +1,7 @@
 //! Attestations (kind 31871): one person's verdict on another event or on
-//! a person. Read-only (#148): Satori shows what the issuer claims and
-//! never checks or publishes one.
+//! a person (#148). Satori shows what the issuer claims and never checks
+//! it. The only one it writes is the user's vouch for a person
+//! ([`vouch_tags`]).
 //!
 //! The format follows Attestr's Attestation NIP (a draft, not merged) and
 //! Amethyst's Quartz model (`experimental/attestations/AttestationEvent.kt`),
@@ -13,6 +14,14 @@
 //! - WalletScrutiny: `validity` in place of `s`.
 //! - Brainstorm's "Trust vouch": no `e` or `a`, a lone `p` (the person
 //!   vouched for) and `s` = vouched.
+//! - Nevermore's key migration (the BitFest 2026 "Your Key Got Owned"
+//!   design): `e` = the new key's claim note with `p` for both keys and
+//!   `t` = key-migration; or, for a key compromised with no successor,
+//!   `a` = `0:<key>:`, `s` = invalid and `t` = key-compromised.
+//!
+//! The draft's revocation example carries only `d` and `s`, so a version
+//! can name nothing: [`current_about`] keeps it when an older version of
+//! the same attestation was about the person.
 //!
 //! So the parse is forgiving: the status reads `s`, then `validity`; the
 //! target is a well-formed `a`, then a 64-hex `e`, then a lone `p`. An
@@ -28,6 +37,9 @@ pub const KIND: u16 = 31871;
 /// The latest time a validity date may carry (9999-12-31): anything past
 /// it is garbage, not a date (Feather's bound).
 const MAX_TIME: u64 = 253_402_300_799;
+
+/// The `t` tag that marks a compromised key (Nevermore's).
+const COMPROMISED_TOPIC: &str = "key-compromised";
 
 /// The issuer's stated status. A claim, never Satori's finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +96,19 @@ pub enum Target {
 }
 
 impl Target {
+    /// The person this is about, when it's about a person rather than a
+    /// post: a lone `p`, or their profile (`a` = `0:<key>:`, the spec's
+    /// way to name someone, which Satori's vouches and Nevermore use).
+    pub fn person(&self) -> Option<PublicKey> {
+        match self {
+            Target::Person(pk) => Some(*pk),
+            Target::Address {
+                kind: 0, author, ..
+            } => Some(*author),
+            _ => None,
+        }
+    }
+
     /// The author of what was attested, when the tags say.
     pub fn author(&self) -> Option<PublicKey> {
         match self {
@@ -94,9 +119,12 @@ impl Target {
     }
 
     /// The bech32 entity a quote embed resolves (nevent / naddr), with
-    /// the hints riding along. A person has none: the card shows the
-    /// profile instead.
+    /// the hints riding along. A person (a lone `p` or their profile's
+    /// coordinate) has none: the card names them instead.
     pub fn bech32(&self) -> Option<String> {
+        if self.person().is_some() {
+            return None;
+        }
         let relays = |r: &Option<String>| -> Vec<RelayUrl> {
             r.as_deref()
                 .and_then(|u| RelayUrl::parse(u).ok())
@@ -142,6 +170,20 @@ pub struct Attestation {
     pub valid_to: Option<u64>,
     /// The issuer's explanation (the event content, trimmed).
     pub note: String,
+    /// It says the key was compromised: `s` = invalid with
+    /// `t` = key-compromised (Nevermore's marker).
+    pub compromised: bool,
+}
+
+impl Attestation {
+    /// The status in words, naming a compromised key as such.
+    pub fn label(&self) -> &'static str {
+        if self.compromised {
+            "Key compromised"
+        } else {
+            self.status.label()
+        }
+    }
 }
 
 fn tag_value<'a>(ev: &'a Event, name: &str) -> Option<&'a str> {
@@ -244,6 +286,12 @@ pub fn parse(ev: &Event) -> Option<Attestation> {
         valid_from: time_value(ev, "valid_from"),
         valid_to: time_value(ev, "valid_to"),
         note: ev.content.trim().to_string(),
+        compromised: status == Status::Invalid
+            && ev.tags.iter().any(|t| {
+                let s = t.as_slice();
+                s.first().map(String::as_str) == Some("t")
+                    && s.get(1).map(String::as_str) == Some(COMPROMISED_TOPIC)
+            }),
     })
 }
 
@@ -275,6 +323,92 @@ pub fn newest(events: Vec<Event>) -> Vec<Event> {
         .collect()
 }
 
+/// What the user says about a person (#148).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vouch {
+    /// I vouch for them (`s` = valid).
+    Vouch,
+    /// I no longer vouch for them (`s` = revoked).
+    Withdraw,
+    /// Their key was compromised (`s` = invalid, `t` = key-compromised).
+    Compromised,
+}
+
+/// The tags of the user's vouch for `subject` (#148), in the draft's shape:
+/// `a` = their profile (`0:<key>:`, the spec's required target) and `p`
+/// so clients can find it by person. `d` is their hex key, so each person
+/// has one and every change replaces it. Withdrawing republishes rather
+/// than deletes, and keeps the target, so the change reaches everyone who
+/// saw the vouch (a NIP-09 deletion is a request relays may ignore).
+/// `alt` (NIP-31) tells apps that don't know the kind what it is.
+pub fn vouch_tags(subject: &PublicKey, vouch: Vouch) -> Vec<Tag> {
+    let hex = subject.to_hex();
+    let npub = subject.to_bech32().unwrap_or_else(|_| hex.clone());
+    let (status, alt) = match vouch {
+        Vouch::Vouch => ("valid", format!("Vouch for {npub}")),
+        Vouch::Withdraw => ("revoked", format!("Withdrawn vouch for {npub}")),
+        Vouch::Compromised => ("invalid", format!("Says the key {npub} was compromised")),
+    };
+    let mut tags = vec![
+        vec!["d".to_string(), hex.clone()],
+        vec!["a".to_string(), format!("0:{hex}:")],
+        vec!["p".to_string(), hex],
+        vec!["s".to_string(), status.to_string()],
+    ];
+    if vouch == Vouch::Compromised {
+        tags.push(vec!["t".to_string(), COMPROMISED_TOPIC.to_string()]);
+    }
+    tags.push(vec!["alt".to_string(), alt]);
+    tags.into_iter()
+        .filter_map(|t| Tag::parse(t).ok())
+        .collect()
+}
+
+/// The user's current word on `subject` among `events`: their newest
+/// attestation about that person (any app's, as long as it names the
+/// person). `None` = they've said nothing, or something else (a verifying
+/// or an invalid claim that isn't a compromise).
+pub fn vouch_state(events: &[Event], me: &PublicKey, subject: &PublicKey) -> Option<Vouch> {
+    let (_, a) = events
+        .iter()
+        .filter(|ev| ev.pubkey == *me)
+        .filter_map(|ev| parse(ev).map(|a| (ev, a)))
+        .filter(|(_, a)| a.target.as_ref().and_then(Target::person) == Some(*subject))
+        .max_by(|(x, _), (y, _)| x.created_at.cmp(&y.created_at).then(y.id.cmp(&x.id)))?;
+    match a.status {
+        Status::Valid => Some(Vouch::Vouch),
+        Status::Revoked => Some(Vouch::Withdraw),
+        Status::Invalid if a.compromised => Some(Vouch::Compromised),
+        _ => None,
+    }
+}
+
+/// The attestations about `who`, current versions only: the newest of
+/// each (author, `d`), kept when any version of it was about them. A
+/// bare revocation (the draft's example names nothing) still replaces
+/// the claim it withdraws.
+pub fn current_about(events: Vec<Event>, who: &PublicKey, notes: &HashSet<EventId>) -> Vec<Event> {
+    let about: HashSet<(PublicKey, String)> = events
+        .iter()
+        .filter(|ev| is_about(ev, who, notes))
+        .map(|ev| {
+            (
+                ev.pubkey,
+                ev.tags.identifier().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    newest(events)
+        .into_iter()
+        .filter(|ev| {
+            about.contains(&(
+                ev.pubkey,
+                ev.tags.identifier().unwrap_or_default().to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// What a set of attestations says, for a panel's title: how many
 /// different people made them, and whether every one is valid. One
 /// person attesting a post and the profile is one voucher, not two.
@@ -282,6 +416,11 @@ pub struct Summary {
     pub people: usize,
     pub attestations: usize,
     pub all_valid: bool,
+    /// People whose every attestation here is withdrawn (revoked). They
+    /// don't count as vouching, and the title names them apart.
+    pub withdrew: usize,
+    /// People who say the key was compromised, named apart too.
+    pub compromised: usize,
 }
 
 impl Summary {
@@ -289,28 +428,62 @@ impl Summary {
     /// says: "2 people in your network vouch for Alice" when every claim
     /// is valid, else a count of attestations.
     pub fn title(&self, name: &str) -> String {
-        match (self.attestations, self.people) {
+        let mut title = match (self.attestations, self.people) {
+            (0, _) if self.withdrew + self.compromised > 0 => {
+                format!("No one in your network vouches for {name}")
+            }
             (0, _) => format!("Attestations about {name}"),
             (_, 1) if self.all_valid => format!("1 person in your network vouches for {name}"),
             (_, n) if self.all_valid => format!("{n} people in your network vouch for {name}"),
             (1, _) => format!("1 attestation about {name} from your network"),
             (n, _) => format!("{n} attestations about {name} from your network"),
+        };
+        match self.compromised {
+            0 => {}
+            1 => title.push_str(" · 1 says their key was compromised"),
+            n => title.push_str(&format!(" · {n} say their key was compromised")),
         }
+        if self.withdrew > 0 {
+            title.push_str(&format!(" · {} withdrew", self.withdrew));
+        }
+        title
     }
 }
 
 pub fn summary<'a>(events: impl IntoIterator<Item = &'a Event>) -> Summary {
-    let mut people: HashSet<PublicKey> = HashSet::new();
+    // Per person: counted claims (not withdrawn, not a compromise), any
+    // withdrawal, any compromise.
+    #[derive(Default)]
+    struct Person {
+        counted: usize,
+        revoked: bool,
+        compromised: bool,
+    }
+    let mut by: HashMap<PublicKey, Person> = HashMap::new();
     let (mut attestations, mut all_valid) = (0, true);
     for ev in events {
-        people.insert(ev.pubkey);
-        attestations += 1;
-        all_valid &= parse(ev).is_some_and(|a| a.status == Status::Valid);
+        let a = parse(ev);
+        let status = a.as_ref().map(|a| a.status);
+        let p = by.entry(ev.pubkey).or_default();
+        if a.as_ref().is_some_and(|a| a.compromised) {
+            p.compromised = true;
+        } else if status == Some(Status::Revoked) {
+            p.revoked = true;
+        } else {
+            p.counted += 1;
+            attestations += 1;
+            all_valid &= status == Some(Status::Valid);
+        }
     }
     Summary {
-        people: people.len(),
+        people: by.values().filter(|p| p.counted > 0).count(),
         attestations,
         all_valid,
+        withdrew: by
+            .values()
+            .filter(|p| p.counted == 0 && p.revoked && !p.compromised)
+            .count(),
+        compromised: by.values().filter(|p| p.compromised).count(),
     }
 }
 
@@ -352,6 +525,87 @@ mod tests {
 
     fn hex(n: u8) -> String {
         format!("{n:02x}").repeat(32)
+    }
+
+    #[test]
+    fn vouch_tags_follow_the_draft_and_replace_each_other() {
+        let me = Keys::generate();
+        let alice = Keys::generate().public_key();
+        let signed_tags = |tags: Vec<Tag>, content: &str, at: u64| {
+            let strs: Vec<Vec<String>> = tags.into_iter().map(|t| t.to_vec()).collect();
+            let refs = strs
+                .iter()
+                .map(|t| t.iter().map(String::as_str).collect())
+                .collect();
+            signed(&me, refs, content, at)
+        };
+        let vouch = signed_tags(vouch_tags(&alice, Vouch::Vouch), "", 10);
+        let a = parse(&vouch).unwrap();
+        assert_eq!(a.status, Status::Valid);
+        // The draft's required target: her profile's coordinate.
+        assert_eq!(
+            a.target,
+            Some(Target::Address {
+                kind: 0,
+                author: alice,
+                d: String::new(),
+                relay: None
+            })
+        );
+        assert_eq!(a.target.as_ref().and_then(Target::person), Some(alice));
+        assert!(vouch.tags.public_keys().any(|pk| pk == alice));
+        assert_eq!(vouch.tags.identifier(), Some(alice.to_hex()));
+        let gone = signed_tags(vouch_tags(&alice, Vouch::Withdraw), "", 20);
+        assert_eq!(parse(&gone).unwrap().status, Status::Revoked);
+        let owned = signed_tags(vouch_tags(&alice, Vouch::Compromised), "Key leaked", 30);
+        assert!(parse(&owned).unwrap().compromised);
+        let me_pk = me.public_key();
+        assert_eq!(
+            vouch_state(std::slice::from_ref(&vouch), &me_pk, &alice),
+            Some(Vouch::Vouch)
+        );
+        assert_eq!(
+            vouch_state(&[vouch.clone(), gone.clone()], &me_pk, &alice),
+            Some(Vouch::Withdraw)
+        );
+        assert_eq!(
+            vouch_state(&[vouch, gone.clone(), owned.clone()], &me_pk, &alice),
+            Some(Vouch::Compromised)
+        );
+        assert_eq!(vouch_state(&[], &me_pk, &alice), None);
+        let s = summary(&[gone]);
+        assert_eq!((s.people, s.attestations, s.withdrew), (0, 0, 1));
+        assert_eq!(
+            s.title("Alice"),
+            "No one in your network vouches for Alice · 1 withdrew"
+        );
+        let s = summary(&[owned]);
+        assert_eq!(
+            s.title("Alice"),
+            "No one in your network vouches for Alice · 1 says their key was compromised"
+        );
+    }
+
+    #[test]
+    fn a_bare_revocation_replaces_the_claim_it_withdraws() {
+        let bob = Keys::generate();
+        let alice = Keys::generate().public_key();
+        let hex = alice.to_hex();
+        let vouch = signed(
+            &bob,
+            vec![vec!["d", "x"], vec!["p", &hex], vec!["s", "valid"]],
+            "",
+            10,
+        );
+        // The draft's revocation example: d and s only.
+        let bare = signed(&bob, vec![vec!["d", "x"], vec!["s", "revoked"]], "", 20);
+        let unrelated = signed(&bob, vec![vec!["d", "y"], vec!["s", "revoked"]], "", 20);
+        let kept = current_about(
+            vec![vouch, bare.clone(), unrelated],
+            &alice,
+            &HashSet::new(),
+        );
+        assert_eq!(kept.iter().map(|e| e.id).collect::<Vec<_>>(), vec![bare.id]);
     }
 
     #[test]

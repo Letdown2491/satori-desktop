@@ -977,6 +977,41 @@ impl Core {
         })
     }
 
+    /// Vouch for `subject`, withdraw the vouch, or say their key was
+    /// compromised (#148): a kind 31871 attestation about their profile
+    /// whose `d` is their key, so it replaces your last one
+    /// (`attestation::vouch_tags`). Nothing is deleted, so each change
+    /// travels to everyone who saw the last. `reason` is optional, the
+    /// content.
+    pub fn set_vouch(
+        self: &Arc<Self>,
+        subject: PublicKey,
+        vouch: crate::nip::attestation::Vouch,
+        reason: &str,
+    ) -> PublishRx {
+        let reason = reason.trim().to_string();
+        self.publish_task(move |active, tx| {
+            Box::pin(async move {
+                if subject == active.me() {
+                    return Err(crate::error::LoginError::Other(
+                        "You can't vouch for yourself.".into(),
+                    ));
+                }
+                let unsigned = UnsignedEvent::new(
+                    active.me(),
+                    Timestamp::now(),
+                    Kind::Custom(crate::nip::attestation::KIND),
+                    crate::nip::attestation::vouch_tags(&subject, vouch),
+                    reason,
+                );
+                let signed = active.sign_report(unsigned).await?;
+                Self::commit(active, &signed, tx).await?;
+                let _ = active.pool.store.save(&signed).await;
+                Ok(())
+            })
+        })
+    }
+
     /// Take back your `content` reaction to `target` (D151): one NIP-09
     /// deletion naming each of your reactions with that content, as
     /// Android does. Fails if you have none.

@@ -8,7 +8,11 @@ truth, not the other way around).
 
 ## Unreleased
 
-Attestations. When someone vouches for a post or a person, or disputes one, Satori now shows it: who said it, what they said (valid, invalid, revoked or still checking), for how long it holds, and their reason, under the post they mean. Each one says it is the issuer's claim and that Satori hasn't checked it, with a chip saying whether you follow them or they're in your network. Profiles list what people say about that person, those in your network first. Attestations have their own feed type, and Settings, Content can hide them. Satori only reads attestations; it doesn't make them.
+Attestations. When someone vouches for a post or a person, or disputes one, Satori now shows it: who said it, what they said (valid, invalid, revoked or still checking), for how long it holds, and their reason, under the post they mean. Each one says it is the issuer's claim and that Satori hasn't checked it, with a chip saying whether they're in your network or outside it (people you follow get no chip, since the Follow button already says so). Profiles list what people say about that person, those in your network first, including attestations about their profile and withdrawals that name nothing, as the draft NIP allows. Attestations have their own feed type, and Settings, Content can hide them.
+
+Vouching. A profile's Vouch button lets you vouch for someone, with an optional reason. You can later withdraw it, or say their key was compromised, which asks you to confirm first because apps like Nevermore warn that person's followers. Each one replaces the last, so everyone who saw your vouch sees the change, and the profile shows your current word on them first. Vouches follow the draft Attestation NIP, so Attestr, Amethyst, Ditto, Feather and Nevermore read them.
+
+Changed: a profile no longer says "You follow" under the name, since the Follow button already does.
 
 Fixes: a quoted post that can't be found now says "Post not found." instead of showing "…" forever. Opening an `naddr` link, such as an Attestr link, now asks the relay the link names and the author's relays, so posts kept only there open.
 

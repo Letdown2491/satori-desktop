@@ -1080,7 +1080,7 @@ fn attestation_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
                     .text_size(px(theme::T_UI))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(color))
-                    .child(format!("Attestation: {}", a.status.label())),
+                    .child(format!("Attestation: {}", a.label())),
             ),
     );
     let issuer = ev.pubkey;
@@ -1109,9 +1109,9 @@ fn attestation_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
     if let Some(window) = validity_text(&a) {
         card = card.child(meta_line(window));
     }
-    match &a.target {
-        Some(attestation::Target::Person(pk)) => {
-            let pk = *pk;
+    let person = a.target.as_ref().and_then(attestation::Target::person);
+    match (&a.target, person) {
+        (_, Some(pk)) => {
             let name = super::content::display_name(ctx.profiles.get(&pk), &pk);
             let feed = feed.downgrade();
             card = card.child(
@@ -1132,7 +1132,7 @@ fn attestation_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
                     .child(format!("About {name}")),
             );
         }
-        Some(target) => {
+        (Some(target), None) => {
             if let Some(bech) = target.bech32() {
                 card = card.child(match ctx.quotes.get(&bech) {
                     Some(content::Quote::Found(e)) => {
@@ -1142,7 +1142,7 @@ fn attestation_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
                 });
             }
         }
-        None => card = card.child(meta_line("Names no post or person.")),
+        (None, None) => card = card.child(meta_line("Names no post or person.")),
     }
     if !a.note.is_empty() {
         card = card.child(content::word_flow(&a.note, &[], ctx, feed));

@@ -298,8 +298,7 @@ pub fn chevron_icon(open: bool, color: u32) -> impl IntoElement {
     icon(if open { chevron_up } else { chevron_down }, color, 18.0)
 }
 
-/// The verified tick after a name (D149).
-/// The Attestations feed type's glyph (#148).
+/// The profile attestation panel's glyph (#148).
 pub fn shield_icon(color: u32) -> impl IntoElement {
     icon(shield, color, 16.0)
 }

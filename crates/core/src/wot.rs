@@ -127,15 +127,16 @@ pub enum Verdict {
 
 impl Verdict {
     /// The words a trust chip shows beside someone's name (D41's
-    /// vocabulary, shared by desktop, the web and Android). The user and
-    /// [`Verdict::Unknown`] show none: the graph declining to answer is not
-    /// a judgment, and "You" says nothing a claim line doesn't.
+    /// vocabulary, shared by desktop, the web and Android). Only what the
+    /// screen doesn't already say: a follow is shown by the Following
+    /// button and the follows feed, "You" by the claim line, and
+    /// [`Verdict::Unknown`] is the graph declining to answer, not a
+    /// judgment.
     pub fn chip(self) -> Option<&'static str> {
         match self {
-            Verdict::Follow => Some("You follow"),
             Verdict::Trusted => Some("In your network"),
-            Verdict::NotInNetwork => Some("Not in your network"),
-            Verdict::SelfUser | Verdict::Unknown => None,
+            Verdict::NotInNetwork => Some("Outside your network"),
+            Verdict::SelfUser | Verdict::Follow | Verdict::Unknown => None,
         }
     }
 
