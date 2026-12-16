@@ -14,6 +14,13 @@ members = ["crates/core", "crates/app-gpui"]
 # unchanged upstream, so the clause is still needed).
 [patch.crates-io]
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+# D172 (Dec 2026): gpui-pre-linux, one line. The Wayland clipboard marks
+# its own copies with the mime type "pid/<pid>" and pastes from its own
+# memory when an offer carries it. Inside Flatpak every app has its own
+# pid namespace, so two gpui apps (Satori, Michi) share a pid and each
+# pasted nothing from the other. The marker now adds a random token.
+# Still in gpui 0.3.0 (gpui_platform_linux); re-port when bumping.
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 # D118 (Nov 2026): nostr-lmdb 0.45.3 opens the env with OS readahead
 # on, and its builder can't change that. Every random page fault in the
 # 1.5 GB store pulled a large read: the cold first feed page took

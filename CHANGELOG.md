@@ -16,6 +16,8 @@ Changed: a profile no longer says "You follow" under the name, since the Follow 
 
 Fixes: a quoted post that can't be found now says "Post not found." instead of showing "…" forever. Opening an `naddr` link, such as an Attestr link, now asks the relay the link names and the author's relays, so posts kept only there open.
 
+Fixed: pasting text copied in another app built like Satori (such as the Michi browser) pasted nothing, because both ran as the same process inside their Flatpak sandboxes and Satori took the copy for its own.
+
 ## 0.19.1 - 2026-12-12
 
 Satori recovers from lost connections by itself. Fetches and posts could get stuck until you restarted it. After sleep, or when you change networks or turn a VPN on or off, Satori now replaces its relay connections, and your signer's and wallet's too, and sends any waiting posts right away. If no relay answers a post or a refresh, it reconnects and tries again at once, and your post still goes out only once.
