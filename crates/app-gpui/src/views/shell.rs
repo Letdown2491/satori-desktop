@@ -135,7 +135,6 @@ fn type_glyph(which: FeedType, color: u32) -> AnyElement {
         FeedType::Photos => icons::photo_icon(color).into_any_element(),
         FeedType::Videos => icons::film_icon(color).into_any_element(),
         FeedType::Polls => icons::poll_icon(color).into_any_element(),
-        FeedType::Attestations => icons::shield_icon(color).into_any_element(),
     }
 }
 
