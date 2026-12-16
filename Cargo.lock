@@ -5652,6 +5652,7 @@ dependencies = [
  "image",
  "keyring",
  "libc",
+ "mimalloc",
  "nostr",
  "nostr-connect",
  "nostr-database",

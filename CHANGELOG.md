@@ -16,6 +16,8 @@ Changed: a profile no longer says "You follow" under the name, since the Follow 
 
 Fixes: a quoted post that can't be found now says "Post not found." instead of showing "…" forever. Opening an `naddr` link, such as an Attestr link, now asks the relay the link names and the author's relays, so posts kept only there open.
 
+Fixed: memory spikes of 3 to 4 GB when many pictures loaded at once, for example after viewing large pictures in the lightbox. Pictures now decode two at a time, and Satori keeps the smaller copy it shows, so a picture you scroll back to doesn't decode again (#106).
+
 Fixed: pasting text copied in another app built like Satori (such as the Michi browser) pasted nothing, because both ran as the same process inside their Flatpak sandboxes and Satori took the copy for its own.
 
 ## 0.19.1 - 2026-12-12

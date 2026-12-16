@@ -130,6 +130,20 @@ const RETRY_ATTEMPTS: usize = 3;
 /// invoice must not queue behind pictures.
 const MAX_CONCURRENT_FETCHES: usize = 6;
 
+/// The decode gate (#106): at most two pictures decode at once. A decode
+/// holds the whole original as RGBA (a 12MP photo is 48MB, a 40MP one
+/// 160MB) plus its resize, and each waiting decode used to take its own
+/// blocking-pool thread. When the UI cache evicted a feed's pictures and
+/// they came back from disk together, forty decodes ran side by side:
+/// 7 GiB and a hundred new threads in a second, the lightbox spike
+/// measured in #130. Waiting here costs no thread.
+const MAX_CONCURRENT_DECODES: usize = 2;
+
+fn decode_gate() -> &'static tokio::sync::Semaphore {
+    static GATE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Semaphore::const_new(MAX_CONCURRENT_DECODES))
+}
+
 fn gate() -> &'static tokio::sync::Semaphore {
     static GATE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     GATE.get_or_init(|| tokio::sync::Semaphore::const_new(MAX_CONCURRENT_FETCHES))
@@ -339,12 +353,23 @@ pub async fn fetch_image(url: &str) -> Result<DecodedImage, MediaError> {
     }
 
     // Cache read-through, keyed by sha256(url). Only validated decodes are
-    // ever on disk (below), so a cache hit cannot poison the decode.
+    // ever on disk (below), so a cache hit cannot poison the decode. A
+    // stored display copy (#106) skips the decode of a large original.
     let key = cache_key(url);
     let path = cache_path(&key);
+    if let Some(stored) = read_rendition(&key).await {
+        return Ok(stored);
+    }
+    // The original is read only once it may decode: forty waiting
+    // pictures would otherwise sit in memory as compressed bytes.
+    let permit = decode_gate()
+        .acquire()
+        .await
+        .map_err(|_| MediaError::Transient)?;
     match read_cache_off_rt(path.clone()).await {
-        Ok(cached) => decode_async(cached).await,
+        Ok(cached) => decode_and_keep(&key, cached, Some(permit)).await,
         Err(_) => {
+            drop(permit);
             let body = fetch_capped(url, MAX_IMAGE_BYTES, false).await?;
             // Validate BEFORE the disk write. The write used to precede the
             // decode, so an HTML error page or truncated body keyed as an
@@ -353,7 +378,7 @@ pub async fn fetch_image(url: &str) -> Result<DecodedImage, MediaError> {
             // fresh bytes decode exactly once.) The write runs off the
             // runtime too: every 10th write triggers the trim, a stat pass
             // over a few hundred cache files plus removals.
-            let decoded = decode_async(body.clone()).await?;
+            let decoded = decode_and_keep(&key, body.clone(), None).await?;
             tokio::task::spawn_blocking(move || write_cache(&path, &body))
                 .await
                 .ok();
@@ -418,14 +443,15 @@ pub async fn heal_image(url: &str, alternates: &[String]) -> Result<DecodedImage
             last = MediaError::NotMedia;
             continue;
         }
-        let decoded = match decode_async(body.clone()).await {
+        let key = cache_key(url);
+        let decoded = match decode_and_keep(&key, body.clone(), None).await {
             Ok(d) => d,
             Err(e) => {
                 last = e;
                 continue;
             }
         };
-        let path = cache_path(&cache_key(url));
+        let path = cache_path(&key);
         tokio::task::spawn_blocking(move || write_cache(&path, &body))
             .await
             .ok();
@@ -459,7 +485,7 @@ pub async fn fetch_poster(
     }
     // Cache read-through: a sniff survives restarts.
     if let Some(png) = poster_cached(&url).await {
-        return decode_async(png).await;
+        return decode_async(png).await.map(|(d, _)| d);
     }
     // The head bytes are a partial media file BY DESIGN — they validate as
     // nothing and so never touch the image cache; only the sniffed frame
@@ -509,7 +535,7 @@ pub async fn fetch_poster(
     };
     let (_, _, png) = frame;
     poster_store(&url, &png).await;
-    decode_async(png).await
+    decode_async(png).await.map(|(d, _)| d)
 }
 
 /// A sniffed poster's cache key: namespaced apart from `fetch_image`
@@ -938,13 +964,84 @@ fn write_cache(path: &std::path::Path, body: &[u8]) {
 /// tokio rt that serves relays, zaps, and the wallet — a 12MP decode
 /// (hundreds of ms, plus the AVIF re-encode) belongs on the blocking pool,
 /// whose threads exist precisely so event-loop workers never stall.
-async fn decode_async(bytes: Vec<u8>) -> Result<DecodedImage, MediaError> {
+/// Waits at the decode gate first, so a burst queues without threads.
+async fn decode_async(bytes: Vec<u8>) -> Result<(DecodedImage, bool), MediaError> {
+    decode_permitted(bytes, None).await
+}
+
+/// [`decode_async`] for a caller that may already hold a decode permit.
+async fn decode_permitted(
+    bytes: Vec<u8>,
+    permit: Option<tokio::sync::SemaphorePermit<'static>>,
+) -> Result<(DecodedImage, bool), MediaError> {
+    let _permit = match permit {
+        Some(p) => p,
+        None => decode_gate()
+            .acquire()
+            .await
+            .map_err(|_| MediaError::Transient)?,
+    };
     tokio::task::spawn_blocking(move || decode(&bytes))
         .await
         .map_err(|_| MediaError::Transient)?
 }
 
-fn decode(bytes: &[u8]) -> Result<DecodedImage, MediaError> {
+/// Decode, and when the display copy is a re-encode (a large or AVIF
+/// original), keep it and the disc thumb beside the original (#106), so
+/// the next look reads them instead of decoding the original again.
+async fn decode_and_keep(
+    key: &str,
+    bytes: Vec<u8>,
+    permit: Option<tokio::sync::SemaphorePermit<'static>>,
+) -> Result<DecodedImage, MediaError> {
+    let (decoded, reencoded) = decode_permitted(bytes, permit).await?;
+    if reencoded {
+        let (r, t) = (rendition_path(key), thumb_path(key));
+        let body = decoded.bytes.clone();
+        let thumb = decoded.thumb.clone();
+        tokio::task::spawn_blocking(move || {
+            // The thumb first: a rendition without its thumb would paint
+            // discs from the full copy.
+            if let Some(thumb) = thumb {
+                write_cache(&t, &thumb);
+            }
+            write_cache(&r, &body);
+        })
+        .await
+        .ok();
+    }
+    Ok(decoded)
+}
+
+/// The kept display copy of a large original, if there is one. Satori wrote
+/// it after a full decode, so it's read back with only a header check.
+async fn read_rendition(key: &str) -> Option<DecodedImage> {
+    let bytes = read_cache_off_rt(rendition_path(key)).await.ok()?;
+    let thumb = read_cache_off_rt(thumb_path(key)).await.ok();
+    let format = image::guess_format(&bytes).ok()?;
+    let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+        .into_dimensions()
+        .ok()?;
+    Some(DecodedImage {
+        width,
+        height,
+        bytes,
+        format,
+        thumb,
+    })
+}
+
+fn rendition_path(key: &str) -> PathBuf {
+    cache_path(&format!("{key}-display"))
+}
+
+fn thumb_path(key: &str) -> PathBuf {
+    cache_path(&format!("{key}-thumb"))
+}
+
+/// The second value says whether the display copy is a re-encode rather
+/// than the original's own bytes.
+fn decode(bytes: &[u8]) -> Result<(DecodedImage, bool), MediaError> {
     // The ceiling is checked from the CONTAINER HEADER before any pixel
     // allocation: a 20MB compressed bomb decodes to ~1.6GB of RGBA, and the
     // byte cap bounds the compressed size, not the pixels. 40MP (~160MB of
@@ -963,8 +1060,10 @@ fn decode(bytes: &[u8]) -> Result<DecodedImage, MediaError> {
     // and yields the true dims for aspect-correct frames; the UI never
     // touches these pixels — it re-decodes from `bytes` on its own thread.
     let img = image::load_from_memory(bytes).map_err(|_| MediaError::NotMedia)?;
-    let rgba = img.to_rgba8();
-    let (mut width, mut height) = rgba.dimensions();
+    // The dimensions straight from the decode. (An RGBA copy used to be
+    // made only to read them: another full-size buffer per decode.)
+    let (mut width, mut height) = (img.width(), img.height());
+    let mut reencoded = false;
     let mut format = image::guess_format(bytes).map_err(|_| MediaError::NotMedia)?;
     let mut out = bytes.to_vec();
     // gpui's image pipeline maps png/jpeg/webp/gif only — AVIF bytes would
@@ -981,6 +1080,7 @@ fn decode(bytes: &[u8]) -> Result<DecodedImage, MediaError> {
         {
             out = png;
             format = image::ImageFormat::Png;
+            reencoded = true;
         }
     }
     // Disc thumb: only when the original dwarfs a disc — at ≤256 on the long
@@ -1033,15 +1133,19 @@ fn decode(bytes: &[u8]) -> Result<DecodedImage, MediaError> {
             format = fmt;
             width = rw;
             height = rh;
+            reencoded = true;
         }
     }
-    Ok(DecodedImage {
-        width,
-        height,
-        bytes: out,
-        format,
-        thumb,
-    })
+    Ok((
+        DecodedImage {
+            width,
+            height,
+            bytes: out,
+            format,
+            thumb,
+        },
+        reencoded,
+    ))
 }
 
 /// SSRF guard, reduced surface: https only; rejects IP literals and
@@ -1348,7 +1452,7 @@ mod tests {
 
     #[test]
     fn decode_accepts_legit_and_rejects_bomb_dimensions() {
-        let d = decode(&real_png(64, 64)).unwrap();
+        let d = decode(&real_png(64, 64)).unwrap().0;
         assert_eq!((d.width, d.height), (64, 64));
         assert!(d.thumb.is_none(), "small sources need no thumb");
 
@@ -1362,13 +1466,66 @@ mod tests {
 
     #[tokio::test]
     async fn decode_async_runs_off_the_relay_runtime() {
-        let d = decode_async(real_png(300, 200)).await.unwrap();
+        let d = decode_async(real_png(300, 200)).await.unwrap().0;
         assert_eq!((d.width, d.height), (300, 200));
         assert!(d.thumb.is_some(), "long edge > 256 ships a disc thumb");
         assert!(matches!(
             decode_async(png_header(15000, 15000)).await,
             Err(MediaError::NotMedia)
         ));
+    }
+
+    /// #106: a decode waits while the gate is full, and goes once a
+    /// permit frees, so a burst of pictures never decodes side by side.
+    #[tokio::test]
+    async fn decodes_wait_for_the_gate() {
+        let held = decode_gate()
+            .acquire_many(MAX_CONCURRENT_DECODES as u32)
+            .await
+            .unwrap();
+        let job = tokio::spawn(decode_async(real_png(300, 200)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!job.is_finished(), "a decode ran past a full gate");
+        drop(held);
+        let (d, _) = tokio::time::timeout(Duration::from_secs(10), job)
+            .await
+            .expect("the decode goes once a permit frees")
+            .unwrap()
+            .unwrap();
+        assert_eq!((d.width, d.height), (300, 200));
+    }
+
+    /// #106: a large cached picture keeps its display copy and thumb, and
+    /// the next look serves them without the original (no second decode).
+    #[tokio::test]
+    async fn a_large_picture_keeps_its_display_copy() {
+        let _env = crate::test_env::EnvGuard::new("media-display-copy");
+        let url = "https://pics.example.com/big.jpg";
+        let key = cache_key(url);
+        std::fs::create_dir_all(config::media_cache_dir()).unwrap();
+        std::fs::write(cache_path(&key), real_jpeg(3000, 2000)).unwrap();
+        let first = fetch_image(url).await.unwrap();
+        assert_eq!(first.width.max(first.height), RENDITION_MAX_EDGE);
+        assert!(rendition_path(&key).exists() && thumb_path(&key).exists());
+
+        // Without the original, only the kept copy can answer.
+        std::fs::remove_file(cache_path(&key)).unwrap();
+        let again = fetch_image(url).await.unwrap();
+        assert_eq!((again.width, again.height), (first.width, first.height));
+        assert_eq!(again.bytes, first.bytes);
+        assert!(again.thumb.is_some());
+    }
+
+    /// A picture shown as its own bytes keeps no copy beside it.
+    #[tokio::test]
+    async fn a_small_picture_keeps_no_display_copy() {
+        let _env = crate::test_env::EnvGuard::new("media-no-copy");
+        let url = "https://pics.example.com/small.png";
+        let key = cache_key(url);
+        std::fs::create_dir_all(config::media_cache_dir()).unwrap();
+        std::fs::write(cache_path(&key), real_png(300, 200)).unwrap();
+        fetch_image(url).await.unwrap();
+        assert!(!rendition_path(&key).exists());
     }
 
     fn real_jpeg(w: u32, h: u32) -> Vec<u8> {
@@ -1388,7 +1545,7 @@ mod tests {
     /// what gpui decodes). Opaque pixels take the JPEG path.
     #[test]
     fn rendition_bounds_huge_decodes() {
-        let d = decode(&real_jpeg(3000, 2000)).unwrap();
+        let d = decode(&real_jpeg(3000, 2000)).unwrap().0;
         assert_eq!(d.width.max(d.height), RENDITION_MAX_EDGE);
         let ratio = d.width as f64 / d.height as f64;
         assert!((ratio - 1.5).abs() < 0.01, "aspect kept, got {ratio}");
@@ -1403,13 +1560,13 @@ mod tests {
     #[test]
     fn rendition_preserves_alpha_and_small_originals() {
         // Small originals ride unchanged: no re-encode, no dim rewrite.
-        let d = decode(&real_png(300, 200)).unwrap();
+        let d = decode(&real_png(300, 200)).unwrap().0;
         assert_eq!((d.width, d.height), (300, 200));
         assert_eq!(d.format, image::ImageFormat::Png);
 
         // Alpha must survive the rendition (a transparent sticker, say): the
         // PNG path keeps pixels pixel-exact.
-        let d = decode(&real_png(2400, 1200)).unwrap();
+        let d = decode(&real_png(2400, 1200)).unwrap().0;
         assert_eq!(d.width.max(d.height), RENDITION_MAX_EDGE);
         assert_eq!(d.format, image::ImageFormat::Png);
         let re = image::load_from_memory(&d.bytes).unwrap().to_rgba8();
@@ -1426,7 +1583,7 @@ mod tests {
                 image::ImageFormat::Gif,
             )
             .unwrap();
-        let d = decode(&bytes).unwrap();
+        let d = decode(&bytes).unwrap().0;
         assert_eq!((d.width, d.height), (2000, 1000));
         assert_eq!(d.format, image::ImageFormat::Gif);
         assert_eq!(d.bytes, bytes, "gif bytes pass through untouched");

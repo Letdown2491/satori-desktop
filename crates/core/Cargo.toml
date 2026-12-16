@@ -42,6 +42,8 @@ zeroize = "1"
 browser = []
 
 [dev-dependencies]
+# The decode_burst probe (#106) measures with the allocator the app uses.
+mimalloc = { workspace = true }
 # The NIP-45 fixture probe only: raw COUNT frames to a live relay (the SDK's
 # count_events returns a bare usize; fixtures need the wire JSON).
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
