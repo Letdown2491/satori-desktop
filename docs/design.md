@@ -14,7 +14,7 @@ Desktop and Android release in pairs until both apps look, feel and work much th
 |---|---|---|
 | Keep your place | 0.18 | 1.7.0 |
 | Conversations | 0.19 | 1.8.0 |
-| Photos and video | 0.20 | 1.9.0 |
+| Photos and video | 0.20 | 1.8.0, with 0.19's |
 | Reliable relays | 0.21 | 1.10.0 |
 | Relay controls and people search | 0.22 | 1.11.0 |
 | Choose what you see | 0.23 | 1.12.0 |
