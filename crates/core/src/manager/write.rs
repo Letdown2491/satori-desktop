@@ -990,7 +990,7 @@ impl Core {
         reason: &str,
     ) -> PublishRx {
         let reason = reason.trim().to_string();
-        self.publish_task(move |active, tx| {
+        self.publish_task(move |active, _tx| {
             Box::pin(async move {
                 if subject == active.me() {
                     return Err(crate::error::LoginError::Other(
@@ -1005,8 +1005,19 @@ impl Core {
                     reason,
                 );
                 let signed = active.sign_report(unsigned).await?;
-                Self::commit(active, &signed, tx).await?;
+                // Commit's steps, with Attestr's relay added when the
+                // user asked for it.
                 let _ = active.pool.store.save(&signed).await;
+                crate::outbox_queue::enqueue(&signed);
+                let mut targets =
+                    crate::routing::targets(&active.pool, &active.write_relays, &signed).await;
+                if crate::nip::attestation::use_attestr_relay() {
+                    let attestr = crate::nip::attestation::ATTESTR_RELAY.to_string();
+                    if !targets.contains(&attestr) {
+                        targets.push(attestr);
+                    }
+                }
+                Self::publish_targets(active, &signed, targets).await?;
                 Ok(())
             })
         })

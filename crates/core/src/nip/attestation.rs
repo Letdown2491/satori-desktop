@@ -38,6 +38,25 @@ pub const KIND: u16 = 31871;
 /// it is garbage, not a date (Feather's bound).
 const MAX_TIME: u64 = 253_402_300_799;
 
+/// Attestr's relay: it keeps attestations and sweeps them from public
+/// relays, and Attestr publishes there. Satori asks it only when the user
+/// turns that on ([`set_use_attestr_relay`]), since it's a relay they
+/// didn't choose and each profile panel tells it whose attestations they
+/// look at.
+pub const ATTESTR_RELAY: &str = "wss://relay.attestr.xyz";
+
+static USE_ATTESTR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Also read attestations from, and publish vouches to, Attestr's relay.
+/// Each app sets it from its own settings at start and on change.
+pub fn set_use_attestr_relay(on: bool) {
+    USE_ATTESTR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn use_attestr_relay() -> bool {
+    USE_ATTESTR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The `t` tag that marks a compromised key (Nevermore's).
 const COMPROMISED_TOPIC: &str = "key-compromised";
 

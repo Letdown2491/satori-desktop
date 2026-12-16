@@ -609,13 +609,29 @@ impl Core {
                 let profiles = Self::profiles_for(&active, &first).await;
                 let _ = tx.send(FeedEvent::Attestations(first.clone(), profiles));
             }
-            // Both relay reads at once: each waits out the read budget on
-            // a relay that doesn't answer.
-            let fetched =
-                futures_util::future::join_all(filters.into_iter().map(|f| active.pool.get(f)))
-                    .await;
+            // All relay reads at once: each waits out the read budget on
+            // a relay that doesn't answer. Attestr's relay too, when the
+            // user turned it on.
+            let attestr = attestation::use_attestr_relay()
+                .then(|| vec![attestation::ATTESTR_RELAY.to_string()]);
+            let from_attestr = async {
+                let Some(urls) = &attestr else {
+                    return Vec::new();
+                };
+                futures_util::future::join_all(
+                    filters.iter().map(|f| active.pool.get_from(urls, f)),
+                )
+                .await
+            };
+            let (fetched, extra) = tokio::join!(
+                futures_util::future::join_all(filters.iter().cloned().map(|f| active.pool.get(f))),
+                from_attestr
+            );
             let mut all = saved;
             for evs in fetched.into_iter().flatten() {
+                all.extend(evs);
+            }
+            for evs in extra {
                 all.extend(evs);
             }
             // Newer versions of what was found, by author and `d`: a
@@ -633,9 +649,16 @@ impl Core {
                 if let Ok(evs) = active.pool.store.events(versions.clone()).await {
                     all.extend(evs);
                 }
-                if let Ok(evs) = active.pool.get(versions).await {
+                let (main, extra) = tokio::join!(active.pool.get(versions.clone()), async {
+                    match &attestr {
+                        Some(urls) => active.pool.get_from(urls, &versions).await,
+                        None => Default::default(),
+                    }
+                });
+                if let Ok(evs) = main {
                     all.extend(evs);
                 }
+                all.extend(extra);
             }
             let merged = keep(all);
             let same =

@@ -928,6 +928,7 @@ impl SettingsView {
         let tier_on = prefs::get_bool_or("notif_wot_tier", true);
         let collapse_on = prefs::get_bool_or("thread_collapse", true);
         let badge_on = prefs::get_bool_or("profile_badge", true);
+        let attestr_on = prefs::get_bool_or("attestr_relay", false);
         let status_line = match self.core.wot_status() {
             WotStatus::SignedOut => "Signed out, every verdict reads unknown.".to_string(),
             WotStatus::OverCap => format!(
@@ -1001,11 +1002,29 @@ impl SettingsView {
             wot_row(
                 "profile-badge",
                 "Show the profile trust badge",
-                "A quiet pill under the name: You follow / In your network / Outside \
-             your network. Unknown shows nothing.",
+                "A quiet pill under the name: In your network / Outside your network. \
+             People you follow and unknown show nothing; the Follow button already \
+             says you follow them.",
                 badge_on,
             )
             .on_click(cx.listener(|this, _, _, cx| this.toggle_wot_pref("profile_badge", cx))),
+        )
+        .child(
+            wot_row(
+                "attestr-relay",
+                "Also use Attestr's relay for attestations",
+                "Profiles also look for attestations on wss://relay.attestr.xyz, which \
+             collects them from public relays, and your vouches are published there \
+             too. It's a relay you didn't choose: each profile you open tells it \
+             whose attestations you're looking at.",
+                attestr_on,
+            )
+            .on_click(cx.listener(|_, _, _, cx| {
+                let on = !prefs::get_bool_or("attestr_relay", false);
+                prefs::set_bool("attestr_relay", on);
+                satori_core::nip::attestation::set_use_attestr_relay(on);
+                cx.notify();
+            })),
         )
     }
 

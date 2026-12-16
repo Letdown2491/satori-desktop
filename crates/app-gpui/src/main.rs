@@ -431,6 +431,11 @@ fn main() {
         crate::prefs::apply_text_prefs();
         cx.set_global(desktop);
         let core = Arc::new(Core::new());
+        // Attestr's relay for attestations (#148): off unless turned on.
+        satori_core::nip::attestation::set_use_attestr_relay(crate::prefs::get_bool_or(
+            "attestr_relay",
+            false,
+        ));
         // The last draft save may still be on its way to disk. On the app,
         // not a view: the window's views can be gone before the quit.
         let drafts = core.clone();
