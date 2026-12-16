@@ -342,12 +342,11 @@ impl ProfileView {
                 self.status.clear();
                 self.error = None;
                 self.want_names(&self.notes, cx);
-                // Attestations about them (#148): once, naming the notes
-                // this page shows (a key-change post is usually recent).
+                // Attestations about them (#148): once, now that their
+                // newest notes are stored (a key-change post is recent).
                 if !self.attestations_asked {
                     self.attestations_asked = true;
-                    let ids = self.notes.iter().map(|n| n.id).collect();
-                    self.pump(self.core.attestations_about(self.who, ids), cx);
+                    self.pump(self.core.attestations_about(self.who), cx);
                 }
             }
             // The strips' next page (endless scroll): dedupe by id — the
@@ -404,7 +403,7 @@ impl ProfileView {
     /// those in your network first. The rest (outside it, or not yet
     /// known: unknown never reads as outside) fold behind a Show row. Nothing at all renders when no one has said anything.
     fn attestation_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use satori_core::nip::attestation::{self, Status};
+        use satori_core::nip::attestation;
         const NETWORK_ROWS: usize = 3;
         const OUTSIDE_ROWS: usize = 5;
         if self.attestations.is_empty() {
@@ -425,15 +424,13 @@ impl ProfileView {
             .as_ref()
             .map(|p| p.display())
             .unwrap_or_else(|| "this person".to_string());
-        let all_valid = network
-            .iter()
-            .all(|ev| attestation::parse(ev).is_some_and(|a| a.status == Status::Valid));
-        let title = match network.len() {
-            0 => format!("Attestations about {name}"),
-            1 if all_valid => format!("1 person in your network vouches for {name}"),
-            n if all_valid => format!("{n} people in your network vouch for {name}"),
-            1 => format!("1 attestation about {name} from your network"),
-            n => format!("{n} attestations about {name} from your network"),
+        let sum = attestation::summary(network.iter().copied());
+        let title = match (sum.attestations, sum.people) {
+            (0, _) => format!("Attestations about {name}"),
+            (_, 1) if sum.all_valid => format!("1 person in your network vouches for {name}"),
+            (_, n) if sum.all_valid => format!("{n} people in your network vouch for {name}"),
+            (1, _) => format!("1 attestation about {name} from your network"),
+            (n, _) => format!("{n} attestations about {name} from your network"),
         };
         let row = |ev: &Event| -> Option<AnyElement> {
             let a = attestation::parse(ev)?;

@@ -275,6 +275,30 @@ pub fn newest(events: Vec<Event>) -> Vec<Event> {
         .collect()
 }
 
+/// What a set of attestations says, for a panel's title: how many
+/// different people made them, and whether every one is valid. One
+/// person attesting a post and the profile is one voucher, not two.
+pub struct Summary {
+    pub people: usize,
+    pub attestations: usize,
+    pub all_valid: bool,
+}
+
+pub fn summary<'a>(events: impl IntoIterator<Item = &'a Event>) -> Summary {
+    let mut people: HashSet<PublicKey> = HashSet::new();
+    let (mut attestations, mut all_valid) = (0, true);
+    for ev in events {
+        people.insert(ev.pubkey);
+        attestations += 1;
+        all_valid &= parse(ev).is_some_and(|a| a.status == Status::Valid);
+    }
+    Summary {
+        people: people.len(),
+        attestations,
+        all_valid,
+    }
+}
+
 /// Whether an attestation is about `who`: a person attestation of them,
 /// a target they authored, one of their notes in `notes`, or a `p` tag
 /// naming them (some issuers tag the attested event's author).
@@ -313,6 +337,41 @@ mod tests {
 
     fn hex(n: u8) -> String {
         format!("{n:02x}").repeat(32)
+    }
+
+    #[test]
+    fn summary_counts_people_not_attestations() {
+        let bob = Keys::generate();
+        let carol = Keys::generate();
+        let id = "a".repeat(64);
+        let evs = [
+            signed(
+                &bob,
+                vec![vec!["d", "1"], vec!["e", &id], vec!["s", "valid"]],
+                "",
+                10,
+            ),
+            signed(
+                &bob,
+                vec![
+                    vec!["d", "2"],
+                    vec!["p", &carol.public_key().to_hex()],
+                    vec!["s", "vouched"],
+                ],
+                "",
+                11,
+            ),
+        ];
+        let s = summary(&evs);
+        assert_eq!((s.people, s.attestations, s.all_valid), (1, 2, true));
+        let more = [signed(
+            &carol,
+            vec![vec!["d", "3"], vec!["e", &id], vec!["s", "invalid"]],
+            "",
+            12,
+        )];
+        let s = summary(evs.iter().chain(&more));
+        assert_eq!((s.people, s.attestations, s.all_valid), (2, 3, false));
     }
 
     #[test]

@@ -542,32 +542,44 @@ impl Core {
     }
 
     /// Attestations about `who` (kind 31871, #148): person attestations
-    /// naming them and attestations of `notes`, their notes the profile
-    /// already shows. Asked of the relays the profile page already uses,
-    /// never a provider, so it tells no one more than opening the
-    /// profile does. Store hits come back with what the relays add.
-    pub fn attestations_about(self: &Arc<Self>, who: PublicKey, notes: Vec<EventId>) -> FeedRx {
+    /// naming them, and attestations of their newest notes in the store
+    /// (the profile page's own read has just put them there). Asked of
+    /// the relays the profile page already uses, never a provider, so it
+    /// tells no one more than opening the profile does.
+    ///
+    /// Two sends, like own_lists: the store's answer at once, then the
+    /// store's and the relays' together, unless the relays added nothing.
+    /// An empty first send is skipped, so a panel never flashes "nothing".
+    pub fn attestations_about(self: &Arc<Self>, who: PublicKey) -> FeedRx {
         use crate::nip::attestation;
-        self.feed_task(move |active| {
-            Box::pin(async move {
-                let kind = Kind::Custom(attestation::KIND);
-                let limit = crate::outbox::QUERY_LIMIT;
-                let mut filters = vec![Filter::new().kind(kind).pubkey(who).limit(limit)];
-                // A bounded ask: the notes a profile page has loaded.
-                let notes: Vec<EventId> = notes.into_iter().take(ATTESTED_NOTES_CAP).collect();
-                if !notes.is_empty() {
-                    filters.push(Filter::new().kind(kind).events(notes.clone()).limit(limit));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let this = Arc::clone(self);
+        self.rt.spawn(async move {
+            let active = match this.active().await {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = tx.send(FeedEvent::Failed(e.to_string()));
+                    return;
                 }
-                let mut found: Vec<Event> = Vec::new();
-                for filter in filters {
-                    if let Ok(saved) = active.pool.store.events(filter.clone()).await {
-                        found.extend(saved);
-                    }
-                    if let Ok(fetched) = active.pool.get(filter).await {
-                        found.extend(fetched);
-                    }
-                }
-                let wanted: std::collections::HashSet<EventId> = notes.into_iter().collect();
+            };
+            let kind = Kind::Custom(attestation::KIND);
+            let limit = crate::outbox::QUERY_LIMIT;
+            let mut filters = vec![Filter::new().kind(kind).pubkey(who).limit(limit)];
+            // A bounded ask: the notes a profile page shows first.
+            let notes: Vec<EventId> = active
+                .pool
+                .store
+                .feed_page(&[who], None, ATTESTED_NOTES_CAP)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|n| n.id)
+                .collect();
+            if !notes.is_empty() {
+                filters.push(Filter::new().kind(kind).events(notes.clone()).limit(limit));
+            }
+            let wanted: std::collections::HashSet<EventId> = notes.into_iter().collect();
+            let keep = |mut found: Vec<Event>| {
                 found.retain(|ev| {
                     !crate::nip40::is_expired(ev)
                         && !crate::deletions::is_deleted(ev)
@@ -575,10 +587,36 @@ impl Core {
                         && attestation::is_about(ev, &who, &wanted)
                 });
                 found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-                let found = attestation::newest(found);
-                let profiles = Self::profiles_for(active, &found).await;
-                Ok(FeedEvent::Attestations(found, profiles))
-            })
-        })
+                attestation::newest(found)
+            };
+            let mut saved: Vec<Event> = Vec::new();
+            for filter in &filters {
+                if let Ok(evs) = active.pool.store.events(filter.clone()).await {
+                    saved.extend(evs);
+                }
+            }
+            let first = keep(saved.clone());
+            if !first.is_empty() {
+                let profiles = Self::profiles_for(&active, &first).await;
+                let _ = tx.send(FeedEvent::Attestations(first.clone(), profiles));
+            }
+            // Both relay reads at once: each waits out the read budget on
+            // a relay that doesn't answer.
+            let fetched =
+                futures_util::future::join_all(filters.into_iter().map(|f| active.pool.get(f)))
+                    .await;
+            let mut all = saved;
+            for evs in fetched.into_iter().flatten() {
+                all.extend(evs);
+            }
+            let merged = keep(all);
+            let same =
+                merged.len() == first.len() && merged.iter().zip(&first).all(|(a, b)| a.id == b.id);
+            if !same || first.is_empty() {
+                let profiles = Self::profiles_for(&active, &merged).await;
+                let _ = tx.send(FeedEvent::Attestations(merged, profiles));
+            }
+        });
+        rx
     }
 }
