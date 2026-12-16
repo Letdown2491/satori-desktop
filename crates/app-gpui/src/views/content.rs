@@ -1750,7 +1750,7 @@ fn og_card(
 /// inline-able (video.rs gates — strict Tor and YouTube stay browser
 /// links), else the browser.
 #[allow(clippy::too_many_arguments)] // the box's inputs, spelled out
-fn video_tile(
+fn video_tile<V: EventEmitter<Nav> + 'static>(
     url: &str,
     poster: Option<&str>,
     blurhash: Option<&str>,
@@ -1759,6 +1759,7 @@ fn video_tile(
     shape: Option<(u32, u32)>,
     (lo, hi): (f32, f32),
     ctx: &Body,
+    handle: &Entity<V>,
 ) -> AnyElement {
     let url_for_open = url.to_string();
     let mime_for_open = mime.map(str::to_string);
@@ -1786,77 +1787,82 @@ fn video_tile(
         crate::video::learn_shape(url, v.aspect_ratio());
         let paused_now = v.paused();
         let browser_target = url.to_string();
-        return sized(div().id(seg_id("video-player", url)))
-            .flex_none()
-            .relative()
-            .overflow_hidden()
-            .rounded(px(theme::R_MEDIA))
-            .border_1()
-            .border_color(rgb(theme::hairline()))
-            .bg(rgb(0x000000))
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crate::video::element(&v, box_w, box_h)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(theme::panel()))
-                    .opacity(0.9)
-                    .child(
-                        div()
-                            .id(seg_id("vp-toggle", url))
-                            .cursor_pointer()
-                            .text_size(px(theme::T_UI))
-                            .text_color(rgb(theme::ink()))
-                            .on_click(|_, _, cx| {
-                                cx.stop_propagation();
-                                crate::video::toggle(cx);
-                            })
-                            .child(if paused_now { "▶" } else { "⏸" }),
-                    )
-                    .child(
-                        div()
-                            .id(seg_id("vp-close", url))
-                            .cursor_pointer()
-                            .text_size(px(theme::T_UI))
-                            .text_color(rgb(theme::muted()))
-                            .hover(|s| s.text_color(rgb(theme::ink())))
-                            .on_click(|_, _, cx| {
-                                cx.stop_propagation();
-                                crate::video::close(cx);
-                            })
-                            .child("✕"),
-                    )
-                    .child(
-                        div()
-                            .id(seg_id("vp-browser", url))
-                            .cursor_pointer()
-                            .text_size(px(theme::T_UI))
-                            .text_color(rgb(theme::muted()))
-                            .hover(|s| s.text_color(rgb(theme::ink())))
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                if crate::views::content::web_url(&browser_target) {
-                                    cx.open_url(&browser_target);
-                                }
-                            })
-                            .child("↗"),
-                    ),
-            )
-            .into_any_element();
+        return media_menu_on(
+            sized(div().id(seg_id("video-player", url))),
+            url,
+            true,
+            handle,
+        )
+        .flex_none()
+        .relative()
+        .overflow_hidden()
+        .rounded(px(theme::R_MEDIA))
+        .border_1()
+        .border_color(rgb(theme::hairline()))
+        .bg(rgb(0x000000))
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::video::element(&v, box_w, box_h)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .py_1()
+                .bg(rgb(theme::panel()))
+                .opacity(0.9)
+                .child(
+                    div()
+                        .id(seg_id("vp-toggle", url))
+                        .cursor_pointer()
+                        .text_size(px(theme::T_UI))
+                        .text_color(rgb(theme::ink()))
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                            crate::video::toggle(cx);
+                        })
+                        .child(if paused_now { "▶" } else { "⏸" }),
+                )
+                .child(
+                    div()
+                        .id(seg_id("vp-close", url))
+                        .cursor_pointer()
+                        .text_size(px(theme::T_UI))
+                        .text_color(rgb(theme::muted()))
+                        .hover(|s| s.text_color(rgb(theme::ink())))
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                            crate::video::close(cx);
+                        })
+                        .child("✕"),
+                )
+                .child(
+                    div()
+                        .id(seg_id("vp-browser", url))
+                        .cursor_pointer()
+                        .text_size(px(theme::T_UI))
+                        .text_color(rgb(theme::muted()))
+                        .hover(|s| s.text_color(rgb(theme::ink())))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if crate::views::content::web_url(&browser_target) {
+                                cx.open_url(&browser_target);
+                            }
+                        })
+                        .child("↗"),
+                ),
+        )
+        .into_any_element();
     }
 
     // Opening: the pipeline is building (Video::new can take seconds). The
@@ -1898,40 +1904,45 @@ fn video_tile(
         .and_then(satori_core::gifs::mp4_from_original)
         .is_some_and(|mp4| mp4 == url)
         && !crate::desktop::reduced_motion();
-    let frame = sized(div().id(seg_id("video-tile", url)))
-        .cursor_pointer()
-        .flex_none()
-        .overflow_hidden()
-        .rounded(px(theme::R_MEDIA))
-        .border_1()
-        .border_color(rgb(theme::hairline()))
-        .bg(rgb(theme::panel()))
-        .when(gif_twin, |d| {
-            let mp4 = url.to_string();
-            d.on_hover(move |hovered: &bool, _, cx| {
-                if *hovered {
-                    crate::video::want_preview(&mp4);
-                    let mp4_dwell = mp4.clone();
-                    cx.spawn(async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(300))
-                            .await;
-                        // The cursor moved on during the dwell.
-                        if crate::video::preview_want().as_deref() != Some(mp4_dwell.as_str()) {
-                            return;
-                        }
-                        cx.update(|app| crate::video::open_preview(mp4_dwell.clone(), app));
-                    })
-                    .detach();
-                } else {
-                    crate::video::unwant_preview(&mp4, cx);
-                }
-            })
+    let frame = media_menu_on(
+        sized(div().id(seg_id("video-tile", url))),
+        url,
+        true,
+        handle,
+    )
+    .cursor_pointer()
+    .flex_none()
+    .overflow_hidden()
+    .rounded(px(theme::R_MEDIA))
+    .border_1()
+    .border_color(rgb(theme::hairline()))
+    .bg(rgb(theme::panel()))
+    .when(gif_twin, |d| {
+        let mp4 = url.to_string();
+        d.on_hover(move |hovered: &bool, _, cx| {
+            if *hovered {
+                crate::video::want_preview(&mp4);
+                let mp4_dwell = mp4.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(300))
+                        .await;
+                    // The cursor moved on during the dwell.
+                    if crate::video::preview_want().as_deref() != Some(mp4_dwell.as_str()) {
+                        return;
+                    }
+                    cx.update(|app| crate::video::open_preview(mp4_dwell.clone(), app));
+                })
+                .detach();
+            } else {
+                crate::video::unwant_preview(&mp4, cx);
+            }
         })
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            crate::video::open(url_for_open.clone(), mime_for_open.clone(), cx);
-        });
+    })
+    .on_click(move |_, _, cx| {
+        cx.stop_propagation();
+        crate::video::open(url_for_open.clone(), mime_for_open.clone(), cx);
+    });
     // The preview ladder (D32, reordered D72): the publisher's poster (now
     // OUR uploads embed one — D38's grab at attach time), then a locally
     // sniffed first frame — a real frame beats an impression — and the
@@ -2214,6 +2225,7 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
                 video_shape(ctx, dims, url, poster.as_deref()),
                 (80.0, 560.0),
                 ctx,
+                handle,
             )
             .into_any_element(),
             MediaAsset::Audio {
@@ -2294,6 +2306,7 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
                     video_shape(ctx, dims, &url, poster.as_deref()),
                     (240.0, 480.0),
                     ctx,
+                    handle,
                 ));
             }
             MediaAsset::Audio {
@@ -2320,6 +2333,23 @@ fn dim_or(media: &media::Snapshot, url: &str, dim: Option<(u32, u32)>) -> Option
         .or(dim.filter(|d| d.0 > 0))
 }
 
+/// A right-click on a picture or video opens its own menu (#128: Save,
+/// Copy address) instead of the post's.
+fn media_menu_on<E: InteractiveElement, V: EventEmitter<Nav> + 'static>(
+    el: E,
+    url: &str,
+    video: bool,
+    handle: &Entity<V>,
+) -> E {
+    let url = url.to_string();
+    let handle = handle.clone();
+    el.on_mouse_down(gpui::MouseButton::Right, move |down, _, cx| {
+        cx.stop_propagation();
+        let (url, at) = (url.clone(), down.position);
+        handle.update(cx, |_, cx| cx.emit(Nav::OpenMediaMenu(url, video, at)));
+    })
+}
+
 /// One gallery tile: the picture when the shared cache has it, a quiet
 /// loading frame otherwise; click opens the lightbox at this index. `w`:
 /// `None` fills the column, `Some(px)` fixes a strip-tile width. `alt`:
@@ -2336,9 +2366,9 @@ fn media_tile<V: EventEmitter<Nav> + 'static>(
     ctx: &Body,
     handle: &Entity<V>,
 ) -> AnyElement {
+    let frame = media_menu_on(div().id(seg_id("media", url)), url, false, handle);
     let handle = handle.clone();
-    let frame = div()
-        .id(seg_id("media", url))
+    let frame = frame
         .cursor_pointer()
         .flex_none()
         .overflow_hidden()

@@ -1924,6 +1924,52 @@ impl Core {
         })
     }
 
+    /// A sharper copy of a picture for the lightbox (#128): the original
+    /// at `edge` pixels on its long side. Never kept on disk.
+    pub fn sharp_image(
+        self: &Arc<Self>,
+        url: String,
+        edge: u32,
+    ) -> mpsc::UnboundedReceiver<
+        std::result::Result<crate::media::DecodedImage, crate::media::MediaError>,
+    > {
+        self.task_once(move || Box::pin(async move { crate::media::sharp_image(&url, edge).await }))
+    }
+
+    /// The original file of a picture, for Save image (#128).
+    pub fn picture_original(
+        self: &Arc<Self>,
+        url: String,
+    ) -> mpsc::UnboundedReceiver<std::result::Result<Vec<u8>, crate::media::MediaError>> {
+        self.task_once(move || Box::pin(async move { crate::media::original_bytes(&url).await }))
+    }
+
+    /// Download a video to `dest` (#128, Save video): progress until it's
+    /// done, cancelled through `cancel`, or failed.
+    pub fn download_video(
+        self: &Arc<Self>,
+        url: String,
+        dest: std::path::PathBuf,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> mpsc::UnboundedReceiver<crate::media::Download> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.rt.spawn(async move {
+            let step = tx.clone();
+            let last = std::sync::atomic::AtomicU64::new(0);
+            let end = crate::media::download(&url, dest, cancel, move |done, total| {
+                // A progress note per quarter megabyte is plenty.
+                let prev = last.load(std::sync::atomic::Ordering::Relaxed);
+                if done - prev >= 256 * 1024 || Some(done) == total {
+                    last.store(done, std::sync::atomic::Ordering::Relaxed);
+                    let _ = step.send(crate::media::Download::Progress(done, total));
+                }
+            })
+            .await;
+            let _ = tx.send(end);
+        });
+        rx
+    }
+
     /// `who`'s media servers (kind 10063), looked up once in a while: a
     /// feed with several dead pictures from one author asks once.
     async fn media_servers_of(&self, who: PublicKey) -> Vec<String> {

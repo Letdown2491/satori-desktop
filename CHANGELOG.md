@@ -16,6 +16,10 @@ Changed: a profile no longer says "You follow" under the name, since the Follow 
 
 Fixes: a quoted post that can't be found now says "Post not found." instead of showing "…" forever. Opening an `naddr` link, such as an Attestr link, now asks the relay the link names and the author's relays, so posts kept only there open.
 
+Saving pictures and videos. Right-click a picture or video for Save image or Save video, or use Save in the lightbox. A picture saves its original file. A video downloads with its progress at the bottom of the window and a Stop button, and a video whose address names its hash is checked against it (#128).
+
+Sharper pictures in the lightbox on high-resolution screens. The lightbox loads a copy sized to the window for the picture it shows, and drops it when you move on. On a 1080p screen nothing changes (#128).
+
 Pictures from a Blossom server that went away now come back: Satori looks for the same file on the author's other media servers (NIP-B7), checks it against the hash in its address, and shows it in posts, the lightbox and profile pictures (#143).
 
 Fixed: memory spikes of 3 to 4 GB when many pictures loaded at once, for example after viewing large pictures in the lightbox. Pictures now decode two at a time, and Satori keeps the smaller copy it shows, so a picture you scroll back to doesn't decode again (#106).

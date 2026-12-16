@@ -440,6 +440,21 @@ pub enum ShellEvent {
 
 /// The open post menu (D146): the post, where it opened, and whether
 /// Delete has been clicked once (it asks, the way Sign out does).
+/// A picture's or video's menu (#128): Save, and Copy address.
+struct MediaMenu {
+    url: String,
+    video: bool,
+    at: Point<Pixels>,
+}
+
+/// A video being saved (#128): its file name, progress and a way to stop.
+struct VideoSave {
+    name: String,
+    done: u64,
+    total: Option<u64>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 struct PostMenu {
     ev: Event,
     at: Point<Pixels>,
@@ -474,6 +489,10 @@ pub struct Shell {
     /// The lightbox overlay — full-screen image viewer over any pane
     /// (lightbox.rs: Esc/‹/› keys, click closes).
     lightbox: Option<(Vec<String>, usize)>,
+    /// The sharper copy the open lightbox picture is shown from, when the
+    /// window needs more than the display copy (#128). Forgotten the
+    /// moment the lightbox moves on or closes.
+    lightbox_sharp: Option<String>,
     /// The video overlay (Phase 3) — full-screen player over any pane:
     /// the URL + its imeta mime (the inline gate rode the Nav).
     video_overlay: Option<(String, Option<String>)>,
@@ -494,6 +513,8 @@ pub struct Shell {
     hold: Option<HoldToast>,
     /// The post menu (D146), when open.
     post_menu: Option<PostMenu>,
+    media_menu: Option<MediaMenu>,
+    video_save: Option<VideoSave>,
     /// A post menu action's one-line confirmation ("Copied link"), with
     /// when it appeared; it clears after [`NOTICE_FOR`].
     notice: Option<(String, std::time::Instant)>,
@@ -577,12 +598,15 @@ impl Shell {
             focused_once: false,
             refocus: false,
             lightbox: None,
+            lightbox_sharp: None,
             video_overlay: None,
             zap_overlay: None,
             pay_overlay: None,
             reply_overlay: None,
             hold: None,
             post_menu: None,
+            media_menu: None,
+            video_save: None,
             notice: None,
             notif_unread: false,
             outbox_pending: 0,
@@ -732,6 +756,14 @@ impl Shell {
             Nav::OpenWallet => this.open_wallet(cx),
             Nav::Pop => this.back(cx),
             Nav::SetTheme(dark) => this.set_theme(*dark, cx),
+            Nav::OpenMediaMenu(url, video, at) => {
+                this.media_menu = Some(MediaMenu {
+                    url: url.clone(),
+                    video: *video,
+                    at: *at,
+                });
+                cx.notify();
+            }
             Nav::OpenPostMenu(ev, at) => {
                 this.post_menu = Some(PostMenu {
                     ev: (**ev).clone(),
@@ -2146,6 +2178,34 @@ impl Shell {
         cx.notify();
     }
 
+    /// The lightbox's sharper copy (#128, D144): asked for when the window
+    /// shows the picture larger than its display copy, in device pixels;
+    /// the last one is dropped when the picture, the window or the
+    /// lightbox changes. On a 1080p screen nothing changes.
+    fn want_lightbox_sharp(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let want = self.lightbox.as_ref().and_then(|(urls, idx)| {
+            let url = urls.get(*idx)?;
+            let snap = media::Snapshot::new(cx);
+            let viewport = window.viewport_size();
+            sharp_edge(
+                (f32::from(viewport.width), f32::from(viewport.height)),
+                window.scale_factor(),
+                snap.size(url)?,
+                snap.original(url)?,
+            )
+            .map(|edge| media::sharp_key(url, edge))
+        });
+        if want != self.lightbox_sharp {
+            if let Some(old) = self.lightbox_sharp.take() {
+                media::forget(&old, cx);
+            }
+            self.lightbox_sharp = want;
+        }
+        if let Some(key) = &self.lightbox_sharp {
+            media::fetch(&self.core, key.clone(), cx.entity_id(), cx);
+        }
+    }
+
     fn lightbox_nav(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some((urls, idx)) = self.lightbox.as_mut()
             && !urls.is_empty()
@@ -2426,6 +2486,9 @@ impl Shell {
         {
             media::fetch(&self.core, url.clone(), cx.entity_id(), cx);
             shell_pins.push(url.clone());
+        }
+        if let Some(key) = &self.lightbox_sharp {
+            shell_pins.push(key.clone());
         }
         if !shell_pins.is_empty() {
             // repin, not pin: the shell's owner set is exactly this list
@@ -2734,6 +2797,7 @@ impl Render for Shell {
         // column. Narrow windows scroll the row horizontally — the
         // columns keep their measure (the owner's amendment to D68's
         // collapse fork).
+        self.want_lightbox_sharp(window, cx);
         let rail = self.rail(cx);
         let content: AnyElement = if self.workspace_up() {
             self.workspace(cx).into_any_element()
@@ -2761,6 +2825,12 @@ impl Render for Shell {
                 }
                 // The lightbox owns the keyboard while it's up: Esc closes it
                 // instead of popping the pane; arrows page through.
+                // An open picture menu (#128) takes Esc first.
+                if shell.media_menu.is_some() && ev.keystroke.key == "escape" {
+                    shell.media_menu = None;
+                    cx.notify();
+                    return;
+                }
                 if shell.lightbox.is_some() {
                     match ev.keystroke.key.as_str() {
                         "escape" => shell.lightbox = None,
@@ -2885,7 +2955,13 @@ impl Render for Shell {
             .child(content)
             .when(self.hold.is_some(), |d| d.child(self.hold_toast(cx)))
             .when_some(self.lightbox.clone(), |d, (urls, idx)| {
-                d.child(lightbox_overlay(&urls, idx, window.viewport_size(), cx))
+                d.child(lightbox_overlay(
+                    &urls,
+                    idx,
+                    self.lightbox_sharp.as_deref(),
+                    window.viewport_size(),
+                    cx,
+                ))
             })
             .when_some(self.video_overlay.clone(), |d, (url, _mime)| {
                 d.child(video_overlay(&url, cx))
@@ -2900,8 +2976,14 @@ impl Render for Shell {
                 d.child(card_overlay("pay", card, 340., None, cx))
             })
             .when(self.notice.is_some(), |d| d.child(self.notice_toast()))
+            .when(self.video_save.is_some(), |d| {
+                d.child(self.video_save_bar(cx))
+            })
             .when(self.post_menu.is_some(), |d| {
                 d.child(self.post_menu_layer(cx))
+            })
+            .when(self.media_menu.is_some(), |d| {
+                d.child(self.media_menu_layer(cx))
             })
             // A feed header menu's catcher (D161): over everything, under
             // the menu (which is deferred), so a click anywhere else,
@@ -3559,6 +3641,238 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The picture and video menu (#128): Save, then Copy address, at the
+    /// pointer, closed by any outside click.
+    fn media_menu_layer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = self.media_menu.as_ref() else {
+            return div().into_any_element();
+        };
+        let close = cx.listener(|shell, _, _, cx| {
+            shell.media_menu = None;
+            cx.notify();
+        });
+        let catcher = div()
+            .id("media-menu-catcher")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|shell, _, _, cx| {
+                    shell.media_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_click(close);
+        let (save, video) = if menu.video {
+            ("Save video…", true)
+        } else {
+            ("Save image…", false)
+        };
+        let url = menu.url.clone();
+        let copy = menu.url.clone();
+        let card = div()
+            .occlude()
+            .w(px(200.0))
+            .rounded(px(theme::R_INPUT))
+            .border_1()
+            .border_color(rgb(theme::hairline()))
+            .bg(rgb(theme::washi()))
+            .shadow_md()
+            .py(px(4.0))
+            .child(Self::me_row(
+                save,
+                "media-menu-save",
+                theme::ink(),
+                cx.listener(move |shell, _, _, cx| {
+                    shell.media_menu = None;
+                    if video {
+                        shell.save_video(url.clone(), cx);
+                    } else {
+                        shell.save_picture(url.clone(), cx);
+                    }
+                }),
+            ))
+            .child(Self::me_row(
+                "Copy address",
+                "media-menu-copy",
+                theme::ink(),
+                cx.listener(move |shell, _, _, cx| {
+                    shell.media_menu = None;
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                    shell.show_notice("Copied address", cx);
+                }),
+            ));
+        div()
+            .absolute()
+            .inset_0()
+            .child(catcher)
+            .child(deferred(
+                anchored()
+                    .position(menu.at)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(card),
+            ))
+            .into_any_element()
+    }
+
+    /// Save image (#128, D144): the original file, which the media cache
+    /// usually holds already, through the desktop's save dialog.
+    pub(crate) fn save_picture(&mut self, url: String, cx: &mut Context<Self>) {
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let bytes = {
+                let mut rx = core.picture_original(url.clone());
+                rx.recv().await
+            };
+            let Some(Ok(bytes)) = bytes else {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.show_notice("Couldn't get the image. Try again in a moment.", cx)
+                });
+                return;
+            };
+            let name = save_name(&url, satori_core::media::picture_extension(&bytes));
+            let path = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().set_file_name(name).save_file() })
+                .await;
+            let Some(path) = path else {
+                return; // cancelled
+            };
+            let written = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&path, &bytes) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.show_notice(
+                    if written.is_ok() {
+                        "Image saved"
+                    } else {
+                        "Couldn't save the image there."
+                    },
+                    cx,
+                )
+            });
+        })
+        .detach();
+    }
+
+    /// Save video (#128, D144): a real download, since videos stream and
+    /// are never stored whole. The bar at the bottom shows its progress
+    /// and can stop it. One at a time.
+    pub(crate) fn save_video(&mut self, url: String, cx: &mut Context<Self>) {
+        if self.video_save.is_some() {
+            self.show_notice("A video is already being saved.", cx);
+            return;
+        }
+        let core = self.core.clone();
+        cx.spawn(async move |this, cx| {
+            let name = save_name(&url, "mp4");
+            let shown = name.clone();
+            let path = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().set_file_name(name).save_file() })
+                .await;
+            let Some(path) = path else {
+                return; // cancelled
+            };
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started = this.update(cx, |shell, cx| {
+                if shell.video_save.is_some() {
+                    return false;
+                }
+                shell.video_save = Some(VideoSave {
+                    name: shown,
+                    done: 0,
+                    total: None,
+                    cancel: cancel.clone(),
+                });
+                cx.notify();
+                true
+            });
+            if !matches!(started, Ok(true)) {
+                return;
+            }
+            let mut rx = core.download_video(url, path, cancel);
+            while let Some(step) = rx.recv().await {
+                use satori_core::media::Download;
+                let ended = this.update(cx, |shell, cx| {
+                    match &step {
+                        Download::Progress(done, total) => {
+                            if let Some(s) = shell.video_save.as_mut() {
+                                s.done = *done;
+                                s.total = *total;
+                            }
+                            cx.notify();
+                            return false;
+                        }
+                        Download::Done => shell.show_notice("Video saved", cx),
+                        Download::Cancelled => shell.show_notice("Stopped saving the video.", cx),
+                        Download::Failed(why) => shell.show_notice(why, cx),
+                    }
+                    shell.video_save = None;
+                    cx.notify();
+                    true
+                });
+                if !matches!(ended, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The video download's bar (#128): name, progress and Stop.
+    fn video_save_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (name, progress) = match &self.video_save {
+            Some(s) => {
+                let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+                let progress = match s.total {
+                    Some(t) if t > 0 => format!("{:.0} of {:.0} MB", mb(s.done), mb(t)),
+                    _ => format!("{:.0} MB", mb(s.done)),
+                };
+                (s.name.clone(), progress)
+            }
+            None => (String::new(), String::new()),
+        };
+        div()
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(16.))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(theme::R_EMBED))
+                    .border_1()
+                    .border_color(rgb(theme::hairline()))
+                    .bg(rgb(theme::panel()))
+                    .px_4()
+                    .py_2()
+                    .text_size(px(theme::T_UI))
+                    .text_color(rgb(theme::ink()))
+                    .child(format!("Saving {name} · {progress}"))
+                    .child(
+                        div()
+                            .id("video-save-stop")
+                            .a11y_button("Stop saving the video")
+                            .cursor_pointer()
+                            .text_color(rgb(theme::muted()))
+                            .hover(|s| s.text_color(rgb(theme::ink())))
+                            .on_click(cx.listener(|shell, _, _, _| {
+                                if let Some(s) = &shell.video_save {
+                                    s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }))
+                            .child("Stop"),
+                    ),
+            )
+    }
+
     /// Carry out a post menu pick. Copies are instant; mutes, pins and
     /// deletes publish, and say so if they fail.
     fn post_menu_pick(&mut self, action: post_menu::Action, cx: &mut Context<Self>) {
@@ -3683,7 +3997,11 @@ impl Shell {
             .absolute()
             .left(px(0.))
             .right(px(0.))
-            .bottom(px(if self.hold.is_some() { 60. } else { 16. }))
+            .bottom(px(if self.hold.is_some() || self.video_save.is_some() {
+                60.
+            } else {
+                16.
+            }))
             .flex()
             .justify_center()
             .child(
@@ -3961,6 +4279,55 @@ fn lightbox_fit(window: (f32, f32), picture: (u32, u32)) -> Option<(f32, f32)> {
     Some((pw * scale, ph * scale))
 }
 
+/// The long edge of the sharper copy a lightbox picture needs (#128), in
+/// device pixels, rounded up to a 256 step so small resizes reuse it; never
+/// past the original. None when the display copy is already (nearly)
+/// enough: within a tenth of what the window shows.
+fn sharp_edge(
+    window: (f32, f32),
+    scale: f32,
+    shown: (u32, u32),
+    original: (u32, u32),
+) -> Option<u32> {
+    let shown_long = shown.0.max(shown.1);
+    let original_long = original.0.max(original.1);
+    if original_long <= shown_long {
+        return None;
+    }
+    let (w, h) = lightbox_fit(window, original)?;
+    let needed = (w.max(h) * scale).ceil() as u32;
+    if needed <= shown_long + shown_long / 10 {
+        return None;
+    }
+    Some((needed.div_ceil(256) * 256).min(original_long))
+}
+
+/// A file name for saving `url` (#128): its last path segment, cleaned,
+/// with `ext` added when it has none.
+fn save_name(url: &str, ext: &str) -> String {
+    let last = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let clean: String = last
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(80)
+        .collect();
+    let clean = clean.trim_matches('.');
+    if clean.is_empty() {
+        return format!("satori.{ext}");
+    }
+    if clean.contains('.') {
+        clean.to_string()
+    } else {
+        format!("{clean}.{ext}")
+    }
+}
+
 /// The lightbox's close click (✕ and the dark area).
 fn lightbox_close(
     cx: &mut Context<Shell>,
@@ -4006,14 +4373,20 @@ fn lightbox_pager(
 fn lightbox_overlay(
     urls: &[String],
     idx: usize,
+    sharp: Option<&str>,
     viewport: gpui::Size<Pixels>,
     cx: &mut Context<Shell>,
 ) -> impl IntoElement {
     let snap = media::Snapshot::new(cx);
     let n = urls.len();
     let url = urls.get(idx);
-    let png = url.and_then(|u| snap.png(u));
-    let fit = url.and_then(|u| snap.size(u)).and_then(|size| {
+    // The sharper copy once it's here, the display copy until then (#128).
+    let png = sharp
+        .and_then(|k| snap.png(k))
+        .or_else(|| url.and_then(|u| snap.png(u)));
+    // Fitted at the original's size, so a shrunk display copy no longer
+    // caps how large the picture shows.
+    let fit = url.and_then(|u| snap.original(u)).and_then(|size| {
         lightbox_fit(
             (f32::from(viewport.width), f32::from(viewport.height)),
             size,
@@ -4021,6 +4394,8 @@ fn lightbox_overlay(
     });
     let caption = format!("{} / {}", idx + 1, n);
     let close = lightbox_close;
+    let save_url = url.cloned().unwrap_or_default();
+    let menu_url = save_url.clone();
     let pager = lightbox_pager;
     let picture = match (png, fit) {
         // Sized to fit, so the dark area around it is the backdrop. A
@@ -4030,6 +4405,18 @@ fn lightbox_overlay(
             .w(px(w))
             .h(px(h))
             .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |shell, down: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    shell.media_menu = Some(MediaMenu {
+                        url: menu_url.clone(),
+                        video: false,
+                        at: down.position,
+                    });
+                    cx.notify();
+                }),
+            )
             .child(img(p).size_full().object_fit(ObjectFit::Contain))
             .into_any_element(),
         (Some(p), None) => img(p)
@@ -4068,14 +4455,35 @@ fn lightbox_overlay(
                 )
                 .child(
                     div()
-                        .id("lb-close")
-                        .a11y_button("Close")
-                        .cursor_pointer()
-                        .px_2()
-                        .text_size(px(theme::T_UI))
-                        .text_color(rgb(0xb8b2a6))
-                        .on_click(close(cx))
-                        .child("✕"),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("lb-save")
+                                .a11y_button("Save image")
+                                .cursor_pointer()
+                                .px_2()
+                                .text_size(px(theme::T_SMALL))
+                                .text_color(rgb(0xb8b2a6))
+                                .hover(|s| s.text_color(rgb(0xf4efe6)))
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    cx.stop_propagation();
+                                    shell.save_picture(save_url.clone(), cx);
+                                }))
+                                .child("Save…"),
+                        )
+                        .child(
+                            div()
+                                .id("lb-close")
+                                .a11y_button("Close")
+                                .cursor_pointer()
+                                .px_2()
+                                .text_size(px(theme::T_UI))
+                                .text_color(rgb(0xb8b2a6))
+                                .on_click(close(cx))
+                                .child("✕"),
+                        ),
                 ),
         )
         // The rest of the window: pagers flanking the picture. The middle
@@ -4235,6 +4643,52 @@ mod tests {
             Some((300.0, 200.0))
         );
         assert_eq!(super::lightbox_fit((1920.0, 1080.0), (0, 200)), None);
+    }
+
+    /// #128: a sharper copy only when the window shows more than the
+    /// display copy holds, in device pixels, never past the original.
+    #[test]
+    fn the_lightbox_asks_for_a_sharper_copy_only_when_it_shows() {
+        let shown = (2048, 1024);
+        let original = (6000, 3000);
+        // 1080p at 1x: the display copy is enough.
+        assert_eq!(
+            super::sharp_edge((1920.0, 1080.0), 1.0, shown, original),
+            None
+        );
+        // The same window at 2x (4K): about 3520 device pixels wide.
+        let edge = super::sharp_edge((1920.0, 1080.0), 2.0, shown, original).unwrap();
+        assert!(edge >= 3520 && edge.is_multiple_of(256) && edge <= 6000);
+        // Never past the original.
+        assert_eq!(
+            super::sharp_edge((1920.0, 1080.0), 2.0, shown, (2600, 1300)),
+            Some(2600)
+        );
+        // A picture that wasn't shrunk has nothing sharper.
+        assert_eq!(
+            super::sharp_edge((1920.0, 1080.0), 2.0, (1200, 800), (1200, 800)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_saved_file_is_named_from_its_address() {
+        assert_eq!(
+            super::save_name("https://cdn.example/a/photo.jpg?x=1", "png"),
+            "photo.jpg"
+        );
+        assert_eq!(
+            super::save_name("https://cdn.example/abc123", "mp4"),
+            "abc123.mp4"
+        );
+        assert_eq!(
+            super::save_name("https://cdn.example/", "jpg"),
+            "satori.jpg"
+        );
+        assert_eq!(
+            super::save_name("https://cdn.example/..%2F..", "jpg"),
+            "2F.jpg"
+        );
     }
 }
 

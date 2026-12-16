@@ -74,6 +74,12 @@ pub struct DecodedImage {
     /// for a 28px circle without this. None when the original is already
     /// small (the full decode is cheap) or the re-encode failed.
     pub thumb: Option<Vec<u8>>,
+    /// The original's own size. `width`/`height` are the display copy's,
+    /// which is smaller for a picture over RENDITION_MAX_EDGE; this says
+    /// whether a sharper copy exists (the lightbox, #128) and keeps the
+    /// shape for layout. The display copy's size when the original isn't
+    /// at hand.
+    pub original: (u32, u32),
 }
 
 /// Why a fetch failed. The distinction is the UI's retry policy: Transient
@@ -458,6 +464,208 @@ pub async fn heal_image(url: &str, alternates: &[String]) -> Result<DecodedImage
         return Ok(decoded);
     }
     Err(last)
+}
+
+/// The original file of a picture (#128, Save image): the media cache's
+/// copy when it has one, else fetched, checked as a picture and cached.
+pub async fn original_bytes(url: &str) -> Result<Vec<u8>, MediaError> {
+    if !is_safe_media_url(url) {
+        return Err(MediaError::NotMedia);
+    }
+    let key = cache_key(url);
+    let path = cache_path(&key);
+    if let Ok(cached) = read_cache_off_rt(path.clone()).await {
+        return Ok(cached);
+    }
+    let body = fetch_capped(url, MAX_IMAGE_BYTES, false).await?;
+    decode_and_keep(&key, body.clone(), None).await?;
+    let kept = body.clone();
+    tokio::task::spawn_blocking(move || write_cache(&path, &kept))
+        .await
+        .ok();
+    Ok(body)
+}
+
+/// A file extension for a picture's bytes, for the save dialog's name.
+pub fn picture_extension(bytes: &[u8]) -> &'static str {
+    match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::Gif) => "gif",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(image::ImageFormat::Avif) => "avif",
+        _ => "jpg",
+    }
+}
+
+/// The longest edge a sharper copy is made at: an 8K screen's width. More
+/// than that is never visible and only costs memory.
+const SHARP_MAX_EDGE: u32 = 7680;
+
+/// A sharper copy of a picture for the lightbox (#128, D144): the original
+/// shrunk to `edge` on its long side, never enlarged, made on demand and
+/// never kept on disk. The UI drops it when the lightbox moves on.
+pub async fn sharp_image(url: &str, edge: u32) -> Result<DecodedImage, MediaError> {
+    let bytes = original_bytes(url).await?;
+    let _permit = decode_gate()
+        .acquire()
+        .await
+        .map_err(|_| MediaError::Transient)?;
+    let edge = edge.clamp(1, SHARP_MAX_EDGE);
+    tokio::task::spawn_blocking(move || sharp_decode(&bytes, edge))
+        .await
+        .map_err(|_| MediaError::Transient)?
+}
+
+fn sharp_decode(bytes: &[u8], edge: u32) -> Result<DecodedImage, MediaError> {
+    let (w0, h0) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| MediaError::NotMedia)?
+        .into_dimensions()
+        .map_err(|_| MediaError::NotMedia)?;
+    if w0 as u64 * h0 as u64 > MAX_PIXELS {
+        return Err(MediaError::NotMedia);
+    }
+    let format = image::guess_format(bytes).map_err(|_| MediaError::NotMedia)?;
+    // An animation would freeze in a re-encode, and the display copy
+    // already is the original.
+    if format == image::ImageFormat::Gif {
+        return decode(bytes).map(|(d, _)| d);
+    }
+    let img = image::load_from_memory(bytes).map_err(|_| MediaError::NotMedia)?;
+    let img = if w0.max(h0) > edge {
+        img.resize(edge, edge, image::imageops::FilterType::CatmullRom)
+    } else {
+        img
+    };
+    let (width, height) = (img.width(), img.height());
+    let mut out = Vec::new();
+    let format = if img.color().has_alpha() {
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .map_err(|_| MediaError::NotMedia)?;
+        image::ImageFormat::Png
+    } else {
+        img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut out, 90,
+        ))
+        .map_err(|_| MediaError::NotMedia)?;
+        image::ImageFormat::Jpeg
+    };
+    Ok(DecodedImage {
+        width,
+        height,
+        bytes: out,
+        format,
+        thumb: None,
+        original: (w0, h0),
+    })
+}
+
+/// The largest video Satori saves: past this it's not a post's video.
+pub const MAX_VIDEO_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// How a video download went (#128, Save video). The words are the user's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Download {
+    /// Bytes so far, and the total when the server said.
+    Progress(u64, Option<u64>),
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+/// Download `url` to `dest`, reporting progress, until done or `cancel`
+/// is set (#128). Videos stream and are never stored whole, so this is a
+/// real download through the guarded client. When the address names the
+/// file's SHA-256 (Blossom), the file must match it. On any failure the
+/// partial file is removed.
+pub async fn download(
+    url: &str,
+    dest: PathBuf,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: impl Fn(u64, Option<u64>),
+) -> Download {
+    use sha2::Digest;
+    if !is_safe_media_url(url) {
+        return Download::Failed("Satori can't download from that address.".into());
+    }
+    let res = match guarded_get(url, None).await {
+        Ok(r) => r,
+        Err(MediaError::Transient) => {
+            return Download::Failed(
+                "The server didn't answer. Check your connection and try again.".into(),
+            );
+        }
+        Err(MediaError::NotMedia) => {
+            return Download::Failed("The server doesn't have this video any more.".into());
+        }
+    };
+    let total = res.content_length();
+    if total.is_some_and(|t| t > MAX_VIDEO_BYTES) {
+        return Download::Failed("This video is too large to save.".into());
+    }
+    let file = {
+        let dest = dest.clone();
+        tokio::task::spawn_blocking(move || std::fs::File::create(dest)).await
+    };
+    let Ok(Ok(mut file)) = file else {
+        return Download::Failed("Satori couldn't write the file there.".into());
+    };
+    let expected = blossom_target(url).map(|(hash, _)| hash);
+    let mut hasher = sha2::Sha256::new();
+    let mut res = res;
+    let mut done: u64 = 0;
+    let mut batch: Vec<u8> = Vec::with_capacity(1 << 20);
+    let outcome = loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break Download::Cancelled;
+        }
+        let chunk = match res.chunk().await {
+            Ok(Some(c)) => Some(c),
+            Ok(None) => None,
+            Err(_) => {
+                break Download::Failed(
+                    "The download stopped partway. Check your connection and try again.".into(),
+                );
+            }
+        };
+        if let Some(c) = &chunk {
+            done += c.len() as u64;
+            if done > MAX_VIDEO_BYTES {
+                break Download::Failed("This video is too large to save.".into());
+            }
+            if expected.is_some() {
+                hasher.update(c);
+            }
+            batch.extend_from_slice(c);
+        }
+        // Write in batches of about a megabyte, off the runtime.
+        if batch.len() >= 1 << 20 || (chunk.is_none() && !batch.is_empty()) {
+            let data = std::mem::take(&mut batch);
+            let written = tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                file.write_all(&data).map(|_| file)
+            })
+            .await;
+            match written {
+                Ok(Ok(f)) => file = f,
+                _ => break Download::Failed("Satori couldn't write the file there.".into()),
+            }
+            batch = Vec::with_capacity(1 << 20);
+        }
+        progress(done, total);
+        if chunk.is_none() {
+            break match expected {
+                Some(hash) if hex(&hasher.finalize()) != hash => Download::Failed(
+                    "The file didn't match its address, so it wasn't saved.".into(),
+                ),
+                _ => Download::Done,
+            };
+        }
+    };
+    if outcome != Download::Done {
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(dest)).await;
+    }
+    outcome
 }
 
 /// The whole poster job (D32, D72's fourth rung): cache read-through, the
@@ -1022,12 +1230,27 @@ async fn read_rendition(key: &str) -> Option<DecodedImage> {
     let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
         .into_dimensions()
         .ok()?;
+    // The original's header only: a few bytes, never its pixels.
+    let original_path = cache_path(key);
+    let original = tokio::task::spawn_blocking(move || {
+        image::ImageReader::open(original_path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or((width, height));
     Some(DecodedImage {
         width,
         height,
         bytes,
         format,
         thumb,
+        original,
     })
 }
 
@@ -1143,6 +1366,7 @@ fn decode(bytes: &[u8]) -> Result<(DecodedImage, bool), MediaError> {
             bytes: out,
             format,
             thumb,
+            original: (w0, h0),
         },
         reencoded,
     ))
@@ -1526,6 +1750,24 @@ mod tests {
         std::fs::write(cache_path(&key), real_png(300, 200)).unwrap();
         fetch_image(url).await.unwrap();
         assert!(!rendition_path(&key).exists());
+    }
+
+    /// #128: the lightbox's sharper copy is shrunk to the asked edge,
+    /// never enlarged, and carries the original's size.
+    #[test]
+    fn a_sharp_copy_fits_the_edge_and_never_grows() {
+        let big = sharp_decode(&real_jpeg(3000, 2000), 2560).unwrap();
+        assert_eq!((big.width, big.height), (2560, 1707));
+        assert_eq!(big.original, (3000, 2000));
+        let small = sharp_decode(&real_jpeg(1200, 800), 2560).unwrap();
+        assert_eq!((small.width, small.height), (1200, 800));
+    }
+
+    /// A save dialog's file name gets the picture's own type.
+    #[test]
+    fn a_picture_names_its_extension() {
+        assert_eq!(picture_extension(&real_png(10, 10)), "png");
+        assert_eq!(picture_extension(&real_jpeg(10, 10)), "jpg");
     }
 
     fn real_jpeg(w: u32, h: u32) -> Vec<u8> {

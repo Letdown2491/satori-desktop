@@ -47,6 +47,9 @@ pub struct CachedImage {
     pub png: Png,
     pub thumb: Option<Png>,
     pub size: (u32, u32),
+    /// The original picture's size (#128): larger than `size` when the
+    /// display copy was shrunk.
+    pub original: (u32, u32),
 }
 
 /// Render-time view of the shared cache (D13 rule: snapshot, don't read
@@ -103,6 +106,12 @@ impl Snapshot {
     /// Decoded (w, h) — None until the fetch lands.
     pub fn size(&self, url: &str) -> Option<(u32, u32)> {
         self.ready.get(url).map(|c| c.size)
+    }
+
+    /// The original picture's (w, h), larger than [`Self::size`] when the
+    /// display copy was shrunk (#128).
+    pub fn original(&self, url: &str) -> Option<(u32, u32)> {
+        self.ready.get(url).map(|c| c.original)
     }
 
     pub fn not_media(&self, url: &str) -> bool {
@@ -473,7 +482,39 @@ pub fn cached_from_decoded(d: DecodedImage) -> Option<CachedImage> {
             .thumb
             .map(|t| Arc::new(Image::from_bytes(ImageFormat::Png, t))),
         size: (d.width, d.height),
+        original: d.original,
     })
+}
+
+/// The cache key of a sharper copy of `url` at `edge` pixels on its long
+/// side (#128): the lightbox's, made on demand and dropped with [`forget`].
+pub fn sharp_key(url: &str, edge: u32) -> String {
+    format!("sharp:{edge}:{url}")
+}
+
+/// Drop one entry and gpui's decoded copy of it now, rather than waiting
+/// for eviction (#128: the lightbox's sharper copy when it moves on).
+pub fn forget(key: &str, cx: &mut gpui::App) {
+    let png = {
+        let cache = cx.global_mut::<Cache>();
+        let removed = cache.map.borrow_mut().remove(key);
+        cache.order.borrow_mut().retain(|k| k != key);
+        cache.touched.borrow_mut().remove(key);
+        match removed {
+            Some(Entry::Ready(c)) => {
+                let (w, h) = c.size;
+                cache
+                    .bytes
+                    .set(cache.bytes.get().saturating_sub(w as u64 * h as u64 * 4));
+                cache.epoch.set(cache.epoch.get() + 1);
+                Some(c.png)
+            }
+            _ => None,
+        }
+    };
+    if let Some(png) = png {
+        ImageSource::Image(png).remove_asset(cx);
+    }
 }
 
 /// The thumb entry's cache key — a NUL keeps it off real-URL space. Avatars
@@ -602,8 +643,16 @@ pub fn fetch(core: &Arc<Core>, url: String, view: EntityId, cx: &mut gpui::App) 
         Plain,
         Blurhash(String),
         Poster(String),
+        /// A sharper copy for the lightbox (#128): [`sharp_key`].
+        Sharp(String, u32),
     }
-    let kind = if let Some(h) = url.strip_prefix("blurhash:") {
+    let kind = if let Some((edge, page)) = url
+        .strip_prefix("sharp:")
+        .and_then(|rest| rest.split_once(':'))
+        .and_then(|(edge, page)| Some((edge.parse::<u32>().ok()?, page)))
+    {
+        Kind::Sharp(page.to_string(), edge)
+    } else if let Some(h) = url.strip_prefix("blurhash:") {
         Kind::Blurhash(h.to_string())
     } else if let Some(v) = url.strip_prefix("poster:") {
         Kind::Poster(v.to_string())
@@ -726,6 +775,15 @@ pub fn fetch(core: &Arc<Core>, url: String, view: EntityId, cx: &mut gpui::App) 
                         .unwrap_or(Err(MediaError::Transient));
                         landing_state(outcome, next_backoff)
                     }
+                    Kind::Sharp(page, edge) => {
+                        let rx = core2.sharp_image(page, edge);
+                        let outcome = {
+                            let mut rx = rx;
+                            rx.recv().await
+                        }
+                        .unwrap_or(Err(MediaError::Transient));
+                        landing_state(outcome, next_backoff)
+                    }
                     // A blurhash is decoded LOCALLY — no network at all.
                     // A hash that won't decode is NotMedia (terminal for
                     // the session): a poisoned tag can't spin.
@@ -817,6 +875,7 @@ pub fn fetch(core: &Arc<Core>, url: String, view: EntityId, cx: &mut gpui::App) 
                                         png: t,
                                         thumb: None,
                                         size: THUMB_DIMS,
+                                        original: THUMB_DIMS,
                                     }),
                                 ) {
                                     let (ow, oh) = oc.size;
@@ -966,6 +1025,7 @@ mod tests {
             png: Arc::new(Image::from_bytes(ImageFormat::Png, Vec::new())),
             thumb: None,
             size: (w, h),
+            original: (w, h),
         })
     }
 
@@ -1302,6 +1362,7 @@ mod tests {
                 png: thumb_arc.clone(),
                 thumb: None,
                 size: THUMB_DIMS,
+                original: THUMB_DIMS,
             }),
         );
         cache.order.borrow_mut().push_back(thumb_key("me"));
@@ -1342,6 +1403,7 @@ mod tests {
                 png: Arc::new(Image::from_bytes(ImageFormat::Png, b"full-bytes".to_vec())),
                 thumb: Some(field_arc),
                 size: (1000, 1000),
+                original: (1000, 1000),
             }),
         );
         cache.map.borrow_mut().insert(
@@ -1350,6 +1412,7 @@ mod tests {
                 png: entry_arc.clone(),
                 thumb: None,
                 size: THUMB_DIMS,
+                original: THUMB_DIMS,
             }),
         );
         let snap = Snapshot::from_cache(&cache);

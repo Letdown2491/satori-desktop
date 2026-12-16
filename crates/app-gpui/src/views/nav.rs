@@ -56,4 +56,7 @@ pub enum Nav {
     /// The post menu (D146): the ⋮ button or a right-click on a post. The
     /// shell draws it at the window position and carries out the pick.
     OpenPostMenu(Box<Event>, gpui::Point<gpui::Pixels>),
+    /// A picture's or video's own menu (#128): a right-click on it. The
+    /// bool says it's a video.
+    OpenMediaMenu(String, bool, gpui::Point<gpui::Pixels>),
 }

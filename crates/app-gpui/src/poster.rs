@@ -98,6 +98,7 @@ pub fn decoded_dynamic(img: image::DynamicImage) -> Option<satori_core::media::D
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .ok()?;
     Some(satori_core::media::DecodedImage {
+        original: (w, h),
         width: w,
         height: h,
         bytes: png,
