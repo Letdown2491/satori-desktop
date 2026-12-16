@@ -141,6 +141,12 @@ fn chip_label(t: NotifType) -> &'static str {
 /// send, not what we're sent).
 const ZAP_MSG_DISPLAY_CAP: usize = 280;
 
+/// Who a notification is from: a zap's sender, not the wallet server
+/// that signed its receipt.
+fn actor(ev: &Event) -> PublicKey {
+    satori_core::notifications::actor(ev)
+}
+
 fn action_parts(t: NotifType, ev: &Event) -> (&'static str, Option<String>) {
     const CAP: usize = 4096;
     struct PartsMemo {
@@ -544,7 +550,7 @@ impl NotificationsView {
         let mut painted: Vec<String> = Vec::new();
         for row in visible[win_start..win_end].iter() {
             let Row::Note(ev, _) = row else { continue };
-            if let Some(p) = self.profiles.get(&ev.pubkey)
+            if let Some(p) = self.profiles.get(&actor(ev))
                 && !p.picture.is_empty()
                 && !painted.contains(&p.picture)
             {
@@ -731,7 +737,7 @@ impl NotificationsView {
         let missing: Vec<PublicKey> = notifs
             .iter()
             .flat_map(|n| {
-                let mut pks = vec![n.pubkey];
+                let mut pks = vec![actor(n)];
                 pks.extend(content::mention_pks_cached(n));
                 pks
             })
@@ -757,7 +763,7 @@ impl NotificationsView {
             .core
             .suppressed_notifications()
             .iter()
-            .map(|s| s.event.pubkey)
+            .map(|s| actor(&s.event))
             .filter(|pk| !self.profiles.contains_key(pk))
             .collect();
         if missing.is_empty() {
@@ -960,7 +966,7 @@ fn notif_card(
     cx: &mut gpui::App,
     handle: Entity<NotificationsView>,
 ) -> gpui::AnyElement {
-    let key = ev.pubkey;
+    let key = actor(ev);
     let name = content::display_name(profiles.get(&key), &key);
     let picture = profiles
         .get(&key)
@@ -1044,7 +1050,7 @@ fn notif_card(
             Some(verb_el),
             time,
             format!("notif-{idx}"),
-            Some(ev.pubkey),
+            Some(key),
             seal,
             handle.clone(),
         ));
@@ -1271,7 +1277,7 @@ impl Render for NotificationsView {
         let receipts: Vec<(String, String, String, String)> = suppressed
             .iter()
             .map(|s| {
-                let key = s.event.pubkey;
+                let key = actor(&s.event);
                 let name = content::display_name(self.profiles.get(&key), &key);
                 (
                     name,
@@ -1374,7 +1380,7 @@ impl Render for NotificationsView {
                                     // can't loop a render. (pin_window's
                                     // old comment claimed notif_card did
                                     // this — it never did.)
-                                    if let Some(p) = profiles.get(&ev.pubkey)
+                                    if let Some(p) = profiles.get(&actor(ev))
                                         && !p.picture.is_empty()
                                     {
                                         media::fetch(

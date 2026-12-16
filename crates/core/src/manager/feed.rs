@@ -1041,8 +1041,10 @@ impl Core {
         let mut seen: std::collections::HashSet<PublicKey> = std::collections::HashSet::new();
         let mut authors: Vec<PublicKey> = Vec::with_capacity(notes.len());
         for e in notes {
-            if seen.insert(e.pubkey) {
-                authors.push(e.pubkey);
+            // A zap's person is its sender, not the receipt's signer.
+            let who = crate::notifications::actor(e);
+            if seen.insert(who) {
+                authors.push(who);
             }
         }
         let mut mentions = 0usize;

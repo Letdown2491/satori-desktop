@@ -94,7 +94,10 @@ impl Core {
                 cached.retain(|ev| !nip40::is_expired(ev) && !deletions::is_deleted(ev));
                 {
                     let muted = this.muted.lock();
-                    cached.retain(|ev| !muted.contains(&ev.pubkey));
+                    cached.retain(|ev| {
+                        !muted.contains(&ev.pubkey)
+                            && !muted.contains(&crate::notifications::actor(ev))
+                    });
                 }
                 // The WoT tier (WS4): out-of-network reactions/reposts come
                 // out as receipts — the cached phase's list rides the same
@@ -250,6 +253,7 @@ impl Core {
                             // already verified; the page now does too).
                             && notif_about_me(ev, &me, &my_note_ids)
                             && !muted.contains(&ev.pubkey)
+                            && !muted.contains(&crate::notifications::actor(ev))
                             // A stranger's thumbs-down is pure agitation
                             // (notifications.ts): never shown. +/emoji stay.
                             && !(u16::from(ev.kind) == 7 && ev.content.trim() == "-")

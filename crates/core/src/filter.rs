@@ -714,6 +714,11 @@ pub fn judge(ev: &Event) -> Option<Reason> {
     if is_muted(&ev.pubkey) {
         return Some(Reason::Muted);
     }
+    // A zap is from its sender, not the wallet server that signed the
+    // receipt: muting someone hides their zaps too.
+    if ev.kind == Kind::Custom(9735) && is_muted(&crate::notifications::actor(ev)) {
+        return Some(Reason::Muted);
+    }
     if is_thread_muted(ev) {
         return Some(Reason::Thread);
     }

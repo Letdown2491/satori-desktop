@@ -26,6 +26,31 @@ pub struct ZapInfo {
     pub message: String,
 }
 
+/// Who a notification is from. A zap receipt is signed by the recipient's
+/// wallet server, so a zap is from the sender its receipt names; an
+/// anonymous zap, or anything else, is from its author. Memoized, since
+/// reading a receipt checks a signature.
+pub fn actor(ev: &Event) -> PublicKey {
+    if ev.kind != Kind::Custom(9735) {
+        return ev.pubkey;
+    }
+    const CAP: usize = 4096;
+    static MEMO: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<EventId, PublicKey>>,
+    > = std::sync::OnceLock::new();
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some(pk) = memo.lock().get(&ev.id) {
+        return *pk;
+    }
+    let pk = parse_zap_receipt(ev).sender.unwrap_or(ev.pubkey);
+    let mut m = memo.lock();
+    if m.len() >= CAP {
+        m.clear();
+    }
+    m.insert(ev.id, pk);
+    pk
+}
+
 /// Millisats from a bolt11 invoice's human-readable part
 /// (notifications.ts msatsFromBolt11): `lnbc<digits>[munp]1…`.
 /// Also the receipt-side amount authority for the wallet's LNURL check (D20).
@@ -188,5 +213,48 @@ mod tests {
         forged.sig = Signature::from_hex(&"f".repeat(128)).unwrap();
         let info = parse_zap_receipt(&receipt_for(&forged));
         assert_eq!(info.message, "");
+    }
+
+    /// A zap is from the person who sent it, not the wallet server that
+    /// signed the receipt ("Zapper zapped 21 sats").
+    #[test]
+    fn a_zap_is_from_its_sender() {
+        let sender = Keys::generate();
+        let wallet = Keys::generate();
+        let recipient = Keys::generate().public_key();
+        let request = sender
+            .sign_event(UnsignedEvent::new(
+                sender.public_key(),
+                Timestamp::now(),
+                Kind::Custom(9734),
+                [
+                    Tag::custom("p", [recipient.to_string()]),
+                    Tag::custom("amount", ["21000"]),
+                ],
+                "",
+            ))
+            .unwrap();
+        let receipt = |description: String| {
+            wallet
+                .sign_event(UnsignedEvent::new(
+                    wallet.public_key(),
+                    Timestamp::now(),
+                    Kind::Custom(9735),
+                    [
+                        Tag::custom("p", [recipient.to_string()]),
+                        Tag::custom("description", [description]),
+                        Tag::custom("bolt11", ["lnbc210n1xyz"]),
+                    ],
+                    "",
+                ))
+                .unwrap()
+        };
+        let zap = receipt(serde_json::to_string(&request).unwrap());
+        assert_eq!(actor(&zap), sender.public_key());
+        // No readable request: the receipt's signer is all there is.
+        let bare = receipt(String::new());
+        assert_eq!(actor(&bare), wallet.public_key());
+        // Anything else is from its author.
+        assert_eq!(actor(&request), sender.public_key());
     }
 }
