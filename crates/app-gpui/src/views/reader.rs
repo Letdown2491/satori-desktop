@@ -493,7 +493,8 @@ pub(crate) fn render_block<V: EventEmitter<Nav> + 'static>(
             block_item(rule, theme::S4).into_any_element()
         }
         markdown::Block::Image { url } => {
-            block_item(image_tile(&url, ctx.media), theme::S4).into_any_element()
+            let room = crate::room::of(handle.entity_id()).0;
+            block_item(image_tile(&url, ctx.media, room), theme::S4).into_any_element()
         }
     }
 }
@@ -581,19 +582,21 @@ pub(crate) fn md_flow<V: EventEmitter<Nav> + 'static>(
 /// One image tile: the media frame at a fixed reading height — media_tile
 /// semantics, fed by the shared cache. (pub(crate): the composer's article
 /// preview renders its cover with the same tile.)
-pub(crate) fn image_tile(url: &str, snap: &media::Snapshot) -> Div {
+/// An article's picture or cover (#98): its whole shape in the pane's
+/// width (`room`, less the frame's padding), never cropped and never
+/// enlarged past its own size. An article shows tall pictures whole.
+pub(crate) fn image_tile(url: &str, snap: &media::Snapshot, room: f32) -> Div {
     let png = snap.png(url);
-    // Aspect-correct once the bytes are in (reading column content::COL_W
-    // minus the frame's side padding); a provisional box until then.
-    let height = snap
-        .size(url)
-        .filter(|(w, _)| *w > 0)
-        .map_or(360.0, |(w, h)| {
-            ((content::COL_W - 32.0) * h as f32 / w as f32).clamp(80.0, 560.0)
-        });
+    let pb = content::picture_box(
+        (room - 32.0).max(120.0),
+        snap.size(url),
+        snap.original(url),
+        true,
+    );
     let frame = div()
-        .w_full()
-        .h(px(height))
+        .w(px(pb.w))
+        .max_w_full()
+        .h(px(pb.h))
         .flex_none()
         .overflow_hidden()
         .rounded(px(theme::R_EMBED))
@@ -601,7 +604,7 @@ pub(crate) fn image_tile(url: &str, snap: &media::Snapshot) -> Div {
         .border_color(rgb(theme::hairline()))
         .bg(rgb(theme::panel()));
     match png {
-        Some(png) => frame.child(img(png).size_full()),
+        Some(png) => frame.child(img(png).size_full().object_fit(gpui::ObjectFit::Contain)),
         None => frame,
     }
 }
@@ -792,7 +795,11 @@ impl Render for ArticleView {
                             )
                             .into_any_element(),
                             2 if cover.is_some() => block_item(
-                                image_tile(cover.as_deref().unwrap_or(""), &media),
+                                image_tile(
+                                    cover.as_deref().unwrap_or(""),
+                                    &media,
+                                    crate::room::of(handle.entity_id()).0,
+                                ),
                                 theme::S5,
                             )
                             .into_any_element(),

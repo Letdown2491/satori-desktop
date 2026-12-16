@@ -3522,7 +3522,12 @@ impl Composer {
                             ),
                         theme::S5,
                     ))
-                    .children(cover.map(|c| block_item(image_tile(&c, &snap), theme::S5)))
+                    .children(cover.map(|c| {
+                        block_item(
+                            image_tile(&c, &snap, crate::room::of(cx.entity_id()).0),
+                            theme::S5,
+                        )
+                    }))
                     .when(!summary.is_empty(), |d| {
                         d.child(block_item(
                             div()

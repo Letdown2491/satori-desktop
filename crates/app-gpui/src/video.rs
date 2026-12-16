@@ -416,11 +416,12 @@ pub fn video_box(width: f32, shape: Option<(u32, u32)>, lo: f32, hi: f32) -> (f3
     }
 }
 
-/// The boxes already shown, by video and width: worked out once, so a
-/// poster or frame landing later, or playback starting or ending, never
-/// changes a video's size on screen (#113). A shape playback reveals is
-/// saved for videos not yet shown (`learn_shape`). #98 revisits this.
-type Boxes = std::collections::HashMap<(String, u32), (f32, f32)>;
+/// The boxes already shown, by video, width and height limit: worked out
+/// once, so a poster or frame landing later, or playback starting or
+/// ending, never changes a video's size on screen (#113). Only resizing
+/// the window or column does (#98), since that changes the key. A shape
+/// playback reveals is saved for videos not yet shown (`learn_shape`).
+type Boxes = std::collections::HashMap<(String, u32, u32), (f32, f32)>;
 static BOXES: RwLock<Option<Boxes>> = RwLock::new(None);
 static LEARNED: RwLock<Option<std::collections::HashMap<String, f32>>> = RwLock::new(None);
 const BOXES_CAP: usize = 4096;
@@ -434,7 +435,7 @@ pub fn locked_box(
     lo: f32,
     hi: f32,
 ) -> (f32, f32) {
-    let key = (url.to_string(), width.round() as u32);
+    let key = (url.to_string(), width.round() as u32, hi.round() as u32);
     if let Some(b) = BOXES
         .read()
         .ok()

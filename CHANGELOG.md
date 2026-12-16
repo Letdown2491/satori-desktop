@@ -16,6 +16,8 @@ Changed: a profile no longer says "You follow" under the name, since the Follow 
 
 Fixes: a quoted post that can't be found now says "Post not found." instead of showing "…" forever. Opening an `naddr` link, such as an Attestr link, now asks the relay the link names and the author's relays, so posts kept only there open.
 
+Pictures and videos in their real shape. They're no longer cropped or padded with bars, and they fit the column they're in, narrow or wide. Small pictures stay their own size. In feeds, a picture taller than a 3:4 portrait shows its top with a note saying how much is hidden; opening the post or the picture shows all of it. Videos keep one size from the moment they appear, and a tall video gets narrower instead of growing past the window. Photo carousels keep one size, so the arrows stay put (#98).
+
 Saving pictures and videos. Right-click a picture or video for Save image or Save video, or use Save in the lightbox. A picture saves its original file. A video downloads with its progress at the bottom of the window and a Stop button, and a video whose address names its hash is checked against it (#128).
 
 Sharper pictures in the lightbox on high-resolution screens. The lightbox loads a copy sized to the window for the picture it shows, and drops it when you move on. On a 1080p screen nothing changes (#128).

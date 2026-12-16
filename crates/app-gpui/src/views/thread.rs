@@ -204,6 +204,8 @@ impl ThreadView {
         crate::theme::watch_list(cx, |v: &Self| &v.list);
         crate::timefmt::watch(cx); // repaint on mode/height change
         crate::video::watch(cx); // repaint on player open/toggle/close
+        // The opened post shows tall pictures whole (#98).
+        crate::room::set_whole(cx.entity_id());
         let engagement = engagement::Engagement::new(&core);
         let view = Self {
             core,

@@ -15,6 +15,7 @@ mod media_guard;
 mod og;
 mod poster;
 mod prefs;
+mod room;
 #[cfg(test)]
 mod scroll_tests;
 mod theme;

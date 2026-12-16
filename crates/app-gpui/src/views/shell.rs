@@ -49,6 +49,7 @@ impl Pane {
     /// urls still pinned by another surface ride on.
     fn release_media(&self, cx: &mut Context<Shell>) {
         media::release(self.id(), cx);
+        crate::room::forget(self.id());
     }
 
     /// The pane's entity id: which home feed or column a Nav came from.
@@ -3062,7 +3063,7 @@ impl Shell {
             .when(self.signer_down, |d| {
                 d.child(states::offline_pill("Signer unreachable, reads still work"))
             })
-            .child(Self::pane_element(pane))
+            .child(Self::measured(pane))
             // The me menu (D78): catcher + card over the avatar slot. It
             // mounts in BOTH content wrappers (this and workspace) — the
             // wrapper's left edge is the rail's right edge, which a
@@ -3113,7 +3114,7 @@ impl Shell {
         }
         for i in 0..self.columns.len() {
             let label = self.column_label(&self.columns[i].kind);
-            let element = Self::pane_element(&self.columns[i].pane);
+            let element = Self::measured(&self.columns[i].pane);
             // The column's measure: the persisted width, else the reading
             // column's — never squeezed by the row (it scrolls instead).
             let col_w = self.columns[i]
@@ -4099,6 +4100,21 @@ impl Shell {
 
     /// A pane as an element (the shared match the single-pane column and
     /// every workspace column ride).
+    /// A pane with its room tracked (#98): the pictures and videos in it
+    /// size to the width it really has.
+    fn measured(pane: &Pane) -> AnyElement {
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(crate::room::track(pane.id()))
+            .child(Self::pane_element(pane))
+            .into_any_element()
+    }
+
     fn pane_element(pane: &Pane) -> AnyElement {
         match pane {
             Pane::Feed(view) => view.clone().into_any_element(),

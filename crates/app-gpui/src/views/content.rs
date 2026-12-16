@@ -1755,7 +1755,7 @@ fn video_tile<V: EventEmitter<Nav> + 'static>(
     poster: Option<&str>,
     blurhash: Option<&str>,
     mime: Option<&str>,
-    w: Option<f32>,
+    width: f32,
     shape: Option<(u32, u32)>,
     (lo, hi): (f32, f32),
     ctx: &Body,
@@ -1768,9 +1768,8 @@ fn video_tile<V: EventEmitter<Nav> + 'static>(
     // worked out once per video: starting or ending playback never moves
     // the post. A box narrowed for a tall video is pinned to its width;
     // otherwise the tile fills the card, as before.
-    let width = w.unwrap_or(COL_W - 32.0);
     let (box_w, box_h) = crate::video::locked_box(url, width, shape, lo, hi);
-    let narrowed = w.is_some() || box_w < width - 0.5;
+    let narrowed = box_w < width - 0.5;
     let sized = move |d: gpui::Stateful<Div>| {
         let d = if narrowed {
             d.w(px(box_w)).max_w_full()
@@ -2172,38 +2171,27 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
         })
         .collect();
 
+    // The room this pane really has (#98): its laid-out width less the
+    // card's padding, and its height for videos.
+    let (pane_w, pane_h) = crate::room::of(handle.entity_id());
+    let width = (pane_w - 32.0).max(120.0);
+    let whole = crate::room::whole(handle.entity_id());
+    let video_hi = video_limit(pane_h);
+    let pic_box = |url: &str| {
+        let dim = dims.get(url).copied().flatten();
+        picture_box(
+            width,
+            dim_or(ctx.media, url, dim),
+            ctx.media.original(url).or(dim),
+            whole,
+        )
+    };
+
     if visible.len() == 1 {
-        // Height from the item's true aspect at full card width (~COL_W
-        // minus card padding): imeta dim when the author sent one, otherwise
-        // the decoded size once the fetch lands. Only an item we've never
-        // seen wears the provisional box (ObjectFit::Contain letterboxes it
-        // until the aspect arrives with the bytes).
-        let width = COL_W - 32.0;
-        let height = |url: &str, poster: Option<&str>, provisional: f32| {
-            // The imeta dim (describes the video) first, then the poster's
-            // landed size, then the sniffed frame's (same key the tile
-            // paints) — the provisional box wears otherwise.
-            // A picture's decoded size outranks its imeta dim (dim_or).
-            let aspect = ctx
-                .media
-                .size(url)
-                .filter(|(w, _)| *w > 0)
-                .or_else(|| dims.get(url).copied().flatten().filter(|(w, _)| *w > 0))
-                .or_else(|| poster.and_then(|p| ctx.media.size(p)))
-                .or_else(|| ctx.media.size(&crate::poster::poster_key(url)));
-            aspect.map_or(provisional, |(w, h)| {
-                if w > 0 {
-                    (width * h as f32 / w as f32).clamp(80.0, 560.0)
-                } else {
-                    provisional
-                }
-            })
-        };
         return Some(match &visible[0] {
             MediaAsset::Picture { url } => media_tile(
                 url,
-                None,
-                height(url, None, 360.0),
+                pic_box(url),
                 pictures,
                 0,
                 alts.get(url).map(|s| s.as_str()),
@@ -2221,9 +2209,9 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
                 poster.as_deref(),
                 blurhash.as_deref(),
                 mime.as_deref(),
-                None,
+                width,
                 video_shape(ctx, dims, url, poster.as_deref()),
-                (80.0, 560.0),
+                (VIDEO_MIN_H, video_hi),
                 ctx,
                 handle,
             )
@@ -2255,9 +2243,14 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
                 _ => None,
             })
             .collect();
-        return Some(carousel(&urls, alts, pictures, ctx, handle).into_any_element());
+        // One box that fits every photo (#98), so the arrows and the post
+        // below stay still as the reader steps through.
+        let boxes: Vec<PictureBox> = urls.iter().map(|u| pic_box(u)).collect();
+        return Some(carousel(&urls, &boxes, alts, pictures, ctx, handle).into_any_element());
     }
 
+    // Mixed pictures and videos: each item fits the column (#98), and the
+    // row scrolls sideways only to move between them.
     let id = seg_id(
         "strip",
         &visible
@@ -2271,18 +2264,9 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
     for asset in visible {
         match asset {
             MediaAsset::Picture { url } => {
-                let aspect = dim_or(ctx.media, &url, dims.get(&url).copied().flatten());
-                let height = aspect.map_or(480.0, |(w, h)| {
-                    if w > 0 {
-                        (560.0 * h as f32 / w as f32).clamp(240.0, 480.0)
-                    } else {
-                        480.0
-                    }
-                });
                 strip = strip.child(media_tile(
                     &url,
-                    Some(560.0),
-                    height,
+                    pic_box(&url),
                     pictures.clone(),
                     pic_idx,
                     alts.get(&url).map(|s| s.as_str()),
@@ -2302,9 +2286,9 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
                     poster.as_deref(),
                     blurhash.as_deref(),
                     mime.as_deref(),
-                    Some(560.0),
+                    width,
                     video_shape(ctx, dims, &url, poster.as_deref()),
-                    (240.0, 480.0),
+                    (VIDEO_MIN_H, video_hi),
                     ctx,
                     handle,
                 ));
@@ -2320,6 +2304,66 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
         }
     }
     Some(strip.into_any_element())
+}
+
+/// The most a feed shows of a tall picture (#98): a 3:4 portrait. A taller
+/// picture is cut there, with a fade and a line saying how much is hidden;
+/// the opened post and the lightbox show all of it. The same rule as
+/// Android's (satori-android#71), as a shape so it holds at any width.
+pub(crate) const TALL_LIMIT: f32 = 4.0 / 3.0;
+
+/// The least height a picture or video box gets: a very wide panorama is
+/// thin, never padded out with bars.
+const PICTURE_MIN_H: f32 = 24.0;
+const VIDEO_MIN_H: f32 = 40.0;
+
+/// How tall a video may be in a pane `pane_h` tall: three quarters of it,
+/// so a playing video always fits the window.
+fn video_limit(pane_h: f32) -> f32 {
+    (pane_h * 0.75).max(200.0)
+}
+
+/// A picture's box (#98): `w` by `h` on screen, and `full_h` the height
+/// the whole picture takes at `w` (more than `h` when a feed cuts it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PictureBox {
+    pub w: f32,
+    pub h: f32,
+    pub full_h: f32,
+}
+
+/// The box for a picture of `shape` in `room` pixels of width (#98): its
+/// real shape, never cropped at the sides and never enlarged past its
+/// `original` width, so a small picture stays small and lines up with the
+/// text's left edge. Feeds cut a picture taller than [`TALL_LIMIT`];
+/// `whole` (the opened post, an article) never does. An unknown shape
+/// gets a 16:9 box until the picture arrives.
+pub(crate) fn picture_box(
+    room: f32,
+    shape: Option<(u32, u32)>,
+    original: Option<(u32, u32)>,
+    whole: bool,
+) -> PictureBox {
+    let Some((sw, sh)) = shape.filter(|(w, h)| *w > 0 && *h > 0) else {
+        let h = room * 9.0 / 16.0;
+        return PictureBox {
+            w: room,
+            h,
+            full_h: h,
+        };
+    };
+    let w = match original.filter(|(w, _)| *w > 0) {
+        Some((ow, _)) => room.min(ow as f32),
+        None => room,
+    }
+    .max(1.0);
+    let full_h = (w * sh as f32 / sw as f32).max(PICTURE_MIN_H);
+    let h = if whole {
+        full_h
+    } else {
+        full_h.min(w * TALL_LIMIT)
+    };
+    PictureBox { w, h, full_h }
 }
 
 /// The frame aspect for a media url: the decoded size once the bytes
@@ -2351,15 +2395,15 @@ fn media_menu_on<E: InteractiveElement, V: EventEmitter<Nav> + 'static>(
 }
 
 /// One gallery tile: the picture when the shared cache has it, a quiet
-/// loading frame otherwise; click opens the lightbox at this index. `w`:
-/// `None` fills the column, `Some(px)` fixes a strip-tile width. `alt`:
+/// loading frame otherwise; click opens the lightbox at this index. `pb`
+/// is its box (#98): a feed's cut tall picture shows its top, with a fade
+/// and a line saying how much is hidden. `alt`:
 /// the NIP-68 imeta alt — an "ALT" badge rides the frame's corner
 /// (dark-wisp AltTextBadge; quiet, on hairline, never a vermilion seal).
 #[allow(clippy::too_many_arguments)]
 fn media_tile<V: EventEmitter<Nav> + 'static>(
     url: &str,
-    w: Option<f32>,
-    h: f32,
+    pb: PictureBox,
     lightbox: Vec<String>,
     idx: usize,
     alt: Option<&str>,
@@ -2376,17 +2420,17 @@ fn media_tile<V: EventEmitter<Nav> + 'static>(
         .border_1()
         .border_color(rgb(theme::hairline()))
         .bg(rgb(theme::panel()))
-        .map(|d| match w {
-            Some(w) => d.w(px(w)),
-            None => d.w_full(),
-        })
-        .h(px(h))
+        .w(px(pb.w))
+        .max_w_full()
+        .h(px(pb.h))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             handle.update(cx, |_, cx| {
                 cx.emit(Nav::OpenLightbox(lightbox.clone(), idx))
             });
         });
+    let h = pb.h;
+    let cut = pb.full_h > pb.h + 0.5;
     let frame = match ctx.media.png(url) {
         // Contain, not Cover: the whole picture shows (the quiet panel frame
         // letterboxes); full size is the lightbox's job. The height is
@@ -2396,6 +2440,44 @@ fn media_tile<V: EventEmitter<Nav> + 'static>(
         // so a frame shaped unlike its picture (a lying imeta dim, any
         // portrait over the cap) overflowed and the frame clipped the
         // bottom: Contain painted like Cover (Nov 27 2026).
+        // A cut tall picture (#98): drawn at its whole height from the
+        // top, the frame clips the rest, and a fade with a line says how
+        // much is hidden. The lightbox shows all of it.
+        Some(png) if cut => {
+            let hidden = ((1.0 - pb.h / pb.full_h) * 100.0).round() as u32;
+            frame
+                .child(
+                    img(png)
+                        .w_full()
+                        .h(px((pb.full_h - 2.0).max(1.0)))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(72.0))
+                        .flex()
+                        .items_end()
+                        .justify_center()
+                        .pb(px(8.0))
+                        .bg({
+                            let panel = gpui::Hsla::from(rgb(theme::panel()));
+                            gpui::linear_gradient(
+                                180.0,
+                                gpui::linear_color_stop(panel.opacity(0.0), 0.0),
+                                gpui::linear_color_stop(panel, 0.85),
+                            )
+                        })
+                        .text_size(px(theme::T_SMALL))
+                        .text_color(rgb(theme::muted()))
+                        .child(format!(
+                            "Tall image, {hidden}% hidden. Click to see all of it."
+                        )),
+                )
+        }
         Some(png) => frame.child(
             img(png)
                 .w_full()
@@ -2509,6 +2591,7 @@ pub fn carousel_key_step(ev: &Event, media: &media::Snapshot, delta: i64) -> boo
 /// no slide, no fade (§3: a state appears; it does not travel).
 fn carousel<V: EventEmitter<Nav> + 'static>(
     urls: &[String],
+    boxes: &[PictureBox],
     alts: &HashMap<String, String>,
     lightbox: Vec<String>,
     ctx: &Body,
@@ -2518,16 +2601,18 @@ fn carousel<V: EventEmitter<Nav> + 'static>(
     let key = seg_id("car", &urls.join("|"));
     let idx = carousel_sel(&key, n);
     let url = &urls[idx];
-    let width = COL_W - 32.0;
-    // The visible image keeps the single-tile aspect discipline.
-    let aspect = dim_or(ctx.media, url, None);
-    let height = aspect.map_or(480.0, |(w, h)| {
-        if w > 0 {
-            (width * h as f32 / w as f32).clamp(240.0, 480.0)
-        } else {
-            480.0
-        }
-    });
+    // One box for the whole set (#98): as wide and as tall as the largest
+    // of its photos' own boxes. Each photo shows whole inside it, so a
+    // step never moves the arrows or the post below.
+    let one = PictureBox {
+        w: boxes.iter().map(|b| b.w).fold(1.0, f32::max),
+        h: boxes.iter().map(|b| b.h).fold(1.0, f32::max),
+        full_h: 0.0,
+    };
+    let one = PictureBox {
+        full_h: one.h,
+        ..one
+    };
     let handle_cl = handle.clone();
     let mk_arrow = |which: &str, label: &'static str, delta: i64| {
         let key = key.clone();
@@ -2557,8 +2642,7 @@ fn carousel<V: EventEmitter<Nav> + 'static>(
         .gap_1()
         .child(media_tile(
             url,
-            None,
-            height,
+            one,
             lightbox,
             idx,
             alts.get(url).map(|s| s.as_str()),
@@ -2941,6 +3025,44 @@ mod tests {
 
 #[cfg(test)]
 mod og_tests {
+
+    /// #98: a picture keeps its real shape at the room's width, is never
+    /// enlarged, and a feed cuts only what's taller than a 3:4 portrait.
+    #[test]
+    fn pictures_keep_their_shape_and_feeds_cut_only_the_tall_ones() {
+        use super::{PictureBox, TALL_LIMIT, picture_box};
+        // A landscape photo fills the room at its own shape.
+        let b = picture_box(600.0, Some((4000, 3000)), Some((4000, 3000)), false);
+        assert_eq!(
+            b,
+            PictureBox {
+                w: 600.0,
+                h: 450.0,
+                full_h: 450.0
+            }
+        );
+        // A small picture stays its own size.
+        let b = picture_box(600.0, Some((300, 200)), Some((300, 200)), false);
+        assert_eq!((b.w, b.h), (300.0, 200.0));
+        // The display copy's shape with the original's width (a shrunk copy
+        // isn't mistaken for a small picture).
+        let b = picture_box(600.0, Some((410, 2048)), Some((1000, 5000)), false);
+        assert_eq!(b.w, 600.0);
+        assert!((b.h - 600.0 * TALL_LIMIT).abs() < 0.01);
+        assert!(b.full_h > 2900.0, "the whole height is kept for the fade");
+        // The opened post shows it whole.
+        let b = picture_box(600.0, Some((410, 2048)), Some((1000, 5000)), true);
+        assert_eq!(b.h, b.full_h);
+        // A 3:4 portrait is not cut.
+        let b = picture_box(600.0, Some((3000, 4000)), None, false);
+        assert_eq!(b.h, b.full_h);
+        // An unknown shape gets a 16:9 box.
+        assert_eq!(picture_box(640.0, None, None, false).h, 360.0);
+        // A very wide panorama is thin, with no bars.
+        let b = picture_box(600.0, Some((6000, 300)), None, false);
+        assert_eq!(b.h, 30.0);
+    }
+
     use super::*;
 
     fn ev_with(content: &str) -> Event {
