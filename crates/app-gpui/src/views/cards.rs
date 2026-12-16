@@ -1019,14 +1019,7 @@ fn highlight_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>, _st: &CardState) 
 /// shared verdict vocabulary (wot.rs). Unknown says nothing: the graph
 /// declining to answer is not a judgment.
 pub(crate) fn trust_label(pk: &PublicKey) -> Option<&'static str> {
-    use satori_core::wot::Verdict;
-    match satori_core::wot::verdict(pk) {
-        Verdict::SelfUser => Some("You"),
-        Verdict::Follow => Some("You follow"),
-        Verdict::Trusted => Some("In your network"),
-        Verdict::NotInNetwork => Some("Not in your network"),
-        Verdict::Unknown => None,
-    }
+    satori_core::wot::verdict(pk).chip()
 }
 
 /// The status's color: a claim of validity in the ok green, a claim
@@ -1111,7 +1104,7 @@ fn attestation_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
                     .text_color(rgb(theme::muted()))
                     .child(claim),
             )
-            .children(trust_label(&issuer).filter(|l| *l != "You").map(trust_chip)),
+            .children(trust_label(&issuer).map(trust_chip)),
     );
     if let Some(window) = validity_text(&a) {
         card = card.child(meta_line(window));
@@ -1142,8 +1135,10 @@ fn attestation_card(ev: &Event, ctx: &Body, feed: &Entity<Feed>) -> Div {
         Some(target) => {
             if let Some(bech) = target.bech32() {
                 card = card.child(match ctx.quotes.get(&bech) {
-                    Some(Some(e)) => super::content::embed_card(&bech, e, feed.clone()),
-                    _ => meta_line("…").into_any_element(),
+                    Some(content::Quote::Found(e)) => {
+                        super::content::embed_card(&bech, e, feed.clone())
+                    }
+                    q => content::quote_placeholder(q).into_any_element(),
                 });
             }
         }

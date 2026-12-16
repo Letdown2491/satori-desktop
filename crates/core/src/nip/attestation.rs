@@ -284,6 +284,21 @@ pub struct Summary {
     pub all_valid: bool,
 }
 
+impl Summary {
+    /// A profile panel's title about `name`, from what the user's network
+    /// says: "2 people in your network vouch for Alice" when every claim
+    /// is valid, else a count of attestations.
+    pub fn title(&self, name: &str) -> String {
+        match (self.attestations, self.people) {
+            (0, _) => format!("Attestations about {name}"),
+            (_, 1) if self.all_valid => format!("1 person in your network vouches for {name}"),
+            (_, n) if self.all_valid => format!("{n} people in your network vouch for {name}"),
+            (1, _) => format!("1 attestation about {name} from your network"),
+            (n, _) => format!("{n} attestations about {name} from your network"),
+        }
+    }
+}
+
 pub fn summary<'a>(events: impl IntoIterator<Item = &'a Event>) -> Summary {
     let mut people: HashSet<PublicKey> = HashSet::new();
     let (mut attestations, mut all_valid) = (0, true);
@@ -372,6 +387,16 @@ mod tests {
         )];
         let s = summary(evs.iter().chain(&more));
         assert_eq!((s.people, s.attestations, s.all_valid), (2, 3, false));
+        assert_eq!(
+            s.title("Alice"),
+            "3 attestations about Alice from your network"
+        );
+        let one = summary(&evs);
+        assert_eq!(
+            one.title("Alice"),
+            "1 person in your network vouches for Alice"
+        );
+        assert_eq!(summary(&[]).title("Alice"), "Attestations about Alice");
     }
 
     #[test]

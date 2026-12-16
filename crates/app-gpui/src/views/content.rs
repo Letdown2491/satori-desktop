@@ -38,10 +38,31 @@ pub struct Embed {
     pub name: String,
 }
 
-/// bech32 ref → resolved embed. `None` = fetch in flight. Views fill this
-/// from `core.event_by_id_dech32`; unresolved keys render as a quiet
-/// placeholder.
-pub type Quotes = HashMap<String, Option<Embed>>;
+/// A quote reference's state. Views fill this from
+/// `core.event_by_id_dech32`.
+#[derive(Clone)]
+pub enum Quote {
+    /// The fetch is in flight: a quiet placeholder.
+    Loading,
+    Found(Box<Embed>),
+    /// The store and the relays asked had nothing (or it was deleted): it
+    /// says so rather than waiting forever.
+    Missing,
+}
+
+/// bech32 ref → its quote state.
+pub type Quotes = HashMap<String, Quote>;
+
+/// The placeholder for a quote that hasn't resolved, or won't.
+pub(crate) fn quote_placeholder(q: Option<&Quote>) -> Div {
+    div()
+        .text_size(px(theme::T_SMALL))
+        .text_color(rgb(theme::muted()))
+        .child(match q {
+            Some(Quote::Missing) => "Post not found.",
+            _ => "…",
+        })
+}
 
 /// The display-name fallback (render/util.ts style): the profile's
 /// display name, else a short npub. Was spelled out 19 times across the
@@ -1470,15 +1491,8 @@ fn body_inner<V: EventEmitter<Nav> + 'static>(
     // Quote embeds — compact previews, click opens the thread (embed_card).
     for bech in note_refs(ev) {
         match ctx.quotes.get(&bech) {
-            Some(Some(e)) => body = body.child(embed_card(&bech, e, handle.clone())),
-            _ => {
-                body = body.child(
-                    div()
-                        .text_size(px(theme::T_SMALL))
-                        .text_color(rgb(theme::muted()))
-                        .child("…"),
-                )
-            }
+            Some(Quote::Found(e)) => body = body.child(embed_card(&bech, e, handle.clone())),
+            q => body = body.child(quote_placeholder(q)),
         }
     }
 

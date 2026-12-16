@@ -45,7 +45,7 @@ pub fn want_quotes<H: Host>(host: &mut H, note: &Event, cx: &mut Context<H>) {
             continue;
         }
         // Reserve the key so we don't re-request while loading.
-        host.quotes().insert(bech.clone(), None);
+        host.quotes().insert(bech.clone(), content::Quote::Loading);
         let rx = host.core().event_by_id_dech32(&bech);
         pump_quote(bech, rx, cx);
     }
@@ -57,6 +57,18 @@ fn pump_quote<H: Host>(bech: String, mut rx: FeedRx, cx: &mut Context<H>) {
     let this: WeakEntity<H> = cx.entity().downgrade();
     cx.spawn(async move |_, cx| {
         while let Some(ev) = rx.recv().await {
+            // Nothing came back: say so, unless another answer already
+            // filled it.
+            if matches!(ev, FeedEvent::One(None, _) | FeedEvent::Failed(_)) {
+                let _ = this.update(cx, |host, cx| {
+                    if let Some(q @ content::Quote::Loading) = host.quotes().get_mut(&bech) {
+                        *q = content::Quote::Missing;
+                        host.touched();
+                        cx.notify();
+                    }
+                });
+                continue;
+            }
             if let FeedEvent::One(Some(target), prof) = ev {
                 let _ = this.update(cx, |host, cx| {
                     let key = target.pubkey;
@@ -66,10 +78,10 @@ fn pump_quote<H: Host>(bech: String, mut rx: FeedRx, cx: &mut Context<H>) {
                     );
                     host.quotes().insert(
                         bech.clone(),
-                        Some(content::Embed {
+                        content::Quote::Found(Box::new(content::Embed {
                             event: target,
                             name,
-                        }),
+                        })),
                     );
                     host.quote_landed(&bech);
                     host.touched();

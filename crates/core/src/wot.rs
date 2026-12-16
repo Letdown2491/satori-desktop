@@ -126,6 +126,25 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    /// The words a trust chip shows beside someone's name (D41's
+    /// vocabulary, shared by desktop, the web and Android). The user and
+    /// [`Verdict::Unknown`] show none: the graph declining to answer is not
+    /// a judgment, and "You" says nothing a claim line doesn't.
+    pub fn chip(self) -> Option<&'static str> {
+        match self {
+            Verdict::Follow => Some("You follow"),
+            Verdict::Trusted => Some("In your network"),
+            Verdict::NotInNetwork => Some("Not in your network"),
+            Verdict::SelfUser | Verdict::Unknown => None,
+        }
+    }
+
+    /// Whether the user's network vouches for them: themself, a follow,
+    /// or two-hop qualified. Unknown is not outside (D41).
+    pub fn in_network(self) -> bool {
+        matches!(self, Verdict::SelfUser | Verdict::Follow | Verdict::Trusted)
+    }
+
     /// The shared-follows count that produced this verdict (the profile
     /// badge's "N shared follows"). Self/Follow/Unknown read 0 — the
     /// count is only meaningful for `Trusted`/`NotInNetwork`.

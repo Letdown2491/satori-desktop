@@ -1337,17 +1337,18 @@ impl Core {
         primary.retain(|u| !relay_latency::is_read_dead(u));
         primary.sort();
         primary.dedup();
-        let mut fetched: Vec<Event> = if primary.is_empty() {
-            Vec::new()
-        } else {
-            active
-                .pool
-                .get_from(&primary, &filter)
-                .await
-                .into_iter()
-                .collect()
+        // Both at once: a relay that doesn't answer costs one read budget,
+        // not two.
+        let hinted = async {
+            if primary.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                active.pool.get_from(&primary, &filter).await
+            }
         };
-        fetched.extend(active.pool.get(filter).await.unwrap_or_default());
+        let (hinted, pooled) = tokio::join!(hinted, active.pool.get(filter.clone()));
+        let mut fetched: Vec<Event> = hinted.into_iter().collect();
+        fetched.extend(pooled.unwrap_or_default());
         // Relays can answer with several versions, and the set is ordered
         // by id, not date (#104). Only events at this address count.
         crate::edits::newest_at(fetched, kind, &author, d)

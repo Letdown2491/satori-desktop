@@ -409,12 +409,7 @@ impl ProfileView {
         if self.attestations.is_empty() {
             return None;
         }
-        let in_network = |pk: &PublicKey| {
-            matches!(
-                satori_core::wot::verdict(pk),
-                Verdict::SelfUser | Verdict::Follow | Verdict::Trusted
-            )
-        };
+        let in_network = |pk: &PublicKey| satori_core::wot::verdict(pk).in_network();
         let (network, outside): (Vec<&Event>, Vec<&Event>) = self
             .attestations
             .iter()
@@ -425,13 +420,7 @@ impl ProfileView {
             .map(|p| p.display())
             .unwrap_or_else(|| "this person".to_string());
         let sum = attestation::summary(network.iter().copied());
-        let title = match (sum.attestations, sum.people) {
-            (0, _) => format!("Attestations about {name}"),
-            (_, 1) if sum.all_valid => format!("1 person in your network vouches for {name}"),
-            (_, n) if sum.all_valid => format!("{n} people in your network vouch for {name}"),
-            (1, _) => format!("1 attestation about {name} from your network"),
-            (n, _) => format!("{n} attestations about {name} from your network"),
-        };
+        let title = sum.title(&name);
         let row = |ev: &Event| -> Option<AnyElement> {
             let a = attestation::parse(ev)?;
             let id = ev.id;
@@ -476,9 +465,7 @@ impl ProfileView {
                                     .child(crate::timefmt::stamp_text(ev.created_at.as_secs())),
                             )
                             .children(
-                                super::cards::trust_label(&ev.pubkey)
-                                    .filter(|l| *l != "You")
-                                    .map(super::cards::trust_chip),
+                                super::cards::trust_label(&ev.pubkey).map(super::cards::trust_chip),
                             ),
                     )
                     .when(!note.is_empty(), |d| {
