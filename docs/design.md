@@ -12,6 +12,8 @@ Desktop and Android release in pairs until both apps look, feel and work much th
 
 The web app joins the same pairs from Reliable relays on (D155, D177). Until then it catches up on its own: 0.10.0 and 0.11.0 claim the shared changes from 0.18 to 0.20, and where those claims still fall short is checked surface by surface in `docs/parity.md`. From 0.21 a pair has three members, and a shared change ships in all three or names the app it waits for.
 
+Inside a trio the work has one order. A change that touches `satori-core` lands in desktop first, because desktop owns the core; web, which pins the core to a commit on desktop's main (D155), moves its pin to that change and then ships its pages; Android shares no code with either, so it reimplements the same behavior in Kotlin alongside, never behind web. That is a build order within one theme, not a ship order: the trio is one theme released close together, and no app is first.
+
 | Theme | Desktop | Android | Web |
 |---|---|---|---|
 | Keep your place | 0.18 | 1.7.0 | 0.10.0 (claims it) |
