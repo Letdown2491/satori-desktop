@@ -1,6 +1,6 @@
 # Satori design
 
-One design for Satori on desktop and Android, so someone who uses both feels at home in each (D138, #126). It covers look and feel only, not features. Change it here first, then in each app.
+One design for Satori on desktop, Android and the web, so someone who uses more than one feels at home in each (D138, D155, #126). It covers look and feel only, not features. Change it here first, then in each app.
 
 Neither app is the reference. Each decision below comes from how both apps look, work and feel today: desktop at `af938c3`, Android at `d87235b2` (1.4.0). Layouts can differ by platform. Desktop keeps several columns, hover, right-click and keyboard shortcuts, and Android keeps its tabs and side menu. Every element should still be recognizable in both.
 
@@ -10,20 +10,22 @@ Each section ends with what changes. Desktop changes ship in 0.17 (#127) unless 
 
 Desktop and Android release in pairs until both apps look, feel and work much the same (D154). Each pair shares a theme and ships the same shared changes, ideally within about a week. Platform-only work rides along with whichever pair fits and never holds the other app back. Android may ship a change early when it is catching up to this design; when both apps change, the pair ships it together. Each app keeps its own version numbers, and each milestone names its partner.
 
-| Theme | Desktop | Android |
-|---|---|---|
-| Keep your place | 0.18 | 1.7.0 |
-| Conversations | 0.19 | 1.8.0 |
-| Photos and video | 0.20 | 1.8.0, with 0.19's |
-| Reliable relays | 0.21 | 1.10.0 |
-| Relay controls and people search | 0.22 | 1.11.0 |
-| Choose what you see | 0.23 | 1.12.0 |
-| Recipes and Apps | 0.24 | 1.13.0 |
-| New user setup | 0.25 | 1.14.0 |
-| Ready for 1.0 | 0.26 | 1.15.0 |
-| Release candidate | 1.0 | Decided later |
+The web app joins the same pairs from Reliable relays on (D155, D177). Until then it catches up on its own: 0.10.0 and 0.11.0 claim the shared changes from 0.18 to 0.20, and where those claims still fall short is checked surface by surface in `docs/parity.md`. From 0.21 a pair has three members, and a shared change ships in all three or names the app it waits for.
 
-**Shared:** everything both apps have works and reads the same. **Platform-only, on purpose:** Android's direct messages, group chats, several accounts, anonymous mode, Tor, live streams and proof of work mining (D126, D138, D149); desktop's columns (D131), and desktop's round back-to-top button (D161).
+| Theme | Desktop | Android | Web |
+|---|---|---|---|
+| Keep your place | 0.18 | 1.7.0 | 0.10.0 (claims it) |
+| Conversations | 0.19 | 1.8.0 | 0.10.0 (claims it) |
+| Photos and video | 0.20 | 1.8.0, with 0.19's | 0.10.0 and 0.11.0 (claim it) |
+| Reliable relays | 0.21 | 1.10.0 | 0.12.0 (joins the trio) |
+| Relay controls and people search | 0.22 | 1.11.0 | 0.13.0 |
+| Choose what you see | 0.23 | 1.12.0 | 0.14.0 |
+| Recipes and Apps | 0.24 | 1.13.0 | 0.15.0 |
+| New user setup | 0.25 | 1.14.0 | 0.16.0 |
+| Ready for 1.0 | 0.26 | 1.15.0 | 0.17.0 |
+| Release candidate | 1.0 | Decided later | 1.0 with desktop |
+
+**Shared:** everything the apps have works and reads the same. **Platform-only, on purpose:** Android's direct messages, group chats, several accounts, anonymous mode, Tor, live streams and proof of work mining (D126, D138, D149); desktop's columns (D131), and desktop's round back-to-top button (D161); web's NIP-07 sign-in, direct messages, the Tor hidden service and the private local relay (D155).
 
 ## Colors
 
