@@ -1,4 +1,4 @@
-//! Removes private metadata from a picture before it is uploaded (#150):
+//! Removes private metadata from pictures and videos before upload (#150):
 //! EXIF (GPS position, time, device), XMP, IPTC, comments, and anything
 //! appended after the picture, such as a motion photo's video.
 //!
@@ -9,13 +9,19 @@
 //!
 //! A picture that can't be read all the way through is refused, never sent
 //! as it was.
+//!
+//! MP4 and MOV videos are cleaned in place (see [`mp4`]). What they can
+//! still carry is a track of their own with positions in it, as action
+//! cameras and drones record. Other kinds of video go unchanged.
 
 const UNREADABLE: &str = "Satori couldn't remove this picture's location and other private details, so it wasn't uploaded. Try saving it again as a JPEG or PNG.";
 
-/// The picture, less its private metadata, or why it can't be sent.
+const UNREADABLE_VIDEO: &str = "Satori couldn't remove this video's location and other private details, so it wasn't uploaded. Try saving it again as an MP4.";
+
+/// The file, less its private metadata, or why it can't be sent.
 ///
-/// The format is read from the bytes, not the name or `content_type`.
-/// Videos pass through unchanged: they aren't cleaned yet.
+/// The format is read from the bytes. `content_type` only tells a video
+/// from a picture.
 pub fn clean(bytes: Vec<u8>, content_type: &str) -> Result<Vec<u8>, String> {
     let cleaned = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         jpeg(&bytes)
@@ -26,7 +32,10 @@ pub fn clean(bytes: Vec<u8>, content_type: &str) -> Result<Vec<u8>, String> {
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         webp(&bytes)
     } else if content_type.starts_with("video/") {
-        return Ok(bytes);
+        if !is_mp4(&bytes) {
+            return Ok(bytes);
+        }
+        return mp4(bytes).ok_or_else(|| UNREADABLE_VIDEO.to_string());
     } else {
         None
     };
@@ -448,6 +457,105 @@ fn gif(b: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// --- MP4 and MOV ------------------------------------------------------------
+
+/// MP4 and MOV are the same format: boxes inside boxes.
+fn is_mp4(b: &[u8]) -> bool {
+    matches!(
+        b.get(4..8),
+        Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
+    )
+}
+
+/// A box's name, where its contents start and where they end.
+type Atom = ([u8; 4], usize, usize);
+
+/// The box at `at`, which has to end by `end`.
+fn atom_at(b: &[u8], at: usize, end: usize) -> Option<Atom> {
+    let size = u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?);
+    let kind = b.get(at + 4..at + 8)?.try_into().ok()?;
+    let (body, len) = match size {
+        // To the end of the file.
+        0 => (at + 8, end - at),
+        // The size didn't fit, so it follows the name.
+        1 => {
+            let long = u64::from_be_bytes(b.get(at + 8..at + 16)?.try_into().ok()?);
+            (at + 16, usize::try_from(long).ok()?)
+        }
+        n => (at + 8, n as usize),
+    };
+    let next = at.checked_add(len)?;
+    (body <= next && next <= end).then_some((kind, body, next))
+}
+
+/// Clean a video without moving a byte of it: its index holds file
+/// positions, so nothing may shift. A box that isn't needed to play the
+/// video is renamed `free`, which players skip, and its contents zeroed.
+fn mp4(mut b: Vec<u8>) -> Option<Vec<u8>> {
+    let (mut index, mut data) = (false, false);
+    let mut at = 0;
+    while at < b.len() {
+        let Some(atom) = atom_at(&b, at, b.len()) else {
+            // The video is whole and something else was added after it.
+            if index && data {
+                b.truncate(at);
+                break;
+            }
+            return None;
+        };
+        match &atom.0 {
+            b"moov" => {
+                index = true;
+                clean_atoms(&mut b, atom)?;
+            }
+            b"mdat" => data = true,
+            b"ftyp" | b"styp" | b"moof" | b"mfra" | b"sidx" | b"ssix" => {}
+            _ => blank(&mut b, at, atom),
+        }
+        at = atom.2;
+    }
+    index.then_some(b)
+}
+
+fn blank(b: &mut [u8], at: usize, (_, body, end): Atom) {
+    b[at + 4..at + 8].copy_from_slice(b"free");
+    b[body..end].fill(0);
+}
+
+/// Keep what plays inside an index box, and blank the rest: user data
+/// (where phones put the location), metadata, and boxes nobody knows.
+fn clean_atoms(b: &mut [u8], (parent, mut at, end): Atom) -> Option<()> {
+    while at < end {
+        // QuickTime may close a list with a few zeros.
+        if end - at < 8 {
+            return b[at..end].iter().all(|z| *z == 0).then_some(());
+        }
+        let atom = atom_at(b, at, end)?;
+        let (kind, body, next) = atom;
+        match (&parent, &kind) {
+            (b"moov", b"trak") | (b"trak", b"mdia") | (b"mdia", b"minf") => {
+                clean_atoms(b, atom)?;
+            }
+            // When it was made and changed: zero means not known.
+            (b"moov", b"mvhd") | (b"trak", b"tkhd") | (b"mdia", b"mdhd") => {
+                let times = if *b.get(body)? == 1 { 16 } else { 8 };
+                b[..next].get_mut(body + 4..body + 4 + times)?.fill(0);
+            }
+            (b"moov", b"mvex" | b"iods" | b"ctab")
+            | (b"trak", b"edts" | b"tref" | b"tapt" | b"load" | b"clip" | b"matt")
+            | (b"mdia", b"hdlr" | b"elng")
+            | (
+                b"minf",
+                b"vmhd" | b"smhd" | b"hmhd" | b"nmhd" | b"sthd" | b"gmhd" | b"hdlr" | b"dinf"
+                | b"stbl",
+            ) => {}
+            _ => blank(b, at, atom),
+        }
+        at = next;
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +787,95 @@ mod tests {
         assert_eq!(clean(plain[..end].to_vec(), "").unwrap(), plain);
     }
 
+    fn atom(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend(kind);
+        out.extend(body);
+        out
+    }
+
+    fn long_atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 0, 0, 1];
+        out.extend(kind);
+        out.extend((body.len() as u64 + 16).to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    /// `secret` true: with a location everywhere one can be. False: what
+    /// cleaning it should give.
+    fn video(secret: bool) -> Vec<u8> {
+        let zeros = [0u8; SECRET.len()];
+        let private = |kind: &[u8; 4]| {
+            if secret {
+                atom(kind, &[SECRET])
+            } else {
+                atom(b"free", &[&zeros])
+            }
+        };
+        let time = if secret { [7u8; 16] } else { [0; 16] };
+        let long = if secret {
+            long_atom(b"uuid", SECRET)
+        } else {
+            long_atom(b"free", &zeros)
+        };
+        [
+            atom(b"ftyp", &[b"isom"]),
+            long,
+            private(b"free"),
+            atom(
+                b"moov",
+                &[
+                    &atom(b"mvhd", &[&[0; 4], &time[..8], b"rest"]),
+                    &atom(
+                        b"trak",
+                        &[
+                            // Version 1 has longer times.
+                            &atom(b"tkhd", &[&[1, 0, 0, 0], &time, b"matrix"]),
+                            &private(b"meta"),
+                            &atom(
+                                b"mdia",
+                                &[
+                                    &atom(b"mdhd", &[&[0; 4], &time[..8]]),
+                                    &atom(b"hdlr", &[b"vide"]),
+                                    &atom(b"minf", &[&atom(b"stbl", &[b"where"])]),
+                                    &private(b"udta"),
+                                ],
+                            ),
+                        ],
+                    ),
+                    &private(b"udta"),
+                    &private(b"meta"),
+                    &[0; 4],
+                ],
+            ),
+            long_atom(b"mdat", b"the pictures"),
+            private(b"uuid"),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_video_loses_its_metadata_and_nothing_moves() {
+        let dirty = video(true);
+        assert!(has_secret(&dirty));
+        let clean_one = video(false);
+        assert_eq!(clean(dirty.clone(), "video/mp4").unwrap(), clean_one);
+        assert_eq!(
+            clean(clean_one.clone(), "video/quicktime").unwrap(),
+            clean_one
+        );
+        // Something added after a whole video is cut off.
+        let tail = [dirty.as_slice(), SECRET].concat();
+        assert_eq!(clean(tail, "video/mp4").unwrap(), clean_one);
+        for cut in 0..dirty.len() {
+            if let Ok(out) = clean(dirty[..cut].to_vec(), "video/mp4") {
+                assert!(cut < 8 || !has_secret(&out), "{cut}");
+            }
+        }
+    }
+
     #[test]
     fn what_cannot_be_cleaned_is_refused() {
         for bad in [
@@ -689,8 +886,11 @@ mod tests {
         ] {
             assert!(clean(bad.to_vec(), "image/avif").is_err());
         }
-        // The name says video, so it goes as it is.
-        assert!(clean(b"\0\0\0\x1cftypisom".to_vec(), "video/mp4").is_ok());
+        // Half a video is refused too, and a kind that isn't read goes as
+        // it is.
+        assert!(clean(b"\0\0\0\x1cftypisom".to_vec(), "video/mp4").is_err());
+        let webm = b"\x1a\x45\xdf\xa3webm".to_vec();
+        assert_eq!(clean(webm.clone(), "video/webm").unwrap(), webm);
         // Cut anywhere, a picture never panics, and what does come back
         // still has no metadata.
         for whole in [

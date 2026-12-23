@@ -8,7 +8,7 @@ truth, not the other way around).
 
 ## Unreleased
 
-Pictures no longer carry private details when you upload them. Phone photos often record where and when they were taken and on what device, and Satori sent all of that to your media server, where anyone with the picture could read it. Now it removes them first from JPEG, PNG, WebP and GIF pictures in posts, articles and your profile, without lowering the quality, and photos taken upright stay upright. A picture it can't clean isn't uploaded, and Satori says so. Videos aren't cleaned yet, so one filmed on a phone may still include its location (#150).
+Pictures and videos no longer carry private details when you upload them. Phones often record where and when they were taken and on what device, and Satori sent all of that to your media server, where anyone with the file could read it. Now it removes them first from JPEG, PNG, WebP and GIF pictures and MP4 and MOV videos in posts, articles and your profile, without lowering the quality, and photos taken upright stay upright. A file it can't clean isn't uploaded, and Satori says so. WebM and MKV videos aren't cleaned, and neither are the separate GPS tracks some action cameras and drones record inside a video (#150).
 
 ## 0.20.0 - 2026-12-16
 
