@@ -10,6 +10,8 @@ truth, not the other way around).
 
 Pictures and videos no longer carry private details when you upload them. Phones often record where and when they were taken and on what device, and Satori sent all of that to your media server, where anyone with the file could read it. Now it removes them first from JPEG, PNG, WebP and GIF pictures and MP4 and MOV videos in posts, articles and your profile, without lowering the quality, and photos taken upright stay upright. A file it can't clean isn't uploaded, and Satori says so. WebM and MKV videos aren't cleaned, and neither are the separate GPS tracks some action cameras and drones record inside a video (#150).
 
+Fixes: large photos taken upright on a phone no longer lie on their side in posts, profile pictures and the lightbox.
+
 ## 0.20.0 - 2026-12-16
 
 Attestations. When someone vouches for a post or a person, or disputes one, Satori now shows it: who said it, what they said (valid, invalid, revoked or still checking), for how long it holds, and their reason, under the post they mean. Each one says it is the issuer's claim and that Satori hasn't checked it, with a chip saying whether they're in your network or outside it (people you follow get no chip, since the Follow button already says so). Profiles list what people say about that person, those in your network first, including attestations about their profile and withdrawals that name nothing, as the draft NIP allows. They show in the All timeline and on profiles, and Settings, Content can hide them.

@@ -531,11 +531,8 @@ pub async fn sharp_image(url: &str, edge: u32) -> Result<DecodedImage, MediaErro
 }
 
 fn sharp_decode(bytes: &[u8], edge: u32) -> Result<DecodedImage, MediaError> {
-    let (w0, h0) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| MediaError::NotMedia)?
-        .into_dimensions()
-        .map_err(|_| MediaError::NotMedia)?;
+    let (w0, h0) = shown_size(image::ImageReader::new(std::io::Cursor::new(bytes)))
+        .ok_or(MediaError::NotMedia)?;
     if w0 as u64 * h0 as u64 > MAX_PIXELS {
         return Err(MediaError::NotMedia);
     }
@@ -545,7 +542,7 @@ fn sharp_decode(bytes: &[u8], edge: u32) -> Result<DecodedImage, MediaError> {
     if format == image::ImageFormat::Gif {
         return decode(bytes).map(|(d, _)| d);
     }
-    let img = image::load_from_memory(bytes).map_err(|_| MediaError::NotMedia)?;
+    let img = load_upright(bytes).ok_or(MediaError::NotMedia)?;
     let img = if w0.max(h0) > edge {
         img.resize(edge, edge, image::imageops::FilterType::CatmullRom)
     } else {
@@ -1270,12 +1267,7 @@ async fn read_rendition(key: &str) -> Option<DecodedImage> {
     // The original's header only: a few bytes, never its pixels.
     let original_path = cache_path(key);
     let original = tokio::task::spawn_blocking(move || {
-        image::ImageReader::open(original_path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?
-            .into_dimensions()
-            .ok()
+        shown_size(image::ImageReader::open(original_path).ok()?)
     })
     .await
     .ok()
@@ -1291,12 +1283,45 @@ async fn read_rendition(key: &str) -> Option<DecodedImage> {
     })
 }
 
+// The 2: copies made before 0.21 may lie on their side (`load_upright`).
 fn rendition_path(key: &str) -> PathBuf {
-    cache_path(&format!("{key}-display"))
+    cache_path(&format!("{key}-display2"))
 }
 
 fn thumb_path(key: &str) -> PathBuf {
-    cache_path(&format!("{key}-thumb"))
+    cache_path(&format!("{key}-thumb2"))
+}
+
+/// A picture's size as it is shown, from its header. A phone stores a
+/// portrait photo on its side with a note to turn it, so its stored width
+/// and height are the wrong way round.
+fn shown_size<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+) -> Option<(u32, u32)> {
+    use image::{ImageDecoder, metadata::Orientation::*};
+    let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    Some(match decoder.orientation() {
+        Ok(Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH) => (h, w),
+        _ => (w, h),
+    })
+}
+
+/// A picture's pixels, turned the way it is shown. A copy made from them
+/// has no such note, so without this a shrunk photo lies on its side.
+fn load_upright(bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Some(img)
 }
 
 /// The second value says whether the display copy is a re-encode rather
@@ -1308,18 +1333,15 @@ fn decode(bytes: &[u8]) -> Result<(DecodedImage, bool), MediaError> {
     // RGBA at peak) is far past anything a timeline shows and far below
     // bomb scale. NotMedia is the honest verdict: the bytes arrived whole
     // and will not be shown.
-    let (w0, h0) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| MediaError::NotMedia)?
-        .into_dimensions()
-        .map_err(|_| MediaError::NotMedia)?;
+    let (w0, h0) = shown_size(image::ImageReader::new(std::io::Cursor::new(bytes)))
+        .ok_or(MediaError::NotMedia)?;
     if w0 as u64 * h0 as u64 > MAX_PIXELS {
         return Err(MediaError::NotMedia);
     }
     // The full decode validates the bytes (a blossom page URL is not media)
     // and yields the true dims for aspect-correct frames; the UI never
     // touches these pixels — it re-decodes from `bytes` on its own thread.
-    let img = image::load_from_memory(bytes).map_err(|_| MediaError::NotMedia)?;
+    let img = load_upright(bytes).ok_or(MediaError::NotMedia)?;
     // The dimensions straight from the decode. (An RGBA copy used to be
     // made only to read them: another full-size buffer per decode.)
     let (mut width, mut height) = (img.width(), img.height());
@@ -1843,6 +1865,52 @@ mod tests {
         let re = image::load_from_memory(&d.bytes).unwrap();
         assert_eq!((re.width(), re.height()), (d.width, d.height));
         assert!(d.thumb.is_some(), "the disc thumb still rides");
+    }
+
+    /// A JPEG whose left half is white, marked to be turned a quarter
+    /// clockwise: shown, its top half is white.
+    fn turned_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let mut plain = Vec::new();
+        image::DynamicImage::from(image::RgbImage::from_fn(w, h, |x, _| {
+            image::Rgb([if x < w / 2 { 255 } else { 0 }; 3])
+        }))
+        .write_to(
+            &mut std::io::Cursor::new(&mut plain),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        let mut out = plain[..2].to_vec();
+        out.extend(b"\xff\xe1\0\x22Exif\0\0II*\0\x08\0\0\0\x01\0");
+        out.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        out.extend(&plain[2..]);
+        out
+    }
+
+    #[test]
+    fn a_photo_stored_on_its_side_is_shown_upright() {
+        let white_on_top = |bytes: &[u8]| {
+            let img = image::load_from_memory(bytes).unwrap().to_luma8();
+            let (w, h) = img.dimensions();
+            img.get_pixel(w / 2, h / 8).0[0] > 200 && img.get_pixel(w / 2, h * 7 / 8).0[0] < 50
+        };
+        // Large: the display copy, the thumb and the lightbox's copy.
+        let big = turned_jpeg(3000, 2000);
+        let d = decode(&big).unwrap().0;
+        assert_eq!(d.original, (2000, 3000));
+        assert_eq!(d.height, RENDITION_MAX_EDGE);
+        assert!(d.width < d.height);
+        assert!(white_on_top(&d.bytes));
+        assert!(white_on_top(&d.thumb.unwrap()));
+        let sharp = sharp_decode(&big, 2400).unwrap();
+        assert_eq!((sharp.width, sharp.height), (1600, 2400));
+        assert_eq!(sharp.original, (2000, 3000));
+        assert!(white_on_top(&sharp.bytes));
+        // Small: its own bytes, which gpui turns itself, and the size they
+        // are shown at.
+        let small = turned_jpeg(300, 200);
+        let d = decode(&small).unwrap().0;
+        assert_eq!((d.width, d.height), (200, 300));
+        assert_eq!(d.bytes, small);
     }
 
     #[test]
