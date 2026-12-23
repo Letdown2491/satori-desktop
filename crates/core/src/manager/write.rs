@@ -686,6 +686,9 @@ impl Core {
                         crate::upload::MAX_BYTES / (1024 * 1024)
                     ));
                 }
+                // Before the hash is taken: the cleaned file is the one sent
+                // (#150).
+                let bytes = crate::strip::clean(bytes, &content_type)?;
                 let active = this.active().await.map_err(|e| e.to_string())?;
                 let me = active.me();
                 // Your kind:10063 media-server list, newest wins (upload.ts

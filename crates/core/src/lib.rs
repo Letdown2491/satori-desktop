@@ -86,6 +86,7 @@ pub mod seen;
 pub mod seen_event;
 pub mod sidecar;
 pub mod store;
+pub mod strip;
 pub mod tor;
 pub mod upload;
 pub mod video_proxy;

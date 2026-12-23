@@ -169,6 +169,17 @@ pub fn image_dim(b: &[u8]) -> Option<String> {
     None
 }
 
+/// [`image_dim`] as the picture is shown: a photo stored on its side has its
+/// width and height swapped.
+fn shown_dim(b: &[u8]) -> Option<String> {
+    let dim = image_dim(b)?;
+    if !crate::strip::is_turned(b) {
+        return Some(dim);
+    }
+    let (w, h) = dim.split_once('x')?;
+    Some(format!("{h}x{w}"))
+}
+
 /// Image mime from a file path (extension → image/*), None for anything the
 /// NIP-68 picture flow doesn't accept. Videos are rejected here — the web app
 /// posts video as a note instead (note.ts postPicture).
@@ -275,7 +286,7 @@ pub async fn blossom_upload_all(
         }
     }
     let (url, sha) = blob.ok_or(last_err)?;
-    let dim = image_dim(&bytes);
+    let dim = shown_dim(&bytes);
     let mut imeta = vec!["imeta".to_string(), format!("url {url}")];
     if !content_type.is_empty() {
         imeta.push(format!("m {content_type}"));
