@@ -52,6 +52,10 @@ pub struct MockRelay {
     conns_seen: Arc<std::sync::atomic::AtomicUsize>,
     /// Connections up to this one are dead ([`MockRelay::go_dead`]).
     dead_up_to: Arc<std::sync::atomic::AtomicUsize>,
+    /// The filters of every REQ so far.
+    asked: Arc<Mutex<Vec<Filter>>>,
+    /// The most posts one answer holds, whatever the filter asks for.
+    cap: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MockRelay {
@@ -93,6 +97,20 @@ impl MockRelay {
         self.conns_seen.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Answer with at most `n` posts, without saying so.
+    pub fn set_cap(&self, n: usize) {
+        self.cap.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many REQs asked for posts of `kind` so far.
+    pub fn asked_for(&self, kind: Kind) -> usize {
+        let asked = self.asked.lock();
+        asked
+            .iter()
+            .filter(|f| f.kinds.as_ref().is_some_and(|k| k.contains(&kind)))
+            .count()
+    }
+
     pub fn set_mode(&self, mode: Mode) {
         *self.mode.lock() = mode;
     }
@@ -129,6 +147,10 @@ impl MockRelay {
         let seen_accept = conns_seen.clone();
         let dead_up_to = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dead_accept = dead_up_to.clone();
+        let asked: Arc<Mutex<Vec<Filter>>> = Arc::default();
+        let asked_accept = asked.clone();
+        let cap = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let cap_accept = cap.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
@@ -136,6 +158,7 @@ impl MockRelay {
                 };
                 let nth = seen_accept.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let dead_in = dead_accept.clone();
+                let (asked_in, cap_in) = (asked_accept.clone(), cap_accept.clone());
                 let (mut sink, mut peer) = ws.split();
                 let subs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
                 // Broadcast pump: frames the relay "sends" land here.
@@ -304,8 +327,10 @@ impl MockRelay {
                                     continue;
                                 };
                                 subs_in.lock().push(sub_id.to_string());
+                                asked_in.lock().extend(filters.iter().cloned());
+                                let cap = cap_in.load(std::sync::atomic::Ordering::SeqCst);
                                 let store = events_in.lock().clone();
-                                for ev in replay(&store, &filters) {
+                                for ev in replay(&store, &filters).into_iter().take(cap) {
                                     let frame = Message::Text(
                                         serde_json::json!([
                                             "EVENT",
@@ -339,6 +364,8 @@ impl MockRelay {
             events,
             conns_seen,
             dead_up_to,
+            asked,
+            cap,
         }
     }
 

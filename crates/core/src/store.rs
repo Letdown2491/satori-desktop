@@ -86,6 +86,17 @@ pub struct Store {
     db: Arc<NostrLmdb>,
 }
 
+/// One read of the feed, newest first.
+#[derive(Debug, Default)]
+pub struct FeedWindow {
+    pub notes: Vec<Event>,
+    /// How far back it read: its oldest post, or 0 when the store has no
+    /// more.
+    pub bottom: u64,
+    /// The store may hold more below.
+    pub full: bool,
+}
+
 impl Store {
     pub async fn open() -> NostrResult<Self> {
         make_store_dir(&config::events_dir()).map_err(|e| DbError::other(e.to_string()))?;
@@ -192,12 +203,25 @@ impl Store {
         limit: usize,
         kinds: Vec<Kind>,
     ) -> NostrResult<Vec<Event>> {
+        let window = self.feed_window(authors, until, limit, kinds).await?;
+        Ok(window.notes)
+    }
+
+    /// [`Self::feed_page_kinds`], and how far it read: hiding machine notes
+    /// thins the page, so its length doesn't say whether there is more.
+    pub async fn feed_window(
+        &self,
+        authors: &[PublicKey],
+        until: Option<u64>,
+        limit: usize,
+        kinds: Vec<Kind>,
+    ) -> NostrResult<FeedWindow> {
         // NIP-01: an empty list can never match. The store's query reads
         // an empty author list as no limit, so an account that follows no
         // one would get every post the store holds (threads it opened,
         // profiles it visited) as its feed.
         if authors.is_empty() {
-            return Ok(Vec::new());
+            return Ok(FeedWindow::default());
         }
         // D117: windowed first. The authors x kinds index scan reads up
         // to `limit` event bodies PER PAIR before trimming to the newest
@@ -226,10 +250,16 @@ impl Store {
         }
         // BTreeSet orders by id; the feed needs created_at order. Machine
         // notes drop here — every feed path crosses this chokepoint.
+        let full = events.len() >= limit;
+        let bottom = events.iter().map(|e| e.created_at.as_secs()).min();
         let drop_machines = machine_notes_hidden();
         events.retain(|e| !(drop_machines && is_machine_note(e)));
         events.sort_by_key(|e| std::cmp::Reverse(e.created_at.as_secs()));
-        Ok(events)
+        Ok(FeedWindow {
+            notes: events,
+            bottom: bottom.filter(|_| full).unwrap_or(0),
+            full,
+        })
     }
 
     /// Replies to a note: kind 1s whose `e` tags reference it (NIP-10).
@@ -1083,6 +1113,12 @@ fn write_vacuum_state(dir: &std::path::Path, state: &str, cutoff: u64, cursor: u
 /// is None: the feed prune is off (the owner's archive choice). The clamp
 /// keeps a hand-edited prefs.json from setting a 0-day churn or a
 /// u64-overflow day count.
+/// Where [`Store::prune`] would cut now; `None` when it keeps everything.
+pub(crate) fn retention_cutoff() -> Option<u64> {
+    let now = Timestamp::now().as_secs();
+    retention_days().map(|days| now.saturating_sub(days * 86400))
+}
+
 fn retention_days() -> Option<u64> {
     match std::fs::read_to_string(config::state_file(config::files::PREFS))
         .ok()
@@ -1593,6 +1629,12 @@ async fn adopt_journaled(dir: &std::path::Path) -> Result<(VacuumReport, Store),
         std::fs::File::open(d)
             .and_then(|f| f.sync_all())
             .map_err(|e| e.to_string())?;
+    }
+    // The copy holds the same posts, so what was checked still holds (#105).
+    for file in crate::checked::files(dir) {
+        if let Some(name) = file.file_name() {
+            let _ = std::fs::copy(&file, staging.join(name));
+        }
     }
     swap_staged(dir, &staging)?;
     write_schema_version(dir, CODE_SCHEMA);
@@ -2107,6 +2149,11 @@ mod tests {
         rt.block_on(store.db.save_event(&new)).unwrap();
         rt.block_on(store.db.delete(Filter::new().id(events[0].id)))
             .unwrap();
+        // What was checked is about these posts, so it goes along (#105).
+        let me = [keys.public_key()];
+        let mut checked = crate::checked::Checked::default();
+        checked.record(&[1], "wss://a", &me, (0, 9000), 9000);
+        crate::checked::save(&store_dir, &me[0], &checked);
         drop(store);
 
         let action = rt.block_on(boot_gate_at(&store_dir, 1.5, 1024)).unwrap();
@@ -2122,6 +2169,8 @@ mod tests {
         assert!(held(new.id));
         assert!(held(events[1].id));
         assert!(!held(events[0].id), "the session's delete was replayed");
+        let checked = crate::checked::load(&store_dir, &me[0]);
+        assert!(checked.gaps(&[1], &me, (0, 9000)).is_empty());
         drop(store);
         drop(env);
     }

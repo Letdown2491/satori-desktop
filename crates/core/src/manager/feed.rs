@@ -287,6 +287,7 @@ impl Core {
         let ran_deep = !follows.is_empty() && !warm;
         // The fetches' values are not read: their effect is the SDK's
         // save-on-receive; the page projects from the store below.
+        let browse = !kinds.contains(&Kind::TextNote);
         let (engagement, fetched, _dels) = tokio::join!(
             async {
                 let mine = Filter::new()
@@ -307,15 +308,10 @@ impl Core {
                 active.pool.get(mine).await.unwrap_or_default()
             },
             async {
-                if !follows.is_empty() && !warm && !kinds.contains(&Kind::TextNote) {
-                    // A Browse surface (D127): its kinds are rare enough
-                    // that our own read relays may hold none. Ask the
-                    // relays the follows write to.
-                    active
-                        .pool
-                        .get_routed(kinds.clone(), &follows, None, None, BOOTSTRAP_DEPTH)
-                        .await
-                } else if !follows.is_empty() && !warm {
+                // A Browse surface (D127) waits for the catch-up below: its
+                // kinds are rare enough that our own read relays may hold
+                // none, and that asks the relays the follows write to.
+                if !follows.is_empty() && !warm && !browse {
                     let filter = Filter::new()
                         .kinds(kinds.clone())
                         .authors(follows.clone())
@@ -397,7 +393,10 @@ impl Core {
             }
         }
         let shown: Vec<PublicKey> = page.notes.iter().map(|e| e.pubkey).collect();
-        Self::send_down_to(tx, page, reached, &mut anchor);
+        // An empty page isn't an answer yet: the catch-up below is.
+        if !page.notes.is_empty() {
+            Self::send_down_to(tx, page, reached, &mut anchor);
+        }
         // D116: the signer round trips come AFTER the page. If the mute
         // list turned out to cover an author on the page just sent,
         // re-project once so they drop (the veil covers them meanwhile:
@@ -412,7 +411,10 @@ impl Core {
             let (page, reached) = self.page_down_to(&active, &kinds, anchor).await?;
             Self::send_down_to(tx, page, reached, &mut anchor);
         }
-        Ok(())
+        // Whatever the page above still lacks (#105): the fetch before it
+        // is one capped question, and doesn't run at all after a restart
+        // within ten minutes.
+        self.catch_up(tx, &active, &kinds, anchor).await
     }
 
     pub(super) async fn load_own_sets(&self, active: &Active) {
@@ -572,10 +574,8 @@ impl Core {
         // new tx — the caller's pump saw the closed channel and exited,
         // a visible no-op; now it paints the store page (the in-flight
         // refresh deepens further).
-        if self
-            .refreshing
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        let set = super::gaps::kind_set(&kinds);
+        if !self.refreshing.lock().insert(set.clone()) {
             let this = Arc::clone(self);
             self.rt.spawn(async move {
                 if let Ok(active) = this.active().await
@@ -591,8 +591,7 @@ impl Core {
             if let Err(e) = this.refresh_inner(&tx, kinds, anchor).await {
                 let _ = tx.send(FeedEvent::Failed(e.to_string()));
             }
-            this.refreshing
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            this.refreshing.lock().remove(&set);
         });
         rx
     }
@@ -626,7 +625,6 @@ impl Core {
         if follows.is_empty() {
             return self.bootstrap_inner(tx, kinds).await;
         }
-        let pane_anchor = anchor;
         // The store paints NOW (see refresh's doc): the badge's promise is
         // the notes the live sub already saved, and they are on disk.
         // An empty store waits for the relays, as in the bootstrap.
@@ -636,64 +634,34 @@ impl Core {
         if !page.notes.is_empty() {
             Self::send_down_to(tx, page, reached, &mut anchor);
         }
-        // The 'since' probe: newest known kind-1 (newest_created_at docs:
-        // the all-kinds page materialized one event per author-kind pair,
-        // ~7,000 for 500 follows, on every refresh). A kind-1-only newest
-        // underestimates, which just widens the refetch window.
-        // A Browse surface has no kind 1s: a note newer than its last
-        // post would hide everything between the two, so it probes its
-        // own few kinds.
-        let since = if kinds.contains(&Kind::TextNote) {
-            active.pool.store.newest_created_at(&follows).await
-        } else {
-            let newest = active
-                .pool
-                .store
-                .feed_page_kinds(&follows, None, 1, kinds.clone());
-            newest
-                .await
-                .map(|page| page.first().map(|ev| ev.created_at.as_secs()))
+        self.catch_up(tx, &active, &kinds, anchor).await
+    }
+
+    /// Ask the relays for everything between now and the bottom of the
+    /// newest page that they haven't answered for (#105), each follow from
+    /// the relays they write to, and send that page. It's sent whatever the
+    /// relays said: the live subscription may have saved posts meanwhile.
+    async fn catch_up(
+        &self,
+        tx: &mpsc::UnboundedSender<FeedEvent>,
+        active: &Active,
+        kinds: &[Kind],
+        mut anchor: Option<u64>,
+    ) -> Result<()> {
+        let mut fill = self.fill(active, kinds, CATCH_UP_DEPTH).await;
+        // More posts than one load shows move the bottom up, so a long
+        // time offline ends with a page that is whole, and `older` reads on.
+        let mut read = self.read_down_to(active, kinds, anchor).await?;
+        while fill.round((read.bottom, fill.now), read.bottom).await {
+            read = self.read_down_to(active, kinds, anchor).await?;
         }
-        .map_err(|e| LoginError::Resume(e.to_string()))?;
-        let since = refresh_since(since, pane_anchor);
-        // The full outbox model (nip65.ts routeAuthorsToRelays): each follow
-        // is read from the relays THEY write to — set-cover-bounded, 2x
-        // redundancy, orphans recovered to their own relays. The guard
-        // upstream already sent no-follow accounts to the bootstrap; the
-        // call's own guard makes the empty case a no-op regardless.
-        let fetched = active
-            .pool
-            .get_routed(
-                kinds.clone(),
-                &follows,
-                Some(Timestamp::from(since)),
-                None,
-                100,
-            )
-            .await;
-        if fetched.is_empty() {
-            // Relays unreachable (post-suspend, offline): this used to end
-            // the refresh as NothingNew — which the feed swallows — so a
-            // new-notes chip click no-oped until the relays recovered. The
-            // live sub saves pushed notes to the store even while relays
-            // are down, so project from the store regardless: the missed
-            // notes appear with zero relay round-trips.
-            crate::dlog!("refresh: relay fetch empty; projecting the store");
-            let (page, reached) = self.page_down_to(&active, &kinds, anchor).await?;
-            Self::send_down_to(tx, page, reached, &mut anchor);
-            return Ok(());
+        if fill.asked {
+            fill.deletions((read.bottom, fill.now)).await;
         }
-        // The SDK saves what it receives; the store projection follows.
-        if !follows.is_empty() {
-            let del_filter = Filter::new()
-                .kind(Kind::EventDeletion)
-                .authors(follows.clone())
-                .since(Timestamp::from(since.saturating_sub(86400)));
-            let _ = active.pool.get(del_filter).await;
-        }
-        let (page, reached) = self.page_down_to(&active, &kinds, anchor).await?;
-        eprintln!("[core] refresh page: {} notes", page.notes.len());
+        let (page, reached) = self.page_down_to(active, kinds, anchor).await?;
+        eprintln!("[core] caught up: {} notes", page.notes.len());
         Self::send_down_to(tx, page, reached, &mut anchor);
+        let _ = tx.send(fill.found((read.bottom, fill.now)));
         Ok(())
     }
 
@@ -711,26 +679,40 @@ impl Core {
         kinds: &[Kind],
         anchor: Option<u64>,
     ) -> Result<(FeedPage, bool)> {
-        let query = |limit| {
-            active
-                .pool
-                .store
-                .feed_page_kinds(&active.follows, None, limit, kinds.to_vec())
+        let read = self.read_down_to(active, kinds, anchor).await?;
+        let page = self.finish_page(active, read.notes).await;
+        Ok((page, read.reached))
+    }
+
+    async fn read_down_to(
+        &self,
+        active: &Active,
+        kinds: &[Kind],
+        anchor: Option<u64>,
+    ) -> Result<DownTo> {
+        let query = async |limit| {
+            let store = &active.pool.store;
+            store
+                .feed_window(&active.follows, None, limit, kinds.to_vec())
+                .await
+                .map_err(|e| LoginError::Resume(e.to_string()))
         };
-        let err = |e: nostr_database::error::Error| LoginError::Resume(e.to_string());
-        let mut notes = query(PAGE).await.map_err(err)?;
-        let mut limit = PAGE;
-        if let Some(a) = anchor
-            && notes.len() == PAGE
-            && notes.last().is_some_and(|ev| ev.created_at.as_secs() > a)
-        {
-            limit = REFRESH_CAP + 1;
-            notes = query(limit).await.map_err(err)?;
+        let mut read = query(PAGE).await?;
+        if anchor.is_some_and(|a| read.full && read.bottom > a) {
+            read = query(REFRESH_CAP + 1).await?;
         }
-        let (keep, reached) = down_to(&notes, anchor, limit);
-        notes.truncate(keep);
-        let page = self.finish_page(active, notes).await;
-        Ok((page, reached))
+        let (keep, reached) = down_to(&read.notes, anchor, read.full);
+        // Nothing was cut off here, so the read's own end is the bottom.
+        let bottom = match read.notes.get(keep.saturating_sub(1)) {
+            Some(last) if keep < read.notes.len() => last.created_at.as_secs(),
+            _ => read.bottom,
+        };
+        read.notes.truncate(keep);
+        Ok(DownTo {
+            notes: read.notes,
+            reached,
+            bottom,
+        })
     }
 
     /// Send a [`page_down_to`] page: `Loaded` when it joins the pane's
@@ -750,48 +732,74 @@ impl Core {
         }
     }
 
-    /// Older page: project the store; when it runs dry, top up from the
-    /// relays — strictly older than `until` (the oldest note currently
-    /// shown), all visible kinds — and project again. The store stays the
-    /// chokepoint; the relays are the reservoir.
+    /// Older page: the store's posts before `until` (the oldest note shown),
+    /// after asking the relays about any part of the page's period they
+    /// haven't answered for (#105), or everything older when the store runs
+    /// out. The SDK saves what it receives; the page always comes from the
+    /// store. A page's gaps follow it.
     pub fn older(self: &Arc<Self>, until: u64, kinds: Vec<Kind>) -> FeedRx {
+        let (tx, rx) = mpsc::unbounded_channel();
         let this = Arc::clone(self);
-        self.feed_task(move |active| {
-            Box::pin(async move {
-                let mut notes = this.project_page(active, Some(until), &kinds).await?;
-                // NIP-01: an empty list can never match — with no follows
-                // there is nothing to top up from the relays.
-                if notes.len() <= PAGE && !active.follows.is_empty() {
-                    // Outbox routing: strictly older than the page bottom,
-                    // from each follow's own write relays. The value is not
-                    // read - the SDK saves what it receives.
-                    let _ = active
-                        .pool
-                        .get_routed(
-                            kinds.clone(),
-                            &active.follows,
-                            None,
-                            Some(Timestamp::from(until)),
-                            TOPUP_DEPTH,
-                        )
-                        .await;
-                    // (no explicit save: the SDK persists what it receives;
-                    // commit() saves own events)
-                    // Deletions ride along (NIP-09).
-                    let del_filter = Filter::new()
-                        .kind(Kind::EventDeletion)
-                        .authors(active.follows.clone())
-                        .until(Timestamp::from(until))
-                        .limit(crate::outbox::QUERY_LIMIT);
-                    let _ = active.pool.get(del_filter).await;
-                    notes = this.project_page(active, Some(until), &kinds).await?;
-                }
-                let has_more = notes.len() > PAGE;
-                notes.truncate(PAGE);
-                let profiles = Self::profiles_for(active, &notes).await;
-                Ok(FeedEvent::Older(FeedPage { notes, profiles }, has_more))
-            })
-        })
+        self.rt.spawn(async move {
+            if let Err(e) = this.older_inner(&tx, until, &kinds).await {
+                let _ = tx.send(FeedEvent::Failed(e.to_string()));
+            }
+        });
+        rx
+    }
+
+    async fn older_inner(
+        &self,
+        tx: &mpsc::UnboundedSender<FeedEvent>,
+        until: u64,
+        kinds: &[Kind],
+    ) -> Result<()> {
+        let active = self.active().await?;
+        let mut fill = self.fill(&active, kinds, TOPUP_DEPTH * 2).await;
+        let mut from = until;
+        // A page whose every post is muted or deleted would leave the
+        // reader where they are, so go on to the next.
+        for _ in 0..20 {
+            let mut read = self.read_older(&active, kinds, from).await?;
+            while fill.round((read.bottom, from), 0).await {
+                read = self.read_older(&active, kinds, from).await?;
+            }
+            if fill.asked {
+                fill.deletions((read.bottom, from)).await;
+            }
+            let page = self.finish_page(&active, read.notes).await;
+            if page.notes.is_empty() && read.full && read.bottom < from {
+                from = read.bottom;
+                continue;
+            }
+            let _ = tx.send(FeedEvent::Older(page, read.full));
+            let _ = tx.send(fill.found((read.bottom, until)));
+            return Ok(());
+        }
+        let _ = tx.send(FeedEvent::Older(FeedPage::default(), false));
+        Ok(())
+    }
+
+    /// The store's page of posts dated `until` or before. One second can
+    /// hold more posts than a page: read on until the page gets past it.
+    async fn read_older(
+        &self,
+        active: &Active,
+        kinds: &[Kind],
+        until: u64,
+    ) -> Result<crate::store::FeedWindow> {
+        let mut limit = PAGE + 1;
+        loop {
+            let store = &active.pool.store;
+            let read = store
+                .feed_window(&active.follows, Some(until), limit, kinds.to_vec())
+                .await
+                .map_err(|e| LoginError::Resume(e.to_string()))?;
+            if !read.full || read.bottom < until || limit > 5000 {
+                return Ok(read);
+            }
+            limit *= 4;
+        }
     }
 
     pub(super) fn absorb_profiles(&self, profiles: &[Profile]) {
@@ -931,25 +939,6 @@ impl Core {
             .collect()
     }
 
-    pub(super) async fn project_page(
-        &self,
-        active: &Active,
-        until: Option<u64>,
-        kinds: &[Kind],
-    ) -> Result<Vec<Event>> {
-        let mut notes = active
-            .pool
-            .store
-            .feed_page_kinds(&active.follows, until, PAGE + 1, kinds.to_vec())
-            .await
-            .map_err(|e| LoginError::Resume(e.to_string()))?;
-        {
-            let muted = self.muted.lock();
-            notes.retain(|ev| !muted.contains(&ev.pubkey));
-        }
-        Ok(self.drop_deleted(notes))
-    }
-
     pub(super) async fn page_from_store(
         &self,
         active: &Active,
@@ -1087,26 +1076,24 @@ pub fn refresh_anchor(created_at: impl IntoIterator<Item = u64>) -> Option<u64> 
     created_at.into_iter().take(PAGE).last()
 }
 
-/// Where a refresh's relay request starts (#105): the store's newest
-/// note, but never later than the pane's starting point. The live
-/// subscription saves new posts first after sleep or time offline, which
-/// moved the newest note past every post missed meanwhile.
-fn refresh_since(newest: Option<u64>, anchor: Option<u64>) -> u64 {
-    match (newest, anchor) {
-        (Some(n), Some(a)) => n.min(a),
-        (n, a) => n.or(a).unwrap_or(0),
-    }
+/// What [`Core::read_down_to`] read.
+struct DownTo {
+    notes: Vec<Event>,
+    reached: bool,
+    /// How far back `notes` is everything the store has; 0 is all of it.
+    bottom: u64,
 }
 
-/// How many of `notes` (newest first, read with `limit`) a refresh keeps,
+/// How many of `notes` (newest first; `full` when the store may hold more)
+/// a refresh keeps,
 /// and whether they reach `anchor`. Everything down to the anchor, and at
 /// least a page. If the read was full and never got down to the anchor,
 /// only the newest page.
-fn down_to(notes: &[Event], anchor: Option<u64>, limit: usize) -> (usize, bool) {
+fn down_to(notes: &[Event], anchor: Option<u64>, full: bool) -> (usize, bool) {
     let Some(a) = anchor else {
         return (notes.len().min(PAGE), true);
     };
-    let reached = notes.len() < limit || notes.iter().any(|ev| ev.created_at.as_secs() <= a);
+    let reached = !full || notes.iter().any(|ev| ev.created_at.as_secs() <= a);
     if !reached {
         return (notes.len().min(PAGE), false);
     }
@@ -1121,7 +1108,7 @@ fn down_to(notes: &[Event], anchor: Option<u64>, limit: usize) -> (usize, bool) 
 mod tests {
     use super::super::drafts::tests::{finish, signed_in};
     use super::*;
-    use crate::test_relay::pool_with_mock;
+    use crate::test_relay::{Mode, pool_with_mock};
 
     /// A page reads its first `Loaded` as "done loading": an empty store
     /// must not send one before any relay has been asked.
@@ -1194,34 +1181,20 @@ mod tests {
         assert_eq!(refresh_anchor(shown), Some(1061));
     }
 
-    /// #105: after time offline, a live note saved on waking sets the
-    /// store's newest note to now. The refresh must still ask for
-    /// everything since the reader's notes.
-    #[test]
-    fn a_refresh_asks_relays_from_the_notes_shown() {
-        let (asleep, woke) = (1_000, 90_000);
-        assert_eq!(refresh_since(Some(woke), Some(asleep)), asleep);
-        // A future-dated note shown doesn't push it later than the store.
-        assert_eq!(refresh_since(Some(woke), Some(u64::MAX)), woke);
-        assert_eq!(refresh_since(None, Some(asleep)), asleep);
-        assert_eq!(refresh_since(Some(woke), None), woke);
-        assert_eq!(refresh_since(None, None), 0);
-    }
-
     #[test]
     fn a_refresh_keeps_everything_down_to_the_anchor() {
         // No anchor: the newest page, as before.
-        assert_eq!(down_to(&times(0..100), None, 201), (40, true));
+        assert_eq!(down_to(&times(0..100), None, false), (40, true));
         // 100 new notes above the anchor at 50: all of them are kept.
         let notes = times(0..150);
-        assert_eq!(down_to(&notes, Some(50), 201), (100, true));
+        assert_eq!(down_to(&notes, Some(50), false), (100, true));
         // Few new notes: still a whole page, for short feeds.
-        assert_eq!(down_to(&notes, Some(140), 201), (40, true));
+        assert_eq!(down_to(&notes, Some(140), false), (40, true));
         // A store that runs out before the anchor reached everything.
-        assert_eq!(down_to(&times(100..130), Some(50), 201), (30, true));
+        assert_eq!(down_to(&times(100..130), Some(50), false), (30, true));
         // More than the cap above the anchor: only the newest page, and
         // the pane must start again.
-        assert_eq!(down_to(&times(100..301), Some(10), 201), (40, false));
+        assert_eq!(down_to(&times(100..301), Some(10), true), (40, false));
     }
 
     /// #92: more than a page of new notes in the store. The refresh used
@@ -1261,5 +1234,340 @@ mod tests {
         assert!(!reached);
         assert_eq!(page.notes.len(), PAGE);
         finish(core, active).await;
+    }
+
+    // --- #105: posts that were never downloaded ------------------------------
+
+    /// Signed in, following one author whose notes the mock relay holds.
+    struct Follower {
+        _guard: crate::test_relay::LiveGuard,
+        mock: crate::test_relay::MockRelay,
+        core: Arc<Core>,
+        active: Active,
+        author: Keys,
+    }
+
+    async fn follower(tag: &str) -> Follower {
+        let (guard, mock, pool, url) = pool_with_mock(tag).await;
+        pool.only_read(&url);
+        let author = Keys::generate();
+        let list = EventBuilder::new(Kind::RelayList, "")
+            .tags([Tag::custom("r", [url.clone()])])
+            .finalize(&author)
+            .unwrap();
+        pool.store.save(&list).await.unwrap();
+        let (core, mut active) = signed_in(pool, &url, &Keys::generate());
+        active.set_follows(vec![author.public_key()]);
+        *core.active.lock() = Some(active.clone());
+        Follower {
+            _guard: guard,
+            mock,
+            core,
+            active,
+            author,
+        }
+    }
+
+    impl Follower {
+        fn notes(&self, times: impl IntoIterator<Item = u64>) -> Vec<Event> {
+            times
+                .into_iter()
+                .map(|ts| {
+                    EventBuilder::new(Kind::TextNote, format!("note {ts}"))
+                        .custom_created_at(Timestamp::from(ts))
+                        .finalize(&self.author)
+                        .unwrap()
+                })
+                .collect()
+        }
+
+        async fn save(&self, notes: &[Event]) {
+            for note in notes {
+                self.active.pool.store.save(note).await.unwrap();
+            }
+        }
+
+        /// Page down from `until` like the reader, to `to`.
+        async fn read_down(&self, mut until: u64, to: u64) -> Vec<u64> {
+            let mut seen = std::collections::BTreeSet::new();
+            while until > to {
+                let mut rx = self.core.older(until, vec![Kind::TextNote]);
+                let before = until;
+                while let Some(ev) = rx.recv().await {
+                    if let FeedEvent::Older(page, _) = ev {
+                        for n in page.notes {
+                            until = until.min(n.created_at.as_secs());
+                            seen.insert(n.created_at.as_secs());
+                        }
+                    }
+                }
+                if until == before {
+                    break;
+                }
+            }
+            seen.into_iter().rev().collect()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paging_fills_a_gap_between_saved_posts() {
+        let f = follower("gap-older").await;
+        let all = f.notes(1000..1200);
+        f.mock.seed(all.clone());
+        // Saved: the oldest 50 and the newest 50.
+        f.save(&all[..50]).await;
+        f.save(&all[150..]).await;
+        let seen = f.read_down(1199, 1000).await;
+        assert_eq!(seen, (1000..1200).rev().collect::<Vec<_>>());
+        finish(f.core, f.active).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_time_offline_is_read_whole() {
+        let f = follower("gap-refresh").await;
+        let all = f.notes(1000..1300);
+        f.mock.seed(all.clone());
+        f.save(&all[..40]).await;
+        // A live post arrived before the refresh.
+        f.save(&all[299..]).await;
+        let anchor = refresh_anchor((1000..1040).rev());
+        let mut rx = f.core.refresh(vec![Kind::TextNote], anchor);
+        let (mut bottom, mut restarted) = (u64::MAX, false);
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                FeedEvent::Restart(page) => {
+                    restarted = true;
+                    bottom = page.notes.last().unwrap().created_at.as_secs();
+                }
+                FeedEvent::Loaded(page) => {
+                    bottom = bottom.min(page.notes.last().unwrap().created_at.as_secs());
+                }
+                _ => {}
+            }
+        }
+        assert!(restarted, "more arrived than one load shows");
+        let seen = f.read_down(bottom, 1000).await;
+        assert_eq!(seen, (1000..=bottom).rev().collect::<Vec<_>>());
+        finish(f.core, f.active).await;
+    }
+
+    impl Follower {
+        /// One load: the posts it sent, and the gaps it reported.
+        async fn load(&self, mut rx: FeedRx) -> (Vec<u64>, Vec<(u64, u64)>) {
+            let (mut seen, mut known) = (std::collections::BTreeSet::new(), Vec::new());
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    FeedEvent::Older(page, _)
+                    | FeedEvent::Loaded(page)
+                    | FeedEvent::Restart(page) => {
+                        seen.extend(page.notes.iter().map(|n| n.created_at.as_secs()))
+                    }
+                    FeedEvent::Gaps { looked, gaps } => {
+                        known = crate::checked::update_gaps(&known, looked, &gaps)
+                    }
+                    FeedEvent::Failed(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
+            (seen.into_iter().rev().collect(), known)
+        }
+
+        fn older(&self, until: u64) -> FeedRx {
+            self.core.older(until, vec![Kind::TextNote])
+        }
+    }
+
+    fn down(range: std::ops::RangeInclusive<u64>) -> Vec<u64> {
+        range.rev().collect()
+    }
+
+    /// A checked period isn't asked about again: not by the next reader of
+    /// the page, nor after a restart. A new follow's posts are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_checked_period_is_asked_about_once() {
+        let mut f = follower("gap-once").await;
+        f.mock.seed(f.notes(1000..1200));
+        let first = f.load(f.older(1199)).await;
+        assert_eq!(first.0.len(), PAGE + 1);
+        let asked = f.mock.asked_for(Kind::TextNote);
+        assert_eq!(f.load(f.older(1199)).await, first);
+        assert_eq!(f.mock.asked_for(Kind::TextNote), asked);
+        // The whole way down takes far fewer questions than pages.
+        assert_eq!(f.read_down(1199, 1000).await.len(), 200);
+        let asked = f.mock.asked_for(Kind::TextNote);
+        assert!(asked <= 3, "{asked} questions");
+
+        // As after a restart: only what's on disk.
+        let dir = crate::config::events_dir();
+        let me = f.active.me;
+        let who = [f.author.public_key()];
+        for _ in 0..100 {
+            if crate::checked::load(&dir, &me)
+                .gaps(&[1], &who, (0, 1199))
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (core, active) = {
+            let core = Arc::new(Core::new());
+            *core.active.lock() = Some(f.active.clone());
+            (core, f.active.clone())
+        };
+        let old = std::mem::replace(&mut f.core, core);
+        finish(old, active).await;
+        assert_eq!(f.load(f.older(1199)).await, first);
+        assert_eq!(f.mock.asked_for(Kind::TextNote), asked);
+
+        // Someone new: their past was never checked.
+        let new = Keys::generate();
+        f.active.set_follows(vec![who[0], new.public_key()]);
+        *f.core.active.lock() = Some(f.active.clone());
+        let theirs = EventBuilder::new(Kind::TextNote, "hello")
+            .custom_created_at(Timestamp::from(1190))
+            .finalize(&new)
+            .unwrap();
+        f.mock.seed([theirs.clone()]);
+        let mut rx = f.older(1199);
+        let mut found = false;
+        while let Some(ev) = rx.recv().await {
+            if let FeedEvent::Older(page, _) = ev {
+                found |= page.notes.iter().any(|n| n.id == theirs.id);
+            }
+        }
+        assert!(found);
+        finish(f.core, f.active).await;
+    }
+
+    /// A relay that sends less than asked for, without saying so, and more
+    /// posts in one second than a page holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn short_answers_and_crowded_seconds_are_read_whole() {
+        let f = follower("gap-cap").await;
+        f.mock.set_cap(60);
+        f.mock.seed(f.notes(1000..1250));
+        assert_eq!(f.read_down(1249, 1000).await, down(1000..=1249));
+
+        // 50 posts share second 2000; 55 are around it.
+        let crowd: Vec<Event> = (0..50)
+            .map(|n| {
+                EventBuilder::new(Kind::TextNote, format!("crowd {n}"))
+                    .custom_created_at(Timestamp::from(2000))
+                    .finalize(&f.author)
+                    .unwrap()
+            })
+            .collect();
+        f.mock.seed(crowd);
+        f.mock.seed(f.notes((1950..2000).chain(2001..2006)));
+        assert_eq!(f.read_down(2005, 1950).await[..56], down(1950..=2005)[..]);
+        let filter = Filter::new()
+            .since(Timestamp::from(2000))
+            .until(Timestamp::from(2000));
+        let saved = f.active.pool.store.events(filter).await.unwrap();
+        assert_eq!(saved.len(), 50);
+        finish(f.core, f.active).await;
+    }
+
+    /// No answer, or a refusal, is not "nothing there": the pane is told,
+    /// saved posts still show, and asking again fills it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unanswered_period_is_a_known_gap_until_it_loads() {
+        for mode in [Mode::Closes, Mode::Silent] {
+            let f = follower("gap-known").await;
+            let all = f.notes(1000..1100);
+            f.mock.seed(all.clone());
+            f.save(&all[..20]).await;
+            f.save(&all[80..]).await;
+            f.mock.set_mode(mode);
+            let (seen, gaps) = f.load(f.older(1099)).await;
+            let mut saved = down(1080..=1099);
+            saved.extend(down(1000..=1019));
+            assert_eq!(seen, saved, "{mode:?}");
+            assert_eq!(gaps, [(0, 1099)], "{mode:?}");
+            // At once again: the same page, without waiting on the relay.
+            let before = f.mock.asked_for(Kind::TextNote);
+            assert_eq!(f.load(f.older(1099)).await.1, [(0, 1099)]);
+            assert_eq!(f.mock.asked_for(Kind::TextNote), before);
+            // Load missing posts, while it's still down, then after.
+            let kinds = vec![Kind::TextNote];
+            let (_, gaps) = f.load(f.core.load_gap((0, 1099), kinds.clone())).await;
+            assert_eq!(gaps, [(0, 1099)]);
+            f.mock.set_mode(Mode::Normal);
+            let (seen, gaps) = f.load(f.core.load_gap((0, 1099), kinds)).await;
+            assert_eq!(seen, down(1000..=1099), "{mode:?}");
+            assert_eq!(gaps, []);
+            finish(f.core, f.active).await;
+        }
+    }
+
+    /// A gap with more posts than one load shows is loaded from its newest
+    /// end, and the rest stays a gap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_large_gap_loads_in_parts() {
+        let f = follower("gap-parts").await;
+        f.mock.seed(f.notes(1000..1300));
+        let mut gap = (900, 1299);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let load = f.core.load_gap(gap, vec![Kind::TextNote]);
+            let (posts, gaps) = f.load(load).await;
+            seen.extend(posts);
+            match gaps[..] {
+                [rest] => {
+                    assert!(rest.0 == 900 && rest.1 < gap.1);
+                    gap = rest;
+                }
+                [] => break,
+                _ => panic!("{gaps:?}"),
+            }
+        }
+        seen.dedup();
+        assert_eq!(seen, down(1000..=1299));
+        finish(f.core, f.active).await;
+    }
+
+    /// Another account, and posts the cleanup deleted, are checked anew.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn accounts_and_the_cleanup_start_over() {
+        let f = follower("gap-account").await;
+        f.mock.seed(f.notes(1000..1010));
+        f.load(f.older(1009)).await;
+        let asked = f.mock.asked_for(Kind::TextNote);
+        let keys = Keys::generate();
+        let other = Active {
+            me: keys.public_key(),
+            signer: Signer::Local(keys),
+            ..f.active.clone()
+        };
+        *f.core.active.lock() = Some(other);
+        f.load(f.older(1009)).await;
+        assert_eq!(f.mock.asked_for(Kind::TextNote), asked + 1);
+
+        *f.core.active.lock() = Some(f.active.clone());
+        f.core.fills.forget_before(1005);
+        f.load(f.older(1009)).await;
+        assert_eq!(f.mock.asked_for(Kind::TextNote), asked + 2);
+        finish(f.core, f.active).await;
+    }
+
+    /// Muted posts can fill whole pages: the reader still gets past them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paging_gets_past_muted_posts() {
+        let mut f = follower("gap-muted").await;
+        let loud = Keys::generate();
+        f.active
+            .set_follows(vec![f.author.public_key(), loud.public_key()]);
+        *f.core.active.lock() = Some(f.active.clone());
+        f.core.muted.lock().insert(loud.public_key());
+        f.mock.seed(f.notes(1000..1010));
+        f.mock.seed((1100..1250).map(|ts| {
+            EventBuilder::new(Kind::TextNote, format!("loud {ts}"))
+                .custom_created_at(Timestamp::from(ts))
+                .finalize(&loud)
+                .unwrap()
+        }));
+        assert_eq!(f.load(f.older(1300)).await.0, down(1000..=1009));
+        finish(f.core, f.active).await;
     }
 }

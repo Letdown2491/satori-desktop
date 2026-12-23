@@ -12,6 +12,8 @@ Pictures and videos no longer carry private details when you upload them. Phones
 
 Pictures linked with a `blossom:` address now show in posts and the lightbox, instead of a long line of text. These links name a file rather than a website, so Satori looks for it on the servers the link suggests, then on the poster's own, and only shows a file that is exactly the one named (#151).
 
+Your timeline no longer skips posts without telling you. After time offline, or when a relay was slow or down, a stretch of posts could go missing between two others, with nothing to show for it. Satori now remembers which periods each relay has answered for. It asks about the rest before showing them, and again after your computer wakes or gets back online. Where no relay answers, a "Load missing posts" row marks the spot so you can try again. The first scroll through older posts after this update asks for more than usual, since nothing is on record yet (#105).
+
 Fixes: large photos taken upright on a phone no longer lie on their side in posts, profile pictures and the lightbox.
 
 ## 0.20.0 - 2026-12-16

@@ -136,6 +136,10 @@ Both apps choose the feed's **source** (Follows, Extended, a list, a hashtag set
 
 New posts never move what the reader is looking at: they load above, and scrolling up reaches them. A pill at the top center says "↑ 3 new posts". Clicking it jumps to the newest post and clears the count, and scrolling up to the top clears it too. On Android posts that arrive while the reader is at the very top show at once; desktop keeps them behind the pill there too, since a desktop feed often sits open while the reader looks elsewhere, and should not change without a sign (D164). Android's long-press menu, "Hide until restart" and "Hide forever", is a right-click on desktop, and Settings, Feed brings the pill back ("Hide the new posts button"). If more posts arrived than one load shows, the timeline starts again from the newest when the reader clicks the pill or reaches the top, never while they read. Desktop shipped this in 0.18 (#94, D159).
 
+### Missing posts
+
+When no relay answers for part of the timeline, a row marks the spot: "Some posts may be missing here." with a **Load missing posts** action, above the first post older than the gap. While it loads it says "Loading missing posts…", and if that fails, "The relays didn't answer." with **Try again**. At the end of the timeline it takes the place of "Caught up." The app never claims the timeline is complete. Loaded posts start where the row was, and the new posts pill doesn't count them. Desktop has this from 0.21 (#105, D183); Android's is satori-android#28.
+
 ### Back to top
 
 Each app does this its own way, on purpose (D161).

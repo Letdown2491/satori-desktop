@@ -16,6 +16,7 @@ use gpui::{
     ListState, Render, SharedString, Window, div, list, prelude::*, px, relative, rgb,
 };
 use nostr::prelude::*;
+use satori_core::checked::Span;
 use satori_core::manager::{Core, FeedEvent, FeedRx, Live, ParentNote, Profile, PublishEvent};
 use satori_core::nip::nip10;
 
@@ -178,6 +179,23 @@ pub struct Feed {
     /// down the timeline: the timeline would start again from the newest
     /// (#92), so it waits for the pill or the top instead of moving them.
     held_restart: Option<satori_core::manager::FeedPage>,
+    /// Periods no relay answered for (#105), oldest first: a "Load missing
+    /// posts" row marks each.
+    gaps: Vec<Span>,
+    /// The gaps that go with `held_restart`.
+    held_gaps: Option<Vec<Span>>,
+    /// The gap being loaded.
+    gap_loading: Option<Span>,
+    /// The last try got no answer: the row says so.
+    gap_unanswered: bool,
+    /// The rows drawn with a gap row above them, `None` being the end cap,
+    /// to measure them again when that changes.
+    gap_marks: HashSet<Option<EventId>>,
+    /// The posts landing now fill a gap the reader clicked.
+    filling: bool,
+    /// The reader hasn't scrolled since the feed opened: the newest page
+    /// may still replace the stored one.
+    starting: bool,
     /// The pill's right-click menu is open.
     pill_menu: bool,
     /// The optimistic engagement mirrors (engagement.rs): the action row's
@@ -411,6 +429,13 @@ impl Feed {
             new_above: 0,
             latest_pending: false,
             held_restart: None,
+            gaps: Vec::new(),
+            held_gaps: None,
+            gap_loading: None,
+            gap_unanswered: false,
+            gap_marks: HashSet::new(),
+            filling: false,
+            starting: true,
             pill_menu: false,
             quotes: HashMap::new(),
             poll_tallies: HashMap::new(),
@@ -463,6 +488,7 @@ impl Feed {
                         cx.notify();
                     }
                     feed.wheeled = true;
+                    feed.starting = false;
                     feed.maybe_older(feed.last_visible_end, cx);
                     // The trim can only fire once the reader is back above the
                     // trim line — the scroll stream is where that happens.
@@ -505,6 +531,19 @@ impl Feed {
                             break;
                         }
                     }
+                    // Awake or online again (#105): ask for what was missed.
+                    Ok(Live::Back) => {
+                        let asked = this.update(cx, |feed, cx| {
+                            if matches!(feed.mode, FeedMode::Timeline | FeedMode::Typed(_)) {
+                                let kinds = feed.mode.kinds();
+                                let rx = feed.core.refresh(kinds, feed.refresh_anchor());
+                                feed.pump_refresh(rx, cx);
+                            }
+                        });
+                        if asked.is_err() {
+                            break;
+                        }
+                    }
                     // WS2: engagement on a viewport note arrived live —
                     // the event is in the store (the SDK saves on
                     // receive); re-seed the own-engagement mirrors and
@@ -538,7 +577,7 @@ impl Feed {
             FeedMode::Bookmarks => feed.core.bookmarked_notes(),
             _ => feed.core.bootstrap(feed.mode.kinds()),
         };
-        feed.pump(boot, cx);
+        feed.pump_refresh(boot, cx);
         // D115: past FIRST_LOAD_PATIENCE with no page, the band says so.
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(FIRST_LOAD_PATIENCE).await;
@@ -693,7 +732,104 @@ impl Feed {
         self.poll_tallies.clear();
         self.poll_sel.clear();
         self.goal_msat.clear();
+        self.gaps.clear();
         self.new_window_bottom();
+    }
+
+    /// Load the posts missing in `gap` (#105), whatever failed before.
+    fn load_gap(&mut self, gap: Span, cx: &mut Context<Self>) {
+        if self.gap_loading.is_some() {
+            return;
+        }
+        self.gap_loading = Some(gap);
+        self.gap_unanswered = false;
+        self.mark_gaps();
+        let mut rx = self.core.load_gap(gap, self.mode.kinds());
+        let asked = self.window_gen;
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let _ = this.update(cx, |feed, cx| {
+                    // Trimmed or restarted meanwhile: these posts would
+                    // land below the window, past ones it doesn't have.
+                    if asked != feed.window_gen {
+                        return;
+                    }
+                    if let FeedEvent::Gaps { gaps, .. } = &ev {
+                        feed.gap_unanswered = gaps.last().is_some_and(|g| g.1 == gap.1);
+                    }
+                    feed.filling = true;
+                    feed.on_event(ev, cx);
+                    feed.filling = false;
+                });
+            }
+            let _ = this.update(cx, |feed, cx| {
+                feed.gap_loading = None;
+                feed.mark_gaps();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The gap rows moved, came or went: measure what they're drawn with.
+    fn mark_gaps(&mut self) {
+        if self.gaps.is_empty() && self.gap_marks.is_empty() {
+            return;
+        }
+        let times: Vec<u64> = self
+            .notes
+            .iter()
+            .map(|n| self.order_ts(n).as_secs())
+            .collect();
+        let marks: HashSet<Option<EventId>> = gap_rows(&times, &self.gaps)
+            .iter()
+            .map(|(ix, _)| self.notes.get(*ix).map(|n| n.id))
+            .collect();
+        let was = std::mem::take(&mut self.gap_marks);
+        // The kept ones too: the row's words may have changed.
+        for ix in 0..self.list_len().min(self.list.item_count()) {
+            let id = self.notes.get(ix).map(|n| n.id);
+            if was.contains(&id) || marks.contains(&id) {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        self.gap_marks = marks;
+    }
+
+    /// `pump` for a load that reads back from now ([`Core::refresh`] and
+    /// the first load). It can take a while, so what it brings must not
+    /// move a reader who has started reading (#92).
+    fn pump_refresh(&self, mut rx: FeedRx, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // This load's newest page is waiting behind the pill.
+            let mut held = false;
+            while let Some(ev) = rx.recv().await {
+                let _ = this.update(cx, |feed, cx| {
+                    let asked = feed.starting || feed.revealing();
+                    match ev {
+                        FeedEvent::Restart(page) if feed.at_top() && asked => {
+                            held = false;
+                            feed.on_event(FeedEvent::Restart(page), cx);
+                        }
+                        FeedEvent::Restart(page) => {
+                            held = !feed.notes.is_empty();
+                            feed.on_latest(FeedEvent::Restart(page), cx);
+                        }
+                        // It reads on from the held page, so it isn't next
+                        // to the posts on screen.
+                        FeedEvent::Loaded(page) if held && feed.held_restart.is_some() => {
+                            feed.on_latest(FeedEvent::Restart(page), cx);
+                        }
+                        FeedEvent::Gaps { gaps, .. } if held && feed.held_restart.is_some() => {
+                            feed.held_gaps = Some(gaps);
+                        }
+                        ev => feed.on_event(ev, cx),
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// `pump` for an `older()` page asked for at `window_gen` `asked`.
@@ -754,6 +890,12 @@ impl Feed {
         // one row. Rows above `to` (the reader's anchor) keep their heights.
         self.list.splice(to..old_len, 1);
         self.new_window_bottom();
+        // Paging back down finds the gaps below again.
+        if let Some(bottom) = self.oldest_ts {
+            let below = (0, bottom.saturating_sub(1));
+            self.gaps = satori_core::checked::update_gaps(&self.gaps, below, &[]);
+            self.mark_gaps();
+        }
         self.touch();
         cx.notify();
     }
@@ -795,7 +937,7 @@ impl Feed {
             FeedMode::Bookmarks => self.core.bookmarked_notes(),
             _ => self.core.refresh(self.mode.kinds(), self.refresh_anchor()),
         };
-        self.pump(rx, cx);
+        self.pump_refresh(rx, cx);
         cx.notify();
     }
 
@@ -875,6 +1017,10 @@ impl Feed {
                     self.maybe_older(self.last_visible_end, cx);
                 }
             }
+            FeedEvent::Gaps { looked, gaps } => {
+                self.gaps = satori_core::checked::update_gaps(&self.gaps, looked, &gaps);
+                reflow = Reflow::None;
+            }
             FeedEvent::Profiles(profiles) => self.absorb_profiles(profiles, cx),
             FeedEvent::OwnBallots(mine) => {
                 for (id, picks) in mine {
@@ -950,6 +1096,7 @@ impl Feed {
                 self.scroll_top();
                 self.new_above = 0;
                 self.held_restart = None;
+                self.held_gaps = None;
             }
             // New rows go in where they belong, one splice per run, so the
             // reader stays on the same post at the same offset (#94).
@@ -965,6 +1112,7 @@ impl Feed {
             }
             _ => {}
         }
+        self.mark_gaps();
         // A landing can cross the ceiling on its own (a big bootstrap); the
         // reader is above the trim line in that case almost by definition.
         self.trim_window(cx);
@@ -990,9 +1138,14 @@ impl Feed {
         let at_top = self.at_top();
         let mut anchor = self.list.logical_scroll_top().item_ix;
         let mut above = 0;
+        // The first new row right above the reader's post.
+        let mut filled = None;
         for (at, len) in runs {
             self.list.splice(at..at, len);
             if at <= anchor {
+                if at == anchor {
+                    filled = Some(at);
+                }
                 above += len;
                 anchor += len;
             }
@@ -1001,7 +1154,20 @@ impl Feed {
         // the pill counts them. GPUI keeps a scrolled reader on their
         // post, but at a fresh top (no anchor yet) row 0 stays row 0 and
         // the new rows would show, so keep the reader on their post.
-        if at_top && self.revealing() {
+        if self.filling {
+            // They clicked "Load missing posts" (#105). If that row was at
+            // the top of the screen, its posts start there. They aren't
+            // new, so the pill doesn't count them.
+            if let Some(at) = filled {
+                self.list.scroll_to(ListOffset {
+                    item_ix: at,
+                    offset_in_item: px(0.),
+                });
+            }
+            self.cursor += above;
+            self.last_visible_end += above;
+            above = 0;
+        } else if at_top && self.revealing() {
             // The reader asked for the newest: show what that ask brought.
             self.list.scroll_to(ListOffset {
                 item_ix: 0,
@@ -1085,7 +1251,12 @@ impl Feed {
         self.pill_menu = false;
         match self.held_restart.take() {
             Some(page) => {
+                let gaps = self.held_gaps.take();
                 self.on_event(FeedEvent::Restart(page), cx);
+                if let Some(gaps) = gaps {
+                    self.gaps = gaps;
+                    self.mark_gaps();
+                }
                 self.scroll_top();
             }
             None => self.scroll_top(),
@@ -1884,6 +2055,12 @@ impl Render for Feed {
             self.status.clone()
         };
         let first_load = self.first_load;
+        let (loading, unanswered) = (self.gap_loading, self.gap_unanswered);
+        let gap_state = move |gap: Span| match loading {
+            Some(l) if l.0 <= gap.1 && gap.0 <= l.1 => GapState::Loading,
+            None if unanswered => GapState::Unanswered,
+            _ => GapState::Idle,
+        };
         // Rebuild the render snapshot only when the DATA changed (any
         // mutation sets snap_dirty). Media is NOT in the snapshot: render
         // takes the memoized cache snapshot fresh each frame (same epoch =
@@ -2023,6 +2200,12 @@ impl Render for Feed {
                         // empty column is the honest quiet.
                         if first_load {
                             states::skeleton_rows(4)
+                        } else if let Some(gap) = self.gaps.last() {
+                            // Nobody answered, so this isn't "quiet".
+                            div()
+                                .w_full()
+                                .child(gap_row(*gap, gap_state(*gap), handle.clone()))
+                                .into_any_element()
                         } else {
                             states::empty(
                                 "Quiet here.",
@@ -2044,6 +2227,17 @@ impl Render for Feed {
                         let media = media.clone();
                         let paging = self.paging;
                         let has_more = self.has_more;
+                        let times: Vec<u64> = match self.gaps.is_empty() {
+                            true => Vec::new(),
+                            false => {
+                                let ts = |n| self.order_ts(n).as_secs();
+                                self.notes.iter().map(ts).collect()
+                            }
+                        };
+                        let gaps: HashMap<usize, (Span, GapState)> = gap_rows(&times, &self.gaps)
+                            .into_iter()
+                            .map(|(ix, gap)| (ix, (gap, gap_state(gap))))
+                            .collect();
                         let core = self.core.clone();
                         list(self.list.clone(), move |idx, _w, cx| {
                             // Re-request what this VISIBLE card paints but
@@ -2102,7 +2296,19 @@ impl Render for Feed {
                                     )
                                     .into_any_element()
                                 }
+                                // Something is missing below: not caught up.
+                                None if gaps.contains_key(&idx) && !paging => {
+                                    div().into_any_element()
+                                }
                                 None => end_cap(paging, has_more).into_any_element(),
+                            };
+                            let row = match gaps.get(&idx) {
+                                Some((gap, state)) => div()
+                                    .w_full()
+                                    .child(gap_row(*gap, *state, handle.clone()))
+                                    .child(row)
+                                    .into_any_element(),
+                                None => row,
                             };
                             if idx != 0 || pinned.is_empty() {
                                 return row;
@@ -2237,7 +2443,7 @@ fn new_posts_pill(n: usize, menu: bool, handle: Entity<Feed>) -> impl IntoElemen
                         // The relays may know posts the live subscription
                         // missed: ask them too, as the old pill did.
                         let rx = feed.core.refresh(feed.mode.kinds(), feed.refresh_anchor());
-                        feed.pump(rx, cx);
+                        feed.pump_refresh(rx, cx);
                     });
                 })
                 .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
@@ -2562,6 +2768,76 @@ fn reply_audience(
     (to, others)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GapState {
+    Idle,
+    Loading,
+    Unanswered,
+}
+
+/// Where the gap rows go (#105): above the first post older than a gap's
+/// newest end, so the reader meets it before those posts. A gap that goes
+/// on below the last post also has one there, in the end cap's place.
+/// `times` is newest first.
+fn gap_rows(times: &[u64], gaps: &[Span]) -> Vec<(usize, Span)> {
+    let mut rows: Vec<(usize, Span)> = Vec::new();
+    for gap in gaps.iter().rev() {
+        let ix = times.partition_point(|ts| *ts >= gap.1);
+        if rows.last().is_none_or(|(at, _)| *at != ix) {
+            rows.push((ix, *gap));
+        }
+    }
+    let end = times.len();
+    if let (Some(gap), Some(oldest)) = (gaps.first(), times.last())
+        && gap.0 < *oldest
+        && rows.last().is_some_and(|(at, _)| *at != end)
+    {
+        rows.push((end, (gap.0, gap.1.min(*oldest))));
+    }
+    rows
+}
+
+/// A period no relay answered for: posts may be missing here.
+fn gap_row(gap: Span, state: GapState, handle: Entity<Feed>) -> Div {
+    let line = |words: &'static str| {
+        div()
+            .text_size(px(theme::T_SMALL))
+            .text_color(rgb(theme::muted()))
+            .child(words)
+    };
+    let (note, label) = match state {
+        GapState::Loading => ("Loading missing posts…", None),
+        GapState::Idle => (
+            "Some posts may be missing here.",
+            Some("Load missing posts"),
+        ),
+        GapState::Unanswered => ("The relays didn't answer.", Some("Try again")),
+    };
+    div()
+        .w_full()
+        .px_4()
+        .py_3()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .border_b_1()
+        .border_color(rgb(theme::hairline()))
+        .child(line(note))
+        .children(label.map(|label| {
+            div()
+                .id(("load-gap", gap.1))
+                .a11y_button(label)
+                .cursor_pointer()
+                .text_size(px(theme::T_SMALL))
+                .child(theme::pressable(div().child(label)))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    handle.update(cx, |feed, cx| feed.load_gap(gap, cx));
+                })
+        }))
+}
+
 /// The list's last row: the round-trip note while paging, the caught-up seal
 /// when the relays remember nothing older (the GTK app's caught_up box), and
 /// nothing visible while more pages wait quietly. The seal wears a short
@@ -2712,6 +2988,21 @@ mod tests {
             urls.iter().any(|u| u == image),
             "the landed og:image must ride the visible sweep: {urls:?}"
         );
+    }
+
+    #[test]
+    fn a_gap_row_sits_where_posts_are_missing() {
+        let times = [90, 80, 40, 30];
+        // Between two posts, above the newest, and below the last.
+        assert_eq!(gap_rows(&times, &[(41, 79)]), [(2, (41, 79))]);
+        assert_eq!(gap_rows(&times, &[(85, 200)]), [(0, (85, 200))]);
+        assert_eq!(gap_rows(&times, &[(0, 29)]), [(4, (0, 29))]);
+        // All of it: a row at the top, and one instead of "Caught up."
+        assert_eq!(gap_rows(&times, &[(0, 200)]), [(0, (0, 200)), (4, (0, 30))]);
+        // Two gaps between the same posts are one row, the newer first.
+        let two = [(45, 50), (60, 70)];
+        assert_eq!(gap_rows(&times, &two), [(2, (60, 70))]);
+        assert!(gap_rows(&times, &[]).is_empty());
     }
 
     #[test]

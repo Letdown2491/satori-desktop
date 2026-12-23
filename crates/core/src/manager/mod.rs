@@ -46,6 +46,7 @@ pub use conversation::tidy_replies;
 pub use drafts::{DraftsBlocked, PrivateRelayList};
 mod feed;
 pub use feed::refresh_anchor;
+mod gaps;
 mod lists;
 mod login;
 mod notifications;
@@ -68,6 +69,8 @@ const REFRESH_CAP: usize = 200;
 /// trip should feed several pages before the next one).
 const TOPUP_DEPTH: usize = 200;
 const BOOTSTRAP_DEPTH: usize = 200;
+/// Posts per relay and round when catching up to now.
+const CATCH_UP_DEPTH: usize = 200;
 
 /// Progress events streamed back to the login UI.
 #[derive(Debug, Clone)]
@@ -190,6 +193,13 @@ pub enum FeedEvent {
     Restart(FeedPage),
     /// Older page + has-more.
     Older(FeedPage, bool),
+    /// The load just sent covers `looked`, and these are the parts of it
+    /// no relay answered for (#105): posts may be missing there. Replaces
+    /// what the pane knew about that period ([`crate::checked::update_gaps`]).
+    Gaps {
+        looked: crate::checked::Span,
+        gaps: Vec<crate::checked::Span>,
+    },
     Replies(Vec<Event>, Vec<Profile>),
     /// The relays may have older replies than this load reached: those
     /// before this time (`Core::conversation_older`). `None` when they
@@ -724,7 +734,7 @@ pub fn reaction_content(content: &str) -> String {
 }
 
 /// A rendered-ready feed page: notes plus resolved profiles.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FeedPage {
     pub notes: Vec<Event>,
     pub profiles: Vec<Profile>,
@@ -753,6 +763,9 @@ pub enum Live {
     Mention,
     /// A fresh post from a follow — bump the timeline's new-notes pill.
     Post,
+    /// Connected again after sleep or a network change: posts may have
+    /// been missed (#105).
+    Back,
     /// NIP-78 app-data sync landed (login): remote prefs won — re-read.
     PrefsSynced,
     /// The drafts changed: saved, synced or decrypted (D127).
@@ -1131,8 +1144,10 @@ pub struct Core {
     /// session, still filtering by the old account's pubkey and follows,
     /// while live_on true blocked the next login from arming its own.
     live_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// Refresh single-flight (audit perf M4).
-    refreshing: std::sync::atomic::AtomicBool,
+    /// Refresh single-flight (audit perf M4), by set of kinds.
+    refreshing: Mutex<HashSet<Vec<u16>>>,
+    /// Which periods the relays answered for (#105).
+    fills: Arc<gaps::Fills>,
     /// Viewport engagement ids (WS2, viewport.rs): the feed's settled
     /// visible window. The long-lived viewport task watches this channel,
     /// replacing ONE `#e` subscription as the window moves.
@@ -1224,7 +1239,8 @@ impl Core {
             hold_tx: tokio::sync::broadcast::Sender::new(16),
             live_on: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            refreshing: std::sync::atomic::AtomicBool::new(false),
+            refreshing: Mutex::new(HashSet::new()),
+            fills: Arc::default(),
             viewport_ids,
             viewport_started: std::sync::atomic::AtomicBool::new(false),
             session_boot: tokio::sync::Mutex::new(()),
@@ -1268,11 +1284,21 @@ impl Core {
                         this.own_bookmarked.lock().clone();
                     // Pinned posts show on the profile: keep them too.
                     protect.extend(this.own_pinned.lock().iter().copied());
+                    // What was checked before the cutoff is about to be
+                    // deleted, and so is anything read meanwhile (#105).
+                    let cutoff = crate::store::retention_cutoff();
+                    let forget = || {
+                        if let Some(cutoff) = cutoff {
+                            this.fills.forget_before(cutoff + 1);
+                        }
+                    };
+                    forget();
                     match p.store.prune(&protect).await {
                         Ok(0) => {}
                         Ok(n) => eprintln!("[core] store prune: {n} event(s) past retention"),
                         Err(e) => eprintln!("[core] store prune failed: {e}"),
                     }
+                    forget();
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
             }
@@ -1382,6 +1408,19 @@ impl Core {
                 crate::socks::hang_up(None);
                 pool.reconnect_all().await;
                 crate::outbox_queue::hurry();
+                // Then the timelines ask for what was missed meanwhile.
+                let this = Arc::clone(&this);
+                this.clone().rt.spawn(async move {
+                    for _ in 0..30 {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        if pool.any_connected().await {
+                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            this.fills.wake();
+                            let _ = this.live.send(Live::Back);
+                            return;
+                        }
+                    }
+                });
             }
         });
     }

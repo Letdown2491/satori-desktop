@@ -53,6 +53,21 @@ pub const INDEXERS: [&str; 5] = [
     "wss://purplepag.es",
 ];
 
+/// The indexers that keep profiles and relay lists but not posts: finding
+/// no posts there says nothing (#105).
+const PROFILES_ONLY: &[&str] = &["wss://indexer.coracle.social", "wss://purplepag.es"];
+
+/// Whether this relay would have an author's posts at all.
+pub(crate) fn keeps_posts(url: &str) -> bool {
+    let key = outbox::relay_key(url);
+    !PROFILES_ONLY.iter().any(|r| outbox::relay_key(r) == key)
+}
+
+pub(crate) fn is_indexer(url: &str) -> bool {
+    let key = outbox::relay_key(url);
+    INDEXERS.iter().any(|r| outbox::relay_key(r) == key)
+}
+
 /// `INDEXERS`, owned.
 pub(crate) fn indexers() -> Vec<String> {
     INDEXERS.iter().map(|s| s.to_string()).collect()
@@ -639,6 +654,12 @@ impl Pool {
             .cloned()
     }
 
+    /// Leave only `url` in the read set, so a test asks no real relay.
+    #[cfg(test)]
+    pub(crate) fn only_read(&self, url: &str) {
+        self.reads.lock().retain(|r| r == url);
+    }
+
     /// The session's connected read set (indexers + the NIP-65 reads).
     pub fn read_relays(&self) -> Vec<String> {
         self.reads.lock().iter().cloned().collect()
@@ -840,13 +861,18 @@ impl Pool {
     /// relay answered, our own connections are the likely problem: replace
     /// them and ask once more (#147).
     async fn ask(&self, queries: Vec<(String, Duration, Filter)>) -> BTreeSet<Event> {
-        let mut asked = self.ask_once(&queries).await;
+        let asked = self.ask_each(&queries).await;
+        self.take(asked, queries.len()).await
+    }
+
+    async fn ask_each(&self, queries: &[(String, Duration, Filter)]) -> Vec<Asked> {
+        let mut asked = self.ask_once(queries).await;
         if queries.len() > 1 && !asked.iter().any(|a| a.reply == Reply::Answered) {
             let urls = asked.iter().filter(|a| !a.heard).map(|a| a.url.clone());
             let back = self.recover(&urls.collect::<Vec<_>>()).await;
             crate::dlog!("read: {}; reconnected: {back}", tally(&asked));
             if back {
-                let again = self.ask_once(&queries).await;
+                let again = self.ask_once(queries).await;
                 crate::dlog!("read again: {}", tally(&again));
                 // Keep anything the first round did deliver.
                 asked.extend(again);
@@ -854,9 +880,14 @@ impl Pool {
         } else if queries.len() >= WIDE && asked.iter().all(|a| a.events.is_empty()) {
             crate::dlog!("read: nothing new; {}", tally(&asked));
         }
+        asked
+    }
+
+    /// Learn from what `asked` relays sent, and merge it.
+    async fn take(&self, asked: Vec<Asked>, queries: usize) -> BTreeSet<Event> {
         // When no relay answered, that says nothing about any one of them.
         let fair = asked.iter().any(|a| a.reply == Reply::Answered)
-            || (queries.len() == 1 && self.any_connected().await);
+            || (queries == 1 && self.any_connected().await);
         let mut merged: BTreeSet<Event> = BTreeSet::new();
         for a in asked {
             let url = a.url.as_str();
@@ -899,19 +930,29 @@ impl Pool {
     async fn ask_once(&self, queries: &[(String, Duration, Filter)]) -> Vec<Asked> {
         let client = &self.client;
         futures_util::future::join_all(queries.iter().map(|(url, budget, filter)| async move {
+            use futures_util::StreamExt as _;
             let started = Instant::now();
             let before = self.received(url).await;
-            let res = client
-                .fetch_events(ReqTarget::manual(vec![(
-                    url.as_str(),
-                    vec![filter.clone()],
-                )]))
-                .timeout(*budget)
-                .into_future()
-                .await;
+            let target = ReqTarget::manual(vec![(url.as_str(), vec![filter.clone()])]);
+            let mut events = BTreeSet::new();
+            // Streamed, not fetched: a fetch drops the relay's refusal.
+            let mut refused = false;
+            match client.stream_events(target).timeout(*budget).await {
+                Ok(mut stream) => {
+                    while let Some((_, sent)) = stream.next().await {
+                        match sent {
+                            Ok(event) => {
+                                events.insert(event);
+                            }
+                            Err(_) => refused = true,
+                        }
+                    }
+                }
+                Err(_) => refused = true,
+            }
             let elapsed = started.elapsed();
-            // A failed read comes back as an empty success, so what
-            // happened shows only in the clock and the connection.
+            // A read that ran out of time ends like a finished one, so that
+            // shows only in the clock and the connection.
             let connected = matches!(
                 client.relay(url.as_str()).await,
                 Ok(Some(relay)) if relay.status().is_connected()
@@ -927,7 +968,8 @@ impl Pool {
                     (true, true) => Reply::Late,
                     (true, false) => Reply::Answered,
                 },
-                events: res.unwrap_or_default(),
+                refused,
+                events,
             }
         }))
         .await
@@ -942,7 +984,7 @@ impl Pool {
         }
     }
 
-    async fn any_connected(&self) -> bool {
+    pub(crate) async fn any_connected(&self) -> bool {
         let relays = self.client.relays().all().await;
         relays.values().any(|r| r.status().is_connected())
     }
@@ -1169,6 +1211,12 @@ impl Pool {
         if authors.is_empty() {
             return Default::default();
         }
+        let route = self.route(authors).await;
+        self.fetch_route(&route, &kinds, since, until, limit).await
+    }
+
+    /// Which relays `authors` are read from.
+    pub async fn route(&self, authors: &[PublicKey]) -> Route {
         let keys: Vec<String> = authors.iter().map(|p| p.to_string()).collect();
         let lists = extended_cover_seeded(
             hint_seeded_lists(self.relay_lists(authors).await, authors),
@@ -1178,8 +1226,53 @@ impl Pool {
         // relay_score = the learned quality profile (relay-latency.ts
         // relayQuality): known-empty relays deprioritized (0.15), never
         // picked over live ones, still there for orphans.
-        let route = outbox::route(&lists, &keys, &fallback, relay_latency::quality);
-        self.fetch_route(&route, &kinds, since, until, limit).await
+        outbox::route(&lists, &keys, &fallback, relay_latency::quality)
+    }
+
+    /// Ask each relay about its own period (#105), newest posts first and
+    /// at most as many as given. One answer per ask, in order. The posts
+    /// themselves are in the store.
+    pub async fn read_periods(
+        &self,
+        kinds: &[Kind],
+        asks: &[(crate::checked::Ask, usize)],
+    ) -> Vec<Period> {
+        self.trim_routed().await;
+        let mut queries = Vec::new();
+        let mut of = Vec::new();
+        for (n, (ask, limit)) in asks.iter().enumerate() {
+            let own = self.own_read(&ask.relay);
+            if own.is_none() {
+                if !self.routable(&ask.relay) {
+                    continue;
+                }
+                self.add_routed(&ask.relay).await;
+            }
+            let url = own.unwrap_or_else(|| ask.relay.clone());
+            let budget = relay_latency::budget(&url, PAGE_BUDGET, READ_BUDGET, CEILING_BUDGET);
+            let filter = Filter::new()
+                .kinds(kinds.to_vec())
+                .authors(ask.authors.iter().copied())
+                .since(Timestamp::from(ask.span.0))
+                .until(Timestamp::from(ask.span.1))
+                .limit(*limit);
+            queries.push((url, budget, filter));
+            of.push(n);
+        }
+        let asked = self.ask_each(&queries).await;
+        let mut out = vec![Period::Unanswered; asks.len()];
+        // A second round repeats the queries in the same order.
+        for (i, a) in asked.iter().enumerate() {
+            let answer = &mut out[of[i % queries.len()]];
+            if a.reply == Reply::Answered && !a.refused {
+                let times = a.events.iter().map(|ev| ev.created_at.as_secs());
+                *answer = Period::Answered(times.collect());
+            } else if !a.events.is_empty() && *answer == Period::Unanswered {
+                *answer = Period::CutShort;
+            }
+        }
+        self.take(asked, queries.len()).await;
+        out
     }
 
     /// Subscribe the live bell over the OUTBOX: the same routing as
@@ -1196,14 +1289,7 @@ impl Pool {
         if authors.is_empty() {
             return Err(SdkError::other("no authors to subscribe"));
         }
-        let keys: Vec<String> = authors.iter().map(|p| p.to_string()).collect();
-        let lists = extended_cover_seeded(
-            hint_seeded_lists(self.relay_lists(authors).await, authors),
-            authors,
-        );
-        let fallback: Vec<String> = indexers();
-        // Same learned quality as get_routed.
-        let route = outbox::route(&lists, &keys, &fallback, relay_latency::quality);
+        let route = self.route(authors).await;
         let mut targets: Vec<(&str, Vec<Filter>)> = Vec::new();
         self.trim_routed().await;
         for (url, author_set) in &route {
@@ -1459,6 +1545,16 @@ impl Pool {
     }
 }
 
+/// One relay's answer about a period ([`Pool::read_periods`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Period {
+    /// It finished. When each post it sent is dated.
+    Answered(Vec<u64>),
+    /// It was sending posts when time ran out.
+    CutShort,
+    Unanswered,
+}
+
 /// What one relay did with a read.
 struct Asked {
     url: String,
@@ -1468,6 +1564,8 @@ struct Asked {
     /// Sent something meanwhile, if only for another request.
     heard: bool,
     reply: Reply,
+    /// It closed the request instead of finishing it.
+    refused: bool,
     events: BTreeSet<Event>,
 }
 

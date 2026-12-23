@@ -40,6 +40,7 @@ pub(crate) mod test_support {
 pub mod blocktime;
 #[cfg(feature = "browser")]
 pub mod browser_signer;
+pub mod checked;
 pub mod config;
 pub mod dedup;
 pub mod deletions;
