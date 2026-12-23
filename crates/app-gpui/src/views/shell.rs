@@ -4389,7 +4389,7 @@ fn save_name(url: &str, ext: &str) -> String {
         .split(['?', '#'])
         .next()
         .unwrap_or_default()
-        .rsplit('/')
+        .rsplit(['/', ':'])
         .next()
         .unwrap_or_default();
     let clean: String = last

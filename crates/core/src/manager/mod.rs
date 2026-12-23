@@ -783,7 +783,10 @@ pub fn plain_snippet(content: &str, cap: usize) -> String {
     for w in content.split_whitespace() {
         if w.starts_with("nostr:") {
             words.push("…");
-        } else if w.starts_with("https://") || w.starts_with("http://") {
+        } else if w.starts_with("https://")
+            || w.starts_with("http://")
+            || crate::nip::bud10::is_link(w)
+        {
             continue;
         } else {
             words.push(w);
@@ -1893,7 +1896,18 @@ impl Core {
     ) -> mpsc::UnboundedReceiver<
         std::result::Result<crate::media::DecodedImage, crate::media::MediaError>,
     > {
-        self.task_once(|| Box::pin(async move { crate::media::fetch_image(&url).await }))
+        let this = Arc::clone(self);
+        self.task_once(move || {
+            Box::pin(async move {
+                let first = crate::media::fetch_image(&url).await;
+                if first.is_err()
+                    && let Some(link) = crate::nip::bud10::parse(&url)
+                {
+                    return this.find_linked(&url, link, None).await;
+                }
+                first
+            })
+        })
     }
 
     /// [`Core::fetch_image`] for a picture in `author`'s note: when it
@@ -1914,6 +1928,9 @@ impl Core {
                 if first.is_ok() || crate::media::blossom_target(&url).is_none() {
                     return first;
                 }
+                if let Some(link) = crate::nip::bud10::parse(&url) {
+                    return this.find_linked(&url, link, Some(author)).await;
+                }
                 let servers = this.media_servers_of(author).await;
                 let alternates = crate::media::blossom_alternates(&url, &servers);
                 if alternates.is_empty() {
@@ -1922,6 +1939,56 @@ impl Core {
                 crate::media::heal_image(&url, &alternates).await
             })
         })
+    }
+
+    /// The picture a `blossom:` link names (#151): the servers it suggests
+    /// first, then the media servers of the people it names and of whoever
+    /// posted it. It ends up in the cache under the link.
+    async fn find_linked(
+        &self,
+        url: &str,
+        link: crate::nip::bud10::BlossomLink,
+        poster: Option<PublicKey>,
+    ) -> std::result::Result<crate::media::DecodedImage, crate::media::MediaError> {
+        use crate::media::{MediaError, blossom_alternates, heal_image, link_too_large};
+        if link_too_large(&link) {
+            return Err(MediaError::NotMedia);
+        }
+        let suggested = blossom_alternates(url, &link.servers);
+        let first = heal_image(url, &suggested).await;
+        if first.is_ok() {
+            return first;
+        }
+        let mut servers = Vec::new();
+        let mut asked = Vec::new();
+        for who in link.authors.into_iter().chain(poster) {
+            if !asked.contains(&who) {
+                asked.push(who);
+                servers.extend(self.media_servers_of(who).await);
+            }
+        }
+        let mut others = blossom_alternates(url, &servers);
+        others.retain(|a| !suggested.contains(a));
+        match (heal_image(url, &others).await, first) {
+            (Err(MediaError::NotMedia), Err(e)) => Err(e),
+            (found, _) => found,
+        }
+    }
+
+    /// The original file: the cache's copy, or fetched. A `blossom:` link
+    /// whose copy is gone is looked for again first.
+    async fn original_of(
+        &self,
+        url: &str,
+    ) -> std::result::Result<Vec<u8>, crate::media::MediaError> {
+        let first = crate::media::original_bytes(url).await;
+        if first.is_err()
+            && let Some(link) = crate::nip::bud10::parse(url)
+        {
+            self.find_linked(url, link, None).await?;
+            return crate::media::original_bytes(url).await;
+        }
+        first
     }
 
     /// A sharper copy of a picture for the lightbox (#128): the original
@@ -1933,7 +2000,12 @@ impl Core {
     ) -> mpsc::UnboundedReceiver<
         std::result::Result<crate::media::DecodedImage, crate::media::MediaError>,
     > {
-        self.task_once(move || Box::pin(async move { crate::media::sharp_image(&url, edge).await }))
+        let this = Arc::clone(self);
+        self.task_once(move || {
+            Box::pin(
+                async move { crate::media::sharp_image(this.original_of(&url).await?, edge).await },
+            )
+        })
     }
 
     /// The original file of a picture, for Save image (#128).
@@ -1941,7 +2013,8 @@ impl Core {
         self: &Arc<Self>,
         url: String,
     ) -> mpsc::UnboundedReceiver<std::result::Result<Vec<u8>, crate::media::MediaError>> {
-        self.task_once(move || Box::pin(async move { crate::media::original_bytes(&url).await }))
+        let this = Arc::clone(self);
+        self.task_once(move || Box::pin(async move { this.original_of(&url).await }))
     }
 
     /// Download a video to `dest` (#128, Save video): progress until it's

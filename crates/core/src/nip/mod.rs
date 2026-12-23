@@ -23,6 +23,7 @@
 
 pub mod article;
 pub mod attestation;
+pub mod bud10;
 pub mod calendar;
 pub mod classified;
 pub mod comment;

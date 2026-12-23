@@ -105,6 +105,7 @@ fn protected(token: &str) -> bool {
     [
         "http://",
         "https://",
+        "blossom:",
         "nostr:",
         "npub1",
         "nprofile1",

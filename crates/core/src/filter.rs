@@ -530,6 +530,10 @@ pub fn template_key(content: &str) -> Option<u64> {
             parts.push(format!("<{host}>"));
             continue;
         }
+        if crate::nip::bud10::is_link(tok) {
+            parts.push("<blossom>".into());
+            continue;
+        }
         let word: String = tok.chars().filter(|c| c.is_ascii_lowercase()).collect();
         if !word.is_empty() {
             letters += word.len();

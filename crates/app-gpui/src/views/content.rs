@@ -20,7 +20,7 @@ use gpui::{
 };
 use nostr::prelude::*;
 use satori_core::manager::Profile;
-use satori_core::nip::{article, fields, imeta};
+use satori_core::nip::{article, bud10, fields, imeta};
 
 use super::nav::Nav;
 use crate::{media, theme};
@@ -115,6 +115,9 @@ fn standalone(token: &str) -> Option<Seg> {
             Some(Seg::Link(t.to_string()))
         };
     }
+    if bud10::parse(t).is_some() {
+        return Some(Seg::Link(t.to_string()));
+    }
     let bech = t.strip_prefix("nostr:").unwrap_or(t);
     if (bech.starts_with("npub1") || bech.starts_with("nprofile1"))
         && let Ok(pk) = PublicKey::from_bech32(bech)
@@ -161,6 +164,9 @@ fn is_image_url(url: &str) -> bool {
 /// as a picture used to swallow the link into a tile that could never
 /// decode and suppress the card with it.
 fn is_blob_url(url: &str) -> bool {
+    if let Some(link) = bud10::parse(url) {
+        return link.ext.is_empty();
+    }
     let path = url.split(['?', '#']).next().unwrap_or("");
     path.rsplit('/')
         .next()
@@ -184,6 +190,39 @@ fn is_audio_url(url: &str) -> bool {
         path_ext(url).as_deref(),
         Some("mp3" | "ogg" | "oga" | "opus" | "wav" | "flac" | "m4a" | "aac" | "weba")
     )
+}
+
+/// The address a player opens for `url`. It streams rather than checking
+/// a hash, so a `blossom:` link (#151) becomes the file's web address on the
+/// first server it names; None when it names none.
+fn player_url(url: &str) -> Option<String> {
+    if bud10::is_link(url) {
+        bud10::web_address(url)
+    } else {
+        Some(url.to_string())
+    }
+}
+
+/// The address an imeta file is shown and looked up by: its own, or a
+/// video's or voice clip's [`player_url`].
+fn imeta_url(m: &imeta::ImageMeta) -> String {
+    let plays = m
+        .mime
+        .as_deref()
+        .is_some_and(|t| t.starts_with("video/") || t.starts_with("audio/"))
+        || is_video_url(&m.url)
+        || is_audio_url(&m.url);
+    plays
+        .then(|| player_url(&m.url))
+        .flatten()
+        .unwrap_or_else(|| m.url.clone())
+}
+
+/// Whether a picture gets a tile. One whose address turned out not to be a
+/// picture goes back to being a link, but a `blossom:` link reads as noise,
+/// so its tile stays and says the picture isn't available.
+fn shows_tile(media: &media::Snapshot, url: &str) -> bool {
+    !media.not_media(url) || bud10::is_link(url)
 }
 
 /// One entry of the media section, in reading order: a picture (lightbox
@@ -258,10 +297,11 @@ fn media_assets_with(parsed: Option<&article::ArticleData>, ev: &Event) -> Vec<M
     // audio mimes inside video-shaped extensions (.m4a/.mp4) — the kind
     // decides, not the extension (the NIP's own example is .mp4).
     let voice = matches!(u16::from(ev.kind), 1222 | 1244);
-    for m in imeta::parse(ev) {
+    for mut m in imeta::parse(ev) {
         if m.url.is_empty() {
             continue;
         }
+        m.url = imeta_url(&m);
         // A gifs.nostr.build GIF plays its mp4 twin (D104): a GIF tile
         // that sits still isn't the GIF. The poster is the ORIGINAL's
         // url (the cache decodes its first frame); the player loops
@@ -312,18 +352,36 @@ fn media_assets_with(parsed: Option<&article::ArticleData>, ev: &Event) -> Vec<M
     // A voice note whose imeta tag is missing entirely: the content URL
     // still renders — as audio (NIP-A0 §Specification: content MUST be
     // the audio URL).
-    if voice && !out.iter().any(|a| matches!(a, MediaAsset::Audio { .. })) {
-        let url = ev.content.trim();
-        if crate::views::content::web_url(url) {
-            out.push(MediaAsset::Audio {
-                url: url.to_string(),
-                duration: None,
-                waveform: None,
-            });
-        }
+    if voice
+        && !out.iter().any(|a| matches!(a, MediaAsset::Audio { .. }))
+        && let Some(url) = player_url(ev.content.trim()).filter(|u| web_url(u))
+    {
+        out.push(MediaAsset::Audio {
+            url,
+            duration: None,
+            waveform: None,
+        });
     }
     for para in ev.content.split('\n') {
         if let Some(Seg::Link(url)) = standalone(para) {
+            let url = if is_video_url(&url) || is_audio_url(&url) {
+                match player_url(&url) {
+                    Some(u) => u,
+                    None => continue,
+                }
+            } else {
+                url
+            };
+            // One file named twice, by a web address and a `blossom:` link.
+            if let Some((hash, _)) = satori_core::media::blossom_target(&url)
+                && out.iter().any(|a| {
+                    (bud10::is_link(&url) || bud10::is_link(a.url()))
+                        && satori_core::media::blossom_target(a.url())
+                            .is_some_and(|(h, _)| h == hash)
+                })
+            {
+                continue;
+            }
             let asset = if let Some(thumb) = youtube_thumb(&url) {
                 MediaAsset::Video {
                     url: url.clone(),
@@ -601,6 +659,9 @@ pub(crate) fn short_bech32(bech: &str) -> String {
 /// Link display text (content.rs display_url): schemeless host + 2 path
 /// segments, truncated at 48 chars.
 fn display_url(url: &str) -> String {
+    if let Some(label) = bud10::label(url) {
+        return label;
+    }
     let s = url.strip_prefix("https://").unwrap_or(url);
     let s = s.strip_prefix("http://").unwrap_or(s);
     let s = s.split('/').take(3).collect::<Vec<_>>().join("/");
@@ -651,7 +712,7 @@ pub(crate) enum Tok {
     NoteRef(EventId),
     /// naddr — addressable-event reference, kept as bech32 (njump resolves).
     AddrRef(String),
-    /// Plain https link.
+    /// Plain https or `blossom:` link.
     Url(String),
     /// A #hashtag — opens the hashtag timeline (Phase 2 §4.2).
     Hashtag(String),
@@ -688,7 +749,7 @@ pub(crate) fn classify_token(core: &str) -> Tok {
     if bech.starts_with("naddr1") {
         return Tok::AddrRef(bech.to_string());
     }
-    if core.starts_with("https://") || core.starts_with("http://") {
+    if core.starts_with("https://") || core.starts_with("http://") || bud10::parse(core).is_some() {
         return Tok::Url(core.to_string());
     }
     // #tag — the note's t tags mirror these (Phase 2 §4.2). Alphanumerics
@@ -824,12 +885,13 @@ pub(crate) fn token_el<V: EventEmitter<Nav> + 'static>(
         }
         Tok::Url(url) => {
             let label = display_url(&url);
-            let openable = web_url(&url);
+            // A `blossom:` link opens on the first server it names.
+            let target = player_url(&url).filter(|u| web_url(u));
             let el = base(seg_id("url", &format!("{n}{url}")))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    if openable {
-                        cx.open_url(&url);
+                    if let Some(target) = &target {
+                        cx.open_url(target);
                     }
                 })
                 .child(label);
@@ -949,7 +1011,7 @@ pub(crate) fn word_flow<V: EventEmitter<Nav> + 'static>(
         // painted by the media section — the text flow drops the duplicate
         // link.
         if let Tok::Url(u) = &tok
-            && skip.contains(u)
+            && (skip.contains(u) || player_url(u).is_some_and(|p| skip.contains(&p)))
         {
             continue;
         }
@@ -988,11 +1050,11 @@ fn body_parse_cached(ev: &Event) -> std::sync::Arc<BodyParse> {
     };
     let dims: HashMap<String, Option<(u32, u32)>> = imeta::parse(ev)
         .iter()
-        .map(|m| (m.url.clone(), m.dim))
+        .map(|m| (imeta_url(m), m.dim))
         .collect();
     let alts: HashMap<String, String> = imeta::parse(ev)
         .iter()
-        .filter_map(|m| m.alt.clone().map(|a| (m.url.clone(), a)))
+        .filter_map(|m| m.alt.clone().map(|a| (imeta_url(m), a)))
         .collect();
     let og_link = og_candidate(ev, &media_links);
     if og_link.is_some() {
@@ -1434,11 +1496,12 @@ fn body_inner<V: EventEmitter<Nav> + 'static>(
             // section below; a link the cache couldn't decode (a blossom
             // page, say) degrades back to a plain link row here.
             Some(Seg::Link(url)) => {
-                if is_video_url(&url) || youtube_thumb(&url).is_some() || is_audio_url(&url) {
+                let plays = is_video_url(&url) || is_audio_url(&url);
+                if (plays && player_url(&url).is_some()) || youtube_thumb(&url).is_some() {
                     // The gallery section below renders the video tile
                     // (poster + play overlay, opens the browser) or the
                     // voice row (#52).
-                } else if ctx.media.not_media(&url)
+                } else if !shows_tile(ctx.media, &url)
                     || !(is_image_url(&url) || path_ext(&url).is_none())
                 {
                     body = push_block(body, &mut run).child(link_row(&url));
@@ -1642,8 +1705,7 @@ pub(crate) fn mention_pks_cached(ev: &Event) -> Vec<PublicKey> {
 
 /// Schemeless, truncated link row for URLs that aren't media.
 pub(crate) fn link_row(url: &str) -> AnyElement {
-    let target = url.to_string();
-    let openable = web_url(&target);
+    let target = player_url(url).filter(|u| web_url(u));
     div()
         .id(seg_id("link", url))
         .cursor_pointer()
@@ -1652,8 +1714,8 @@ pub(crate) fn link_row(url: &str) -> AnyElement {
         .underline()
         .hover(|s| s.text_color(rgb(theme::vermilion())))
         .on_click(move |_, _, cx| {
-            if openable {
-                cx.open_url(&target);
+            if let Some(target) = &target {
+                cx.open_url(target);
             }
         })
         .child(display_url(url))
@@ -2154,7 +2216,7 @@ pub(crate) fn media_section<V: EventEmitter<Nav> + 'static>(
     let visible: Vec<MediaAsset> = assets
         .iter()
         .filter(|a| match a {
-            MediaAsset::Picture { url } => !ctx.media.not_media(url),
+            MediaAsset::Picture { url } => shows_tile(ctx.media, url),
             MediaAsset::Video { .. } => true,
             MediaAsset::Audio { .. } => true,
         })
@@ -2494,7 +2556,11 @@ fn media_tile<V: EventEmitter<Nav> + 'static>(
                 .justify_center()
                 .text_size(px(theme::T_SMALL))
                 .text_color(rgb(theme::muted()))
-                .child("…"),
+                .child(if ctx.media.not_media(url) {
+                    "Picture not available"
+                } else {
+                    "…"
+                }),
         ),
     };
     match alt {
@@ -2571,7 +2637,7 @@ pub fn carousel_key_step(ev: &Event, media: &media::Snapshot, delta: i64) -> boo
     let urls: Vec<String> = media_assets(ev)
         .iter()
         .filter_map(|a| match a {
-            MediaAsset::Picture { url } if !media.not_media(url) => Some(url.clone()),
+            MediaAsset::Picture { url } if shows_tile(media, url) => Some(url.clone()),
             _ => None,
         })
         .collect();
@@ -2877,6 +2943,50 @@ mod tests {
     /// An extension-less blossom URL alone on a line classifies as a
     /// picture (the byte-sniff fallback path), so the gallery section
     /// claims it instead of the text flow.
+    #[test]
+    fn blossom_links_become_tiles() {
+        const H: &str = "584dbd0e64cf17d19e4838c10ec22482495e61b52705029a263b8f85168f9048";
+        let assets = |content: String, tags: Vec<Tag>| {
+            let keys = Keys::generate();
+            let ev = UnsignedEvent::new(
+                keys.public_key(),
+                Timestamp::from_secs(1),
+                Kind::TextNote,
+                tags,
+                content,
+            );
+            media_assets(&keys.sign_event(ev).unwrap())
+        };
+        // A picture keeps its link: that's what the hash check needs. The
+        // type comes from after the hash, not from the server's name.
+        for link in [
+            format!("blossom:{H}.jpg?xs=blossom.primal.net&sz=54749"),
+            format!("blossom:{H}?xs=cdn.example"),
+        ] {
+            let a = assets(format!("look\n{link}"), vec![]);
+            assert!(
+                matches!(&a[..], [MediaAsset::Picture { url }] if *url == link),
+                "{a:?}"
+            );
+        }
+        // A player gets a web address, or no tile without a server.
+        let a = assets(format!("blossom:{H}.mp4?xs=cdn.example"), vec![]);
+        assert!(
+            matches!(&a[..], [MediaAsset::Video { url, .. }] if *url == format!("https://cdn.example/{H}.mp4")),
+            "{a:?}"
+        );
+        assert!(assets(format!("blossom:{H}.mp4"), vec![]).is_empty());
+        // The same file as its imeta names it is one tile.
+        let imeta = Tag::custom("imeta", [format!("url https://cdn.example/{H}.jpg")]);
+        let a = assets(format!("blossom:{H}.jpg?xs=cdn.example"), vec![imeta]);
+        assert_eq!(a.len(), 1, "{a:?}");
+        // In a sentence it is a short link.
+        let link = format!("blossom:{H}.jpg?xs=cdn.example");
+        assert!(matches!(classify_token(&link), Tok::Url(u) if u == link));
+        assert_eq!(display_url(&link), "584dbd0e….jpg");
+        assert!(matches!(classify_token("blossom:soon"), Tok::Word(_)));
+    }
+
     #[test]
     fn standalone_blossom_link_classifies_as_picture() {
         let keys = Keys::generate();

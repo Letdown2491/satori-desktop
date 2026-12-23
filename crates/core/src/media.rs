@@ -367,8 +367,12 @@ pub async fn fetch_json_uncached(url: &str) -> Result<serde_json::Value, String>
     serde_json::from_slice(&body).map_err(|e| e.to_string())
 }
 
+///
+/// A `blossom:` link (#151) has no address of its own, so this only finds
+/// it in the cache; `Core::fetch_image` looks on its servers.
 pub async fn fetch_image(url: &str) -> Result<DecodedImage, MediaError> {
-    if !is_safe_media_url(url) {
+    let link = crate::nip::bud10::parse(url).is_some();
+    if !link && !is_safe_media_url(url) {
         return Err(MediaError::NotMedia);
     }
 
@@ -388,6 +392,7 @@ pub async fn fetch_image(url: &str) -> Result<DecodedImage, MediaError> {
         .map_err(|_| MediaError::Transient)?;
     match read_cache_off_rt(path.clone()).await {
         Ok(cached) => decode_and_keep(&key, cached, Some(permit)).await,
+        Err(_) if link => Err(MediaError::Transient),
         Err(_) => {
             drop(permit);
             let body = fetch_capped(url, MAX_IMAGE_BYTES, false).await?;
@@ -408,10 +413,19 @@ pub async fn fetch_image(url: &str) -> Result<DecodedImage, MediaError> {
 }
 
 /// A Blossom address: the last path segment is a SHA-256, with or without
-/// an extension (NIP-B7). Gives the hash, lowercase, and the extension.
+/// an extension (NIP-B7), or a `blossom:` link (#151). Gives the hash,
+/// lowercase, and the extension.
 pub fn blossom_target(url: &str) -> Option<(String, String)> {
+    if let Some(link) = crate::nip::bud10::parse(url) {
+        return Some((link.hash, link.ext));
+    }
     let parsed = url::Url::parse(url).ok()?;
-    let seg = parsed.path_segments()?.next_back()?;
+    hash_and_ext(parsed.path_segments()?.next_back()?)
+}
+
+/// `<sha256>` or `<sha256>.<ext>`, split, both lowercase; the extension
+/// keeps its dot.
+pub(crate) fn hash_and_ext(seg: &str) -> Option<(String, String)> {
     let (hash, ext) = match seg.find('.') {
         Some(i) => (&seg[..i], &seg[i..]),
         None => (seg, ""),
@@ -450,46 +464,58 @@ pub async fn heal_image(url: &str, alternates: &[String]) -> Result<DecodedImage
     let Some((hash, _)) = blossom_target(url) else {
         return Err(MediaError::NotMedia);
     };
-    let mut last = MediaError::Transient;
-    for alt in alternates.iter().take(MAX_ALTERNATES) {
-        let body = match fetch_capped(alt, MAX_IMAGE_BYTES, false).await {
-            Ok(b) => b,
-            Err(e) => {
-                last = e;
-                continue;
-            }
-        };
-        if crate::upload::sha256_hex(&body) != hash {
-            last = MediaError::NotMedia;
-            continue;
+    let body = first_match(&hash, alternates, async |alt| {
+        fetch_capped(alt, MAX_IMAGE_BYTES, false).await
+    })
+    .await?;
+    // Every copy has these same bytes, so one that isn't a picture settles it.
+    let key = cache_key(url);
+    let decoded = decode_and_keep(&key, body.clone(), None).await?;
+    let path = cache_path(&key);
+    tokio::task::spawn_blocking(move || write_cache(&path, &body))
+        .await
+        .ok();
+    Ok(decoded)
+}
+
+/// The first of `addresses` whose bytes hash to `hash`. When none does,
+/// the failure is final only if no server might still answer later.
+async fn first_match(
+    hash: &str,
+    addresses: &[String],
+    fetch: impl AsyncFn(&str) -> Result<Vec<u8>, MediaError>,
+) -> Result<Vec<u8>, MediaError> {
+    let mut failure = MediaError::NotMedia;
+    for address in addresses.iter().take(MAX_ALTERNATES) {
+        match fetch(address).await {
+            Ok(body) if crate::upload::sha256_hex(&body) == hash => return Ok(body),
+            Ok(_) | Err(MediaError::NotMedia) => {}
+            Err(MediaError::Transient) => failure = MediaError::Transient,
         }
-        let key = cache_key(url);
-        let decoded = match decode_and_keep(&key, body.clone(), None).await {
-            Ok(d) => d,
-            Err(e) => {
-                last = e;
-                continue;
-            }
-        };
-        let path = cache_path(&key);
-        tokio::task::spawn_blocking(move || write_cache(&path, &body))
-            .await
-            .ok();
-        return Ok(decoded);
     }
-    Err(last)
+    Err(failure)
+}
+
+/// Whether a `blossom:` link says its file is larger than a picture may be.
+pub fn link_too_large(link: &crate::nip::bud10::BlossomLink) -> bool {
+    link.size.is_some_and(|n| n > MAX_IMAGE_BYTES as u64)
 }
 
 /// The original file of a picture (#128, Save image): the media cache's
 /// copy when it has one, else fetched, checked as a picture and cached.
+/// Like [`fetch_image`], a `blossom:` link is only looked for in the cache.
 pub async fn original_bytes(url: &str) -> Result<Vec<u8>, MediaError> {
-    if !is_safe_media_url(url) {
+    let link = crate::nip::bud10::parse(url).is_some();
+    if !link && !is_safe_media_url(url) {
         return Err(MediaError::NotMedia);
     }
     let key = cache_key(url);
     let path = cache_path(&key);
     if let Ok(cached) = read_cache_off_rt(path.clone()).await {
         return Ok(cached);
+    }
+    if link {
+        return Err(MediaError::Transient);
     }
     let body = fetch_capped(url, MAX_IMAGE_BYTES, false).await?;
     decode_and_keep(&key, body.clone(), None).await?;
@@ -515,11 +541,10 @@ pub fn picture_extension(bytes: &[u8]) -> &'static str {
 /// than that is never visible and only costs memory.
 const SHARP_MAX_EDGE: u32 = 7680;
 
-/// A sharper copy of a picture for the lightbox (#128, D144): the original
+/// A sharper copy of a picture for the lightbox (#128, D144): `bytes`, the original,
 /// shrunk to `edge` on its long side, never enlarged, made on demand and
 /// never kept on disk. The UI drops it when the lightbox moves on.
-pub async fn sharp_image(url: &str, edge: u32) -> Result<DecodedImage, MediaError> {
-    let bytes = original_bytes(url).await?;
+pub async fn sharp_image(bytes: Vec<u8>, edge: u32) -> Result<DecodedImage, MediaError> {
     let _permit = decode_gate()
         .acquire()
         .await
@@ -1177,9 +1202,12 @@ fn html_title(scope: &str) -> Option<String> {
     (!raw.is_empty()).then(|| raw.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// A `blossom:` link is keyed by its hash alone: links to one file with
+/// different hints share one copy.
 pub fn cache_key(url: &str) -> String {
+    let link = crate::nip::bud10::parse(url).map(|l| format!("blossom:{}", l.hash));
     let mut h = Sha256::new();
-    h.update(url.as_bytes());
+    h.update(link.as_deref().unwrap_or(url).as_bytes());
     hex(&h.finalize())
 }
 
@@ -1578,6 +1606,49 @@ mod tests {
             "not the dead address again, nothing local, no repeats"
         );
         assert!(blossom_alternates("https://x.example/a.png", &servers).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_server_with_other_bytes_is_skipped() {
+        let good = b"the picture".to_vec();
+        let hash = crate::upload::sha256_hex(&good);
+        let asked = parking_lot::Mutex::new(Vec::new());
+        let fetch = async |a: &str| {
+            asked.lock().push(a.to_string());
+            match a {
+                "down" => Err(MediaError::Transient),
+                "missing" => Err(MediaError::NotMedia),
+                "good" => Ok(good.clone()),
+                _ => Ok(b"something else".to_vec()),
+            }
+        };
+        let list = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            first_match(&hash, &list("swapped missing good after"), fetch).await,
+            Ok(good.clone())
+        );
+        assert_eq!(*asked.lock(), ["swapped", "missing", "good"]);
+        // Nobody has it: final, unless a server was only unreachable.
+        assert_eq!(
+            first_match(&hash, &list("swapped missing"), fetch).await,
+            Err(MediaError::NotMedia)
+        );
+        assert_eq!(
+            first_match(&hash, &list("down missing"), fetch).await,
+            Err(MediaError::Transient)
+        );
+        // One link can't send us to every server it names.
+        asked.lock().clear();
+        let many: Vec<String> = (0..20).map(|n| n.to_string()).collect();
+        let _ = first_match(&hash, &many, fetch).await;
+        assert_eq!(asked.lock().len(), MAX_ALTERNATES);
+    }
+
+    #[test]
+    fn links_to_one_file_share_a_cached_copy() {
+        let a = cache_key(&format!("blossom:{H}.jpg?xs=a.example"));
+        assert_eq!(a, cache_key(&format!("blossom:{H}?xs=b.example")));
+        assert_ne!(a, cache_key(&format!("https://a.example/{H}.jpg")));
     }
 
     #[test]

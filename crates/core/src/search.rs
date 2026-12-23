@@ -198,10 +198,12 @@ fn parse_when(v: &str, now: u64) -> Option<u64> {
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg"];
 const VIDEO_EXTS: &[&str] = &["mp4", "webm", "mov", "m4v", "ogv", "mkv"];
 
-/// The http(s) links in a note's text.
+/// The http(s) and `blossom:` links in a note's text.
 fn links(content: &str) -> impl Iterator<Item = &str> {
     content.split_whitespace().filter_map(|w| {
-        let start = w.find("https://").or_else(|| w.find("http://"))?;
+        let start = ["https://", "http://", "blossom:"]
+            .iter()
+            .find_map(|s| w.find(s))?;
         Some(w[start..].trim_end_matches([')', ',', '.', ';', '!', '?', '"', '\'']))
     })
 }
