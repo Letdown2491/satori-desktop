@@ -6,9 +6,9 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
-## Unreleased
+## 0.21.2 - 2026-12-24
 
-- **Security:** if you paste your private key (nsec) into search by mistake, Satori now stops and warns you. Before, it sent the key to your relays as a search when you pressed Enter. The post editor and the zap window already blocked a pasted key, and now also catch one in the middle of other text.
+If you paste your private key (nsec) into search by mistake, Satori now stops and warns you. Before, it sent the key to your relays as a search when you pressed Enter. The post editor and the zap window already blocked a pasted key, and now also catch one in the middle of other text. If you've ever searched for your real key, treat it as exposed.
 
 ## 0.21.1 - 2026-12-24
 
