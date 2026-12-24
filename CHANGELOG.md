@@ -6,7 +6,7 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
-## Unreleased
+## 0.21.0 - 2026-12-23
 
 Pictures and videos no longer carry private details when you upload them. Phones often record where and when they were taken and on what device, and Satori sent all of that to your media server, where anyone with the file could read it. Now it removes them first from JPEG, PNG, WebP and GIF pictures and MP4 and MOV videos in posts, articles and your profile, without lowering the quality, and photos taken upright stay upright. That includes the GPS tracks and subtitles in which action cameras, dashcams and drones record positions, and the camera's name. Any subtitles in a video go too. HDR photos are sent in standard range. A file it can't clean isn't uploaded, and Satori says so. WebM and MKV videos aren't cleaned yet (#150).
 
@@ -14,9 +14,9 @@ Pictures linked with a `blossom:` address now show in posts and the lightbox, in
 
 Your timeline no longer skips posts without telling you. After time offline, or when a relay was slow or down, a stretch of posts could go missing between two others, with nothing to show for it. Satori now remembers which periods each relay has answered for. It asks about the rest before showing them, and again after your computer wakes or gets back online. Where no relay answers, a "Load missing posts" row marks the spot so you can try again. The first scroll through older posts after this update asks for more than usual, since nothing is on record yet (#105).
 
-Fixes: large photos taken upright on a phone no longer lie on their side in posts, profile pictures and the lightbox.
-
 Notifications open with the newest on top right away. Before, the page showed older ones first and put the new ones in place a few seconds later. Reposts, and reactions if you turned them on, now light the dot as they arrive.
+
+Fixes: large photos taken upright on a phone no longer lie on their side in posts, profile pictures and the lightbox.
 
 ## 0.20.0 - 2026-12-16
 
