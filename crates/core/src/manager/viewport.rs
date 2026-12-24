@@ -350,7 +350,7 @@ impl Core {
         let bell_filters = |since: Timestamp| -> Vec<Filter> {
             let mut filters = vec![
                 Filter::new()
-                    .kinds([Kind::TextNote, Kind::Custom(1111), Kind::Custom(9735)])
+                    .kinds(super::notifications::live_kinds())
                     .pubkey(me)
                     .since(since),
             ];
@@ -661,7 +661,7 @@ impl Core {
             // would move to the receipts strip must not light the dot
             // first. The page re-judges on open; this only keeps quiet.
             let sig = if event.tags.public_keys().any(|pk| pk == me) {
-                (!super::bell_holds(&event)).then_some(Live::Mention)
+                super::notifications::lights_dot(&event, &me).then_some(Live::Mention)
             } else {
                 Some(Live::Post)
             };

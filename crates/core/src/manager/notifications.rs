@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// The page's order: the newest on top.
+fn newest_first(notifs: &mut [Event]) {
+    notifs.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+}
+
+/// See [`Core::reaction_notifs`].
+fn reactions_wanted() -> bool {
+    crate::config::prefs()
+        .and_then(|v| v.get("reactionNotifs").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+/// The kinds the live subscription asks for by my key: everything the
+/// page shows that names me, so it's saved before the page opens (D184).
+pub(super) fn live_kinds() -> Vec<Kind> {
+    let mut kinds = vec![
+        Kind::TextNote,
+        Kind::Custom(1111),
+        Kind::Custom(9735),
+        Kind::Repost,
+        Kind::Custom(16),
+    ];
+    if reactions_wanted() {
+        kinds.push(Kind::Reaction);
+    }
+    kinds
+}
+
+/// Whether a live event that names me lights the dot: only what the page
+/// will show.
+pub(super) fn lights_dot(ev: &Event, me: &PublicKey) -> bool {
+    let reaction = ev.kind == Kind::Reaction;
+    ev.pubkey != *me
+        && !(reaction && (!reactions_wanted() || ev.content.trim() == "-"))
+        && !bell_holds(ev)
+}
+
 impl Core {
     // --- notifications ------------------------------------------------------------
 
@@ -105,7 +142,10 @@ impl Core {
                 // above). The final union re-splits; the receipts store
                 // holds the union.
                 let (kept, mut cached_suppressed) = split_wot_tier(cached, false);
-                let cached = kept;
+                let mut cached = kept;
+                // Each query above has its own order (replies come oldest
+                // first), and the page shows them as they come (D184).
+                newest_first(&mut cached);
                 let profiles = Self::profiles_for(&active, &cached).await;
                 // A clone rides the instant paint; `cached` stays here
                 // for the final union (below) — the second emit must be
@@ -259,7 +299,7 @@ impl Core {
                             && !(u16::from(ev.kind) == 7 && ev.content.trim() == "-")
                     })
                     .collect();
-                notifs.sort_by_key(|e| std::cmp::Reverse(e.created_at.as_secs()));
+                newest_first(&mut notifs);
 
                 // The tier on the final union, then the receipts store
                 // becomes the union of both phases' pulls (deduped by id) —
@@ -310,9 +350,7 @@ impl Core {
     /// The "Show reactions in notifications" pref (prefs.json
     /// reactionNotifs, default off — render/settings.ts PREF_LABELS).
     pub(super) fn reaction_notifs(&self) -> bool {
-        crate::config::prefs()
-            .and_then(|v| v.get("reactionNotifs").and_then(|b| b.as_bool()))
-            .unwrap_or(false)
+        reactions_wanted()
     }
 
     /// Opening the notifications page advances the high-water (monotonic).
@@ -1605,5 +1643,71 @@ mod repost_tests {
             "{again:?}"
         );
         finish(core, active).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::drafts::tests::{finish, signed_in};
+    use crate::test_relay::{Mode, pool_with_mock};
+
+    fn event(keys: &Keys, kind: u16, at: u64, tags: &[(&str, String)], text: &str) -> Event {
+        EventBuilder::new(Kind::Custom(kind), text)
+            .tags(tags.iter().map(|(k, v)| Tag::custom(*k, [v.clone()])))
+            .custom_created_at(Timestamp::from(at))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    /// The saved page is right before any relay answers: newest on top,
+    /// whatever kind each one is (D184).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_saved_page_opens_on_the_newest() {
+        let (_guard, mock, pool, url) = pool_with_mock("notif-order").await;
+        mock.set_mode(Mode::Silent);
+        let me = Keys::generate();
+        let note = event(&me, 1, 1000, &[], "mine");
+        let to_me = |id: bool| {
+            let mut tags = vec![("p", me.public_key().to_hex())];
+            if id {
+                tags.push(("e", note.id.to_hex()));
+            }
+            tags
+        };
+        let saved = [
+            event(&Keys::generate(), 1, 1010, &to_me(true), "old reply"),
+            event(&Keys::generate(), 1, 1050, &to_me(true), "newest reply"),
+            event(&Keys::generate(), 1111, 1020, &to_me(true), "comment"),
+            event(&Keys::generate(), 1, 1040, &to_me(false), "mention"),
+            event(&Keys::generate(), 6, 1030, &to_me(true), "repost"),
+        ];
+        for ev in saved.iter().chain([&note]) {
+            pool.store.save(ev).await.unwrap();
+        }
+        let (core, active) = signed_in(pool, &url, &me);
+        let Some(FeedEvent::Notifications(page, _)) = core.notifications().recv().await else {
+            panic!("no page");
+        };
+        let times: Vec<u64> = page.iter().map(|e| e.created_at.as_secs()).collect();
+        assert_eq!(times, [1050, 1040, 1030, 1020, 1010]);
+        finish(core, active).await;
+    }
+
+    #[test]
+    fn the_dot_lights_for_what_the_page_shows() {
+        let _env = crate::test_env::EnvGuard::new("notif-dot");
+        let (me, them) = (Keys::generate(), Keys::generate());
+        let tags = [("p", me.public_key().to_hex())];
+        let lights =
+            |who, kind, text| lights_dot(&event(who, kind, 1, &tags, text), &me.public_key());
+        assert!(lights(&them, 1, "hello"));
+        assert!(lights(&them, 6, ""));
+        // My own reply from another app.
+        assert!(!lights(&me, 1, "hello"));
+        // Reactions are off unless asked for.
+        assert!(!lights(&them, 7, "+"));
+        assert!(!live_kinds().contains(&Kind::Reaction));
+        assert!(live_kinds().contains(&Kind::Repost));
     }
 }

@@ -16,6 +16,8 @@ Your timeline no longer skips posts without telling you. After time offline, or 
 
 Fixes: large photos taken upright on a phone no longer lie on their side in posts, profile pictures and the lightbox.
 
+Notifications open with the newest on top right away. Before, the page showed older ones first and put the new ones in place a few seconds later. Reposts, and reactions if you turned them on, now light the dot as they arrive.
+
 ## 0.20.0 - 2026-12-16
 
 Attestations. When someone vouches for a post or a person, or disputes one, Satori now shows it: who said it, what they said (valid, invalid, revoked or still checking), for how long it holds, and their reason, under the post they mean. Each one says it is the issuer's claim and that Satori hasn't checked it, with a chip saying whether they're in your network or outside it (people you follow get no chip, since the Follow button already says so). Profiles list what people say about that person, those in your network first, including attestations about their profile and withdrawals that name nothing, as the draft NIP allows. They show in the All timeline and on profiles, and Settings, Content can hide them.
