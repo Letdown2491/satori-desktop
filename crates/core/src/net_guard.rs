@@ -836,7 +836,7 @@ mod tests {
     #[test]
     fn resolution_without_a_runtime_does_not_panic() {
         use std::task::{Context, Poll};
-        let mut fut = Box::pin(resolve_pinned_public("localhost", 8080));
+        let mut fut = std::pin::pin!(resolve_pinned_public("localhost", 8080));
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         match fut.as_mut().poll(&mut cx) {
