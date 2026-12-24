@@ -36,6 +36,9 @@ impl Core {
     pub fn search(self: &Arc<Self>, query: String) -> FeedRx {
         self.feed_task(move |active| {
             Box::pin(async move {
+                if crate::tripwire::has_private_key(&query) {
+                    return Err(LoginError::Other(crate::tripwire::REFUSED.into()));
+                }
                 let filter = Filter::new().kind(Kind::TextNote).search(&query).limit(50);
                 let mut relays: Vec<String> = active
                     .pool
@@ -76,6 +79,9 @@ impl Core {
         let this = Arc::clone(self);
         self.feed_task(move |active| {
             Box::pin(async move {
+                if crate::tripwire::has_private_key(&query) {
+                    return Err(LoginError::Other(crate::tripwire::REFUSED.into()));
+                }
                 let q = crate::search::Query::parse(&query, Timestamp::now().as_secs());
                 let (note_relays, people_relays) = Self::search_relays();
                 crate::nip11::ensure(

@@ -195,6 +195,10 @@ async fn get(path: &str, query: &[(&str, &str)]) -> Result<reqwest::Response, Gi
 
 /// Search (the guide's §3): words, emoji, or both. `limit` ≤ 200.
 pub async fn search(q: &str, limit: usize, offset: usize) -> Result<GifPage, GifError> {
+    // It would go to the GIF service (D186).
+    if crate::tripwire::has_private_key(q) {
+        return Err(GifError::Validation);
+    }
     get_json(
         "/search",
         &[
@@ -221,6 +225,10 @@ pub async fn browse(kind: &str, limit: usize, offset: usize) -> Result<GifPage, 
 
 /// Autocomplete terms for the combobox.
 pub async fn suggest(q: &str) -> Result<Vec<SuggestTerm>, GifError> {
+    // It would go to the GIF service (D186).
+    if crate::tripwire::has_private_key(q) {
+        return Err(GifError::Validation);
+    }
     get_json("/suggest", &[("q", q)]).await
 }
 

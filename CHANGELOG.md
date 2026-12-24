@@ -6,6 +6,10 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## Unreleased
+
+- **Security:** if you paste your private key (nsec) into search by mistake, Satori now stops and warns you. Before, it sent the key to your relays as a search when you pressed Enter. The post editor and the zap window already blocked a pasted key, and now also catch one in the middle of other text.
+
 ## 0.21.1 - 2026-12-24
 
 Videos you upload lose private details in a few places 0.21.0 missed: file paths and unknown data deep inside MP4 and MOV files, and leftover data in the kind screen recorders make. If Satori can't tell where a video's pictures and sound are, it doesn't upload it, and says so. WebM and MKV videos still go up as they are, and files you've already uploaded don't change (#150).

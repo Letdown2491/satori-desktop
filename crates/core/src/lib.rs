@@ -89,6 +89,7 @@ pub mod sidecar;
 pub mod store;
 pub mod strip;
 pub mod tor;
+pub mod tripwire;
 pub mod upload;
 pub mod video_proxy;
 pub mod viewport;

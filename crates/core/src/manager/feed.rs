@@ -1305,6 +1305,34 @@ mod tests {
         }
     }
 
+    /// D186: a private key typed into search reaches no relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_private_key_is_never_searched_for() {
+        let f = follower("search-private-key").await;
+        let url = f.mock.url();
+        Core::set_search_relays(vec![url.clone()], vec![url]);
+        let key = Keys::generate().secret_key().to_bech32().unwrap();
+        let asked = || f.mock.asked_for(Kind::TextNote) + f.mock.asked_for(Kind::Metadata);
+        for query in [key.clone(), format!("by:{key}"), format!("hello {key}")] {
+            for mut rx in [f.core.search(query.clone()), f.core.find(query.clone())] {
+                match rx.recv().await {
+                    Some(FeedEvent::Failed(why)) => {
+                        assert_eq!(why, crate::tripwire::REFUSED);
+                    }
+                    _ => panic!("the search should be refused"),
+                }
+            }
+        }
+        assert_eq!(asked(), 0);
+        // An ordinary search does ask, or the count above means nothing.
+        for mut rx in [f.core.search("hello".into()), f.core.find("hello".into())] {
+            let before = asked();
+            while rx.recv().await.is_some() {}
+            assert!(asked() > before);
+        }
+        finish(f.core, f.active).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn paging_fills_a_gap_between_saved_posts() {
         let f = follower("gap-older").await;

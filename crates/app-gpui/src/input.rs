@@ -215,11 +215,14 @@ fn splice(text: &str, range: &Range<usize>, new: &str) -> (String, usize) {
 pub struct NsecWarn(pub bool);
 impl Global for NsecWarn {}
 
-/// Looks like a bech32 private key (NIP-06 nsec / NIP-49 ncryptsec)? The
-/// prefix is the tell; no parsing, no logging of the value.
+/// Looks like a bech32 private key (NIP-06 nsec / NIP-49 ncryptsec)? A
+/// paste that starts like one is enough, or a key anywhere in it. No
+/// logging of the value.
 fn looks_like_nsec(text: &str) -> bool {
     let t = text.trim_start();
-    t.starts_with("nsec1") || t.starts_with("ncryptsec1")
+    t.starts_with("nsec1")
+        || t.starts_with("ncryptsec1")
+        || satori_core::tripwire::has_private_key(t)
 }
 
 /// The classic caret duty cycle.

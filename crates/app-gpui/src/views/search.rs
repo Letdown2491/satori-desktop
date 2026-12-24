@@ -18,7 +18,7 @@ use nostr::prelude::*;
 use satori_core::manager::{Core, FeedEvent, Profile};
 
 use super::{content, nav::Nav, quotes, states};
-use crate::{input::Input, media, theme, uris};
+use crate::{a11y::A11y, input::Input, media, theme, uris};
 
 /// The results pane's tab.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,9 +66,14 @@ impl SearchView {
         let input = cx.new(|cx| {
             let mut i = Input::new(cx);
             i.multiline = false; // Enter runs the question, no newline
+            // D17 tripwire: a search goes to relays (D186).
+            i.tripwire = true;
             i.placeholder("Search posts…")
         });
         let focus = input.read(cx).focus_handle(cx);
+        // The warning shows when a paste trips the wire (input.rs).
+        cx.observe_global::<crate::input::NsecWarn>(|_, cx| cx.notify())
+            .detach();
         Self {
             core,
             input,
@@ -130,6 +135,12 @@ impl SearchView {
     fn run(&mut self, cx: &mut Context<Self>) {
         let q = self.input.read(cx).content.trim().to_string();
         if q.is_empty() {
+            return;
+        }
+        // Typed or dropped in rather than pasted: it goes nowhere, and not
+        // into the "nothing found" line either.
+        if satori_core::tripwire::has_private_key(&q) {
+            cx.set_global(crate::input::NsecWarn(true));
             return;
         }
         // New question, clean answer (search.rs:41) — profiles too: the
@@ -325,6 +336,42 @@ impl Render for SearchView {
                             .on_click(cx.listener(|this, _, _, cx| this.run(cx)))
                             .child("Search"),
                     ),
+            )
+            .when(
+                cx.try_global::<crate::input::NsecWarn>()
+                    .is_some_and(|w| w.0),
+                |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .max_w(px(content::COL_W))
+                            .px_4()
+                            .pb_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(theme::T_SMALL))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(rgb(theme::err()))
+                                    .child("That looks like a private key (nsec…). Nothing was searched for or sent. Never share it with anyone."),
+                            )
+                            .child(
+                                div()
+                                    .id("search-nsec-dismiss")
+                                    .a11y_button("Dismiss")
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme::muted()))
+                                    .hover(|s| s.text_color(rgb(theme::ink())))
+                                    .on_click(|_, _, cx| {
+                                        cx.set_global(crate::input::NsecWarn(false))
+                                    })
+                                    .child("×"),
+                            ),
+                    )
+                },
             )
             .when_some(self.target.clone(), |d, target| {
                 // The query is a NIP-21 entity: one quiet action row, the
