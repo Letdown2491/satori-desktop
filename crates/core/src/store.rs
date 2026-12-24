@@ -508,7 +508,14 @@ impl Store {
     /// retention. When note pins (kind 10001) gain a view, their targets
     /// join the protect set - the same view-over-the-store contract as
     /// bookmarks (the protect set is the BOOKMARKS' fix, v1.2).
-    pub async fn prune(&self, protect: &std::collections::HashSet<EventId>) -> NostrResult<u32> {
+    ///
+    /// `cutoff` is [`retention_cutoff`], from the caller, who also has to
+    /// forget what was checked before it (#105).
+    pub async fn prune(
+        &self,
+        protect: &std::collections::HashSet<EventId>,
+        cutoff: Option<u64>,
+    ) -> NostrResult<u32> {
         const PRUNE_BATCH: usize = 500;
         // Follow lists can carry thousands of tags each: loading every
         // saved one at once took about 100 MB (D130).
@@ -521,12 +528,8 @@ impl Store {
         // is ENTIRELY protected breaks the page loop (the same query would
         // repeat forever) — the next daily pass picks up past it as newer
         // content ages in.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(days) = retention_days() {
-            let cutoff = Timestamp::from_secs(now.saturating_sub(days * 86400));
+        if let Some(cutoff) = cutoff {
+            let cutoff = Timestamp::from_secs(cutoff);
             for kind in FEED_KINDS.iter().chain(std::iter::once(&Kind::Reaction)) {
                 loop {
                     let filter = Filter::new().kind(*kind).until(cutoff).limit(PRUNE_BATCH);
@@ -1113,12 +1116,6 @@ fn write_vacuum_state(dir: &std::path::Path, state: &str, cutoff: u64, cursor: u
 /// is None: the feed prune is off (the owner's archive choice). The clamp
 /// keeps a hand-edited prefs.json from setting a 0-day churn or a
 /// u64-overflow day count.
-/// Where [`Store::prune`] would cut now; `None` when it keeps everything.
-pub(crate) fn retention_cutoff() -> Option<u64> {
-    let now = Timestamp::now().as_secs();
-    retention_days().map(|days| now.saturating_sub(days * 86400))
-}
-
 fn retention_days() -> Option<u64> {
     match std::fs::read_to_string(config::state_file(config::files::PREFS))
         .ok()
@@ -1129,6 +1126,12 @@ fn retention_days() -> Option<u64> {
         Some(v) => Some(v.as_u64().map(|d| d.clamp(7, 3650)).unwrap_or(90)),
         None => Some(90),
     }
+}
+
+/// Where [`Store::prune`] would cut now; `None` when it keeps everything.
+pub(crate) fn retention_cutoff() -> Option<u64> {
+    let now = Timestamp::now().as_secs();
+    retention_days().map(|days| now.saturating_sub(days * 86400))
 }
 
 /// Schedule the verified store rebuild for the NEXT launch (D99's
@@ -2153,7 +2156,8 @@ mod tests {
         let me = [keys.public_key()];
         let mut checked = crate::checked::Checked::default();
         checked.record(&[1], "wss://a", &me, (0, 9000), 9000);
-        crate::checked::save(&store_dir, &me[0], &checked);
+        let body = crate::checked::encoded(&checked).unwrap();
+        assert!(crate::checked::save(&store_dir, &me[0], &body));
         drop(store);
 
         let action = rt.block_on(boot_gate_at(&store_dir, 1.5, 1024)).unwrap();

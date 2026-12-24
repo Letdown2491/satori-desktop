@@ -928,28 +928,58 @@ impl Pool {
     /// undone); manual targets also give per-shard attribution for the
     /// latency profile and seen-on memory.
     async fn ask_once(&self, queries: &[(String, Duration, Filter)]) -> Vec<Asked> {
+        use futures_util::StreamExt as _;
+        use futures_util::future::Either;
         let client = &self.client;
         futures_util::future::join_all(queries.iter().map(|(url, budget, filter)| async move {
-            use futures_util::StreamExt as _;
             let started = Instant::now();
             let before = self.received(url).await;
             let target = ReqTarget::manual(vec![(url.as_str(), vec![filter.clone()])]);
-            let mut events = BTreeSet::new();
-            // Streamed, not fetched: a fetch drops the relay's refusal.
-            let mut refused = false;
-            match client.stream_events(target).timeout(*budget).await {
-                Ok(mut stream) => {
-                    while let Some((_, sent)) = stream.next().await {
-                        match sent {
-                            Ok(event) => {
-                                events.insert(event);
-                            }
-                            Err(_) => refused = true,
+            let id = SubscriptionId::generate();
+            // Whether the relay said it sent everything. The SDK reports
+            // some refusals as a finished answer, so see for ourselves.
+            let mut said = match client.relay(url.as_str()).await {
+                Ok(Some(relay)) => relay.notifications(),
+                _ => Box::pin(futures_util::stream::empty()),
+            };
+            let whole = std::pin::pin!(async {
+                while let Some(heard) = said.next().await {
+                    let RelayNotification::Message { message } = heard else {
+                        continue;
+                    };
+                    match *message {
+                        RelayMessage::EndOfStoredEvents(of) if *of == id => return true,
+                        // It is asked again once we've signed in.
+                        RelayMessage::Closed {
+                            subscription_id,
+                            message,
+                        } if *subscription_id == id && !relay_latency::is_auth_wall(&message) => {
+                            return false;
                         }
+                        _ => {}
                     }
                 }
-                Err(_) => refused = true,
-            }
+                false
+            });
+            let read = std::pin::pin!(async {
+                let mut events = BTreeSet::new();
+                let asked = client.stream_events(target).with_id(id.clone());
+                if let Ok(mut stream) = asked.timeout(*budget).await {
+                    while let Some((_, sent)) = stream.next().await {
+                        events.extend(sent.ok());
+                    }
+                }
+                events
+            });
+            let (events, whole) = match futures_util::future::select(read, whole).await {
+                Either::Left((events, whole)) => {
+                    // Its last word came before the read ended.
+                    const HEARD: Duration = Duration::from_millis(50);
+                    let whole = tokio::time::timeout(HEARD, whole).await;
+                    (events, whole.unwrap_or(false))
+                }
+                Either::Right((whole, read)) => (read.await, whole),
+            };
             let elapsed = started.elapsed();
             // A read that ran out of time ends like a finished one, so that
             // shows only in the clock and the connection.
@@ -968,7 +998,7 @@ impl Pool {
                     (true, true) => Reply::Late,
                     (true, false) => Reply::Answered,
                 },
-                refused,
+                whole,
                 events,
             }
         }))
@@ -1264,7 +1294,7 @@ impl Pool {
         // A second round repeats the queries in the same order.
         for (i, a) in asked.iter().enumerate() {
             let answer = &mut out[of[i % queries.len()]];
-            if a.reply == Reply::Answered && !a.refused {
+            if a.reply == Reply::Answered && a.whole {
                 let times = a.events.iter().map(|ev| ev.created_at.as_secs());
                 *answer = Period::Answered(times.collect());
             } else if !a.events.is_empty() && *answer == Period::Unanswered {
@@ -1564,8 +1594,8 @@ struct Asked {
     /// Sent something meanwhile, if only for another request.
     heard: bool,
     reply: Reply,
-    /// It closed the request instead of finishing it.
-    refused: bool,
+    /// It said it had sent everything.
+    whole: bool,
     events: BTreeSet<Event>,
 }
 

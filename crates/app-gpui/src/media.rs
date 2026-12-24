@@ -619,7 +619,7 @@ pub fn remember_author(url: &str, author: nostr::prelude::PublicKey) {
     }
 }
 
-fn author_of(url: &str) -> Option<nostr::prelude::PublicKey> {
+pub(crate) fn author_of(url: &str) -> Option<nostr::prelude::PublicKey> {
     AUTHORS.get()?.lock().0.get(url).copied()
 }
 
@@ -776,7 +776,7 @@ pub fn fetch(core: &Arc<Core>, url: String, view: EntityId, cx: &mut gpui::App) 
                         landing_state(outcome, next_backoff)
                     }
                     Kind::Sharp(page, edge) => {
-                        let rx = core2.sharp_image(page, edge);
+                        let rx = core2.sharp_image(page.clone(), author_of(&page), edge);
                         let outcome = {
                             let mut rx = rx;
                             rx.recv().await
@@ -846,7 +846,12 @@ pub fn fetch(core: &Arc<Core>, url: String, view: EntityId, cx: &mut gpui::App) 
                             // is born: render-path peeks during the cool-off
                             // are no-ops, so a frame storm over a cooling
                             // URL never piles up timer tasks.
-                            if let Entry::Failed { backoff, .. } = &st {
+                            // At the longest wait it ends: a picture whose
+                            // server is gone is only asked for again when
+                            // it's drawn, not for as long as the app runs.
+                            if let Entry::Failed { backoff, .. } = &st
+                                && *backoff < BACKOFF_MAX
+                            {
                                 retry = Some(*backoff);
                             }
                             map.insert(url.clone(), st);

@@ -204,18 +204,20 @@ fn player_url(url: &str) -> Option<String> {
 }
 
 /// The address an imeta file is shown and looked up by: its own, or a
-/// video's or voice clip's [`player_url`].
-fn imeta_url(m: &imeta::ImageMeta) -> String {
+/// video's or voice clip's [`player_url`]. None for one nothing can play:
+/// it stays a link in the text.
+fn imeta_url(m: &imeta::ImageMeta) -> Option<String> {
     let plays = m
         .mime
         .as_deref()
         .is_some_and(|t| t.starts_with("video/") || t.starts_with("audio/"))
         || is_video_url(&m.url)
         || is_audio_url(&m.url);
-    plays
-        .then(|| player_url(&m.url))
-        .flatten()
-        .unwrap_or_else(|| m.url.clone())
+    if plays {
+        player_url(&m.url)
+    } else {
+        Some(m.url.clone())
+    }
 }
 
 /// Whether a picture gets a tile. One whose address turned out not to be a
@@ -280,6 +282,8 @@ pub fn media_assets(ev: &Event) -> Vec<MediaAsset> {
 /// cover).
 fn media_assets_with(parsed: Option<&article::ArticleData>, ev: &Event) -> Vec<MediaAsset> {
     let mut out: Vec<MediaAsset> = Vec::new();
+    // Files nothing here can play: their links stay in the text.
+    let mut unplayable: Vec<String> = Vec::new();
     // NIP-23: an article's cover rides the `image` tag, not the content and
     // not imeta — without it no fetch is ever queued and the card's media
     // frame stays an empty panel (article.ts header image). First, so the
@@ -301,7 +305,11 @@ fn media_assets_with(parsed: Option<&article::ArticleData>, ev: &Event) -> Vec<M
         if m.url.is_empty() {
             continue;
         }
-        m.url = imeta_url(&m);
+        let Some(url) = imeta_url(&m) else {
+            unplayable.extend(satori_core::media::blossom_target(&m.url).map(|(hash, _)| hash));
+            continue;
+        };
+        m.url = url;
         // A gifs.nostr.build GIF plays its mp4 twin (D104): a GIF tile
         // that sits still isn't the GIF. The poster is the ORIGINAL's
         // url (the cache decodes its first frame); the player loops
@@ -372,6 +380,9 @@ fn media_assets_with(parsed: Option<&article::ArticleData>, ev: &Event) -> Vec<M
             } else {
                 url
             };
+            if bud10::parse(&url).is_some_and(|link| unplayable.contains(&link.hash)) {
+                continue;
+            }
             // One file named twice, by a web address and a `blossom:` link.
             if let Some((hash, _)) = satori_core::media::blossom_target(&url)
                 && out.iter().any(|a| {
@@ -1050,11 +1061,11 @@ fn body_parse_cached(ev: &Event) -> std::sync::Arc<BodyParse> {
     };
     let dims: HashMap<String, Option<(u32, u32)>> = imeta::parse(ev)
         .iter()
-        .map(|m| (imeta_url(m), m.dim))
+        .filter_map(|m| Some((imeta_url(m)?, m.dim)))
         .collect();
     let alts: HashMap<String, String> = imeta::parse(ev)
         .iter()
-        .filter_map(|m| m.alt.clone().map(|a| (imeta_url(m), a)))
+        .filter_map(|m| Some((imeta_url(m)?, m.alt.clone()?)))
         .collect();
     let og_link = og_candidate(ev, &media_links);
     if og_link.is_some() {
@@ -2557,7 +2568,7 @@ fn media_tile<V: EventEmitter<Nav> + 'static>(
                 .text_size(px(theme::T_SMALL))
                 .text_color(rgb(theme::muted()))
                 .child(if ctx.media.not_media(url) {
-                    "Picture not available"
+                    "This picture can't be shown"
                 } else {
                     "…"
                 }),
@@ -2976,6 +2987,8 @@ mod tests {
             "{a:?}"
         );
         assert!(assets(format!("blossom:{H}.mp4"), vec![]).is_empty());
+        let video = Tag::custom("imeta", [format!("url blossom:{H}"), "m video/mp4".into()]);
+        assert!(assets(format!("blossom:{H}"), vec![video]).is_empty());
         // The same file as its imeta names it is one tile.
         let imeta = Tag::custom("imeta", [format!("url https://cdn.example/{H}.jpg")]);
         let a = assets(format!("blossom:{H}.jpg?xs=cdn.example"), vec![imeta]);

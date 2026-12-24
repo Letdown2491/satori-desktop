@@ -203,7 +203,8 @@ fn links(content: &str) -> impl Iterator<Item = &str> {
     content.split_whitespace().filter_map(|w| {
         let start = ["https://", "http://", "blossom:"]
             .iter()
-            .find_map(|s| w.find(s))?;
+            .filter_map(|s| w.find(s))
+            .min()?;
         Some(w[start..].trim_end_matches([')', ',', '.', ';', '!', '?', '"', '\'']))
     })
 }
@@ -305,6 +306,14 @@ mod tests {
             .tags(tags)
             .finalize(&Keys::generate())
             .expect("signs")
+    }
+
+    #[test]
+    fn a_blossom_link_with_a_server_in_it_is_one_link() {
+        let link = "blossom:ab.jpg?xs=https://cdn.example";
+        let found: Vec<&str> = links("(see blossom:ab.jpg?xs=https://cdn.example)").collect();
+        assert_eq!(found, [link]);
+        assert!(has_ext(link, IMAGE_EXTS));
     }
 
     #[test]

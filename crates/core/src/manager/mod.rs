@@ -1144,8 +1144,6 @@ pub struct Core {
     /// session, still filtering by the old account's pubkey and follows,
     /// while live_on true blocked the next login from arming its own.
     live_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// Refresh single-flight (audit perf M4), by set of kinds.
-    refreshing: Mutex<HashSet<Vec<u16>>>,
     /// Which periods the relays answered for (#105).
     fills: Arc<gaps::Fills>,
     /// Viewport engagement ids (WS2, viewport.rs): the feed's settled
@@ -1239,7 +1237,6 @@ impl Core {
             hold_tx: tokio::sync::broadcast::Sender::new(16),
             live_on: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            refreshing: Mutex::new(HashSet::new()),
             fills: Arc::default(),
             viewport_ids,
             viewport_started: std::sync::atomic::AtomicBool::new(false),
@@ -1287,18 +1284,20 @@ impl Core {
                     // What was checked before the cutoff is about to be
                     // deleted, and so is anything read meanwhile (#105).
                     let cutoff = crate::store::retention_cutoff();
-                    let forget = || {
+                    let forget = async || {
+                        let fills = Arc::clone(&this.fills);
                         if let Some(cutoff) = cutoff {
-                            this.fills.forget_before(cutoff + 1);
+                            let forget = move || fills.forget_before(cutoff + 1);
+                            let _ = tokio::task::spawn_blocking(forget).await;
                         }
                     };
-                    forget();
-                    match p.store.prune(&protect).await {
+                    forget().await;
+                    match p.store.prune(&protect, cutoff).await {
                         Ok(0) => {}
                         Ok(n) => eprintln!("[core] store prune: {n} event(s) past retention"),
                         Err(e) => eprintln!("[core] store prune failed: {e}"),
                     }
-                    forget();
+                    forget().await;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
             }
@@ -1942,7 +1941,7 @@ impl Core {
                 if first.is_err()
                     && let Some(link) = crate::nip::bud10::parse(&url)
                 {
-                    return this.find_linked(&url, link, None).await;
+                    return this.find_linked(&url, link, None).await.map(|f| f.0);
                 }
                 first
             })
@@ -1968,9 +1967,12 @@ impl Core {
                     return first;
                 }
                 if let Some(link) = crate::nip::bud10::parse(&url) {
-                    return this.find_linked(&url, link, Some(author)).await;
+                    let found = this.find_linked(&url, link, Some(author)).await;
+                    return found.map(|f| f.0);
                 }
-                let servers = this.media_servers_of(author).await;
+                let Some(servers) = this.media_servers_of(author).await else {
+                    return Err(crate::media::MediaError::Transient);
+                };
                 let alternates = crate::media::blossom_alternates(&url, &servers);
                 if alternates.is_empty() {
                     return first;
@@ -1981,37 +1983,49 @@ impl Core {
     }
 
     /// The picture a `blossom:` link names (#151): the servers it suggests
-    /// first, then the media servers of the people it names and of whoever
-    /// posted it. It ends up in the cache under the link.
+    /// first, then the media servers of whoever posted it and of the people
+    /// it names. It ends up in the cache under the link. Gives the original
+    /// file too.
     async fn find_linked(
         &self,
         url: &str,
         link: crate::nip::bud10::BlossomLink,
         poster: Option<PublicKey>,
-    ) -> std::result::Result<crate::media::DecodedImage, crate::media::MediaError> {
-        use crate::media::{MediaError, blossom_alternates, heal_image, link_too_large};
+    ) -> std::result::Result<(crate::media::DecodedImage, Vec<u8>), crate::media::MediaError> {
+        use crate::media::{MediaError, blossom_alternates, find_copy, keep_copy, link_too_large};
         if link_too_large(&link) {
             return Err(MediaError::NotMedia);
         }
         let suggested = blossom_alternates(url, &link.servers);
-        let first = heal_image(url, &suggested).await;
-        if first.is_ok() {
-            return first;
-        }
-        let mut servers = Vec::new();
-        let mut asked = Vec::new();
-        for who in link.authors.into_iter().chain(poster) {
-            if !asked.contains(&who) {
-                asked.push(who);
-                servers.extend(self.media_servers_of(who).await);
+        let bytes = match find_copy(url, &suggested).await {
+            Ok(bytes) => bytes,
+            Err(first) => {
+                let mut lists = Vec::new();
+                let mut asked = Vec::new();
+                // Someone's list that couldn't be asked for may still have
+                // the server: not a final answer.
+                let mut unknown = false;
+                for who in poster.into_iter().chain(link.authors) {
+                    if !asked.contains(&who) {
+                        asked.push(who);
+                        match self.media_servers_of(who).await {
+                            Some(servers) => lists.push(servers),
+                            None => unknown = true,
+                        }
+                    }
+                }
+                let mut others = blossom_alternates(url, &in_turn(&lists));
+                others.retain(|a| !suggested.contains(a));
+                match find_copy(url, &others).await {
+                    Ok(bytes) => bytes,
+                    Err(_) if unknown => return Err(MediaError::Transient),
+                    Err(MediaError::NotMedia) => return Err(first),
+                    Err(e) => return Err(e),
+                }
             }
-        }
-        let mut others = blossom_alternates(url, &servers);
-        others.retain(|a| !suggested.contains(a));
-        match (heal_image(url, &others).await, first) {
-            (Err(MediaError::NotMedia), Err(e)) => Err(e),
-            (found, _) => found,
-        }
+        };
+        let picture = keep_copy(url, bytes.clone()).await?;
+        Ok((picture, bytes))
     }
 
     /// The original file: the cache's copy, or fetched. A `blossom:` link
@@ -2019,13 +2033,13 @@ impl Core {
     async fn original_of(
         &self,
         url: &str,
+        poster: Option<PublicKey>,
     ) -> std::result::Result<Vec<u8>, crate::media::MediaError> {
         let first = crate::media::original_bytes(url).await;
         if first.is_err()
             && let Some(link) = crate::nip::bud10::parse(url)
         {
-            self.find_linked(url, link, None).await?;
-            return crate::media::original_bytes(url).await;
+            return self.find_linked(url, link, poster).await.map(|f| f.1);
         }
         first
     }
@@ -2035,15 +2049,17 @@ impl Core {
     pub fn sharp_image(
         self: &Arc<Self>,
         url: String,
+        poster: Option<PublicKey>,
         edge: u32,
     ) -> mpsc::UnboundedReceiver<
         std::result::Result<crate::media::DecodedImage, crate::media::MediaError>,
     > {
         let this = Arc::clone(self);
         self.task_once(move || {
-            Box::pin(
-                async move { crate::media::sharp_image(this.original_of(&url).await?, edge).await },
-            )
+            Box::pin(async move {
+                let original = this.original_of(&url, poster).await?;
+                crate::media::sharp_image(original, edge).await
+            })
         })
     }
 
@@ -2051,9 +2067,10 @@ impl Core {
     pub fn picture_original(
         self: &Arc<Self>,
         url: String,
+        poster: Option<PublicKey>,
     ) -> mpsc::UnboundedReceiver<std::result::Result<Vec<u8>, crate::media::MediaError>> {
         let this = Arc::clone(self);
-        self.task_once(move || Box::pin(async move { this.original_of(&url).await }))
+        self.task_once(move || Box::pin(async move { this.original_of(&url, poster).await }))
     }
 
     /// Download a video to `dest` (#128, Save video): progress until it's
@@ -2083,18 +2100,27 @@ impl Core {
     }
 
     /// `who`'s media servers (kind 10063), looked up once in a while: a
-    /// feed with several dead pictures from one author asks once.
-    async fn media_servers_of(&self, who: PublicKey) -> Vec<String> {
+    /// feed with several dead pictures from one author asks once. `None`
+    /// when no relay can be asked now. An empty answer is kept only
+    /// briefly, since a slow relay looks the same.
+    async fn media_servers_of(&self, who: PublicKey) -> Option<Vec<String>> {
         const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+        const NONE_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
         const KEPT: usize = 500;
         if let Some((servers, at)) = self.media_servers.lock().get(&who)
-            && at.elapsed() < KEPT_FOR
+            && at.elapsed()
+                < if servers.is_empty() {
+                    NONE_KEPT_FOR
+                } else {
+                    KEPT_FOR
+                }
         {
-            return servers.clone();
+            return Some(servers.clone());
         }
-        let Ok(active) = self.active().await else {
-            return Vec::new();
-        };
+        let active = self.active().await.ok()?;
+        if !active.pool.any_connected().await {
+            return None;
+        }
         let filter = Filter::new()
             .author(who)
             .kind(Kind::Custom(crate::upload::KIND_BLOSSOM_LIST))
@@ -2103,8 +2129,9 @@ impl Core {
             .pool
             .get(filter)
             .await
-            .ok()
-            .and_then(|events| events.into_iter().max_by_key(|ev| ev.created_at))
+            .ok()?
+            .into_iter()
+            .max_by_key(|ev| ev.created_at)
             .map(|ev| server_tags(&ev))
             .unwrap_or_default();
         let mut kept = self.media_servers.lock();
@@ -2118,7 +2145,7 @@ impl Core {
             }
         }
         kept.insert(who, (servers.clone(), std::time::Instant::now()));
-        servers
+        Some(servers)
     }
 
     /// The poster job (D32): everything tokio-flavored stays on this
@@ -2151,6 +2178,50 @@ impl Core {
     {
         self.task_once(move || Box::pin(async move { crate::gifs::search(&q, 24, 0).await }))
     }
+}
+
+#[cfg(test)]
+mod linked_tests {
+    use super::*;
+    use crate::media::MediaError;
+    use crate::test_relay::pool_with_mock;
+
+    /// With no relay to ask for the poster's servers, a linked picture may
+    /// still turn up. Once a relay says there's no list, it won't.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_picture_is_only_given_up_on_after_asking() {
+        let (_guard, _mock, pool, url) = pool_with_mock("linked").await;
+        pool.only_read(&url);
+        let me = Keys::generate();
+        let (core, active) = drafts::tests::signed_in(pool, &url, &me);
+        let link = format!("blossom:{}.jpg", "a".repeat(64));
+        let parsed = crate::nip::bud10::parse(&link).unwrap();
+        *core.active.lock() = None;
+        let away = core.find_linked(&link, parsed.clone(), Some(me.public_key()));
+        assert_eq!(away.await.err(), Some(MediaError::Transient));
+        *core.active.lock() = Some(active.clone());
+        let asked = core.find_linked(&link, parsed, Some(me.public_key()));
+        assert_eq!(asked.await.err(), Some(MediaError::NotMedia));
+        drafts::tests::finish(core, active).await;
+    }
+
+    #[test]
+    fn everyone_gets_a_turn() {
+        let list = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let lists = [list("a b c"), list("d"), list("e f")];
+        assert_eq!(in_turn(&lists), list("a d e b f c"));
+        assert!(in_turn(&[]).is_empty());
+    }
+}
+
+/// The first of each list, then the second of each, and so on: only a few
+/// servers are asked, and one person's list shouldn't use up the turns.
+fn in_turn(lists: &[Vec<String>]) -> Vec<String> {
+    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+    (0..longest)
+        .flat_map(|n| lists.iter().filter_map(move |list| list.get(n)))
+        .cloned()
+        .collect()
 }
 
 fn now_secs() -> u64 {

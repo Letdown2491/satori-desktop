@@ -279,8 +279,17 @@ pub(crate) async fn read_capped(
 /// answer 206 with a within-cap length instead of tripping read_capped's
 /// declared-length rejection); image fetches stay full-body.
 async fn fetch_capped(url: &str, cap: usize, range: bool) -> Result<Vec<u8>, MediaError> {
+    fetch_tries(url, cap, range, RETRY_ATTEMPTS).await
+}
+
+async fn fetch_tries(
+    url: &str,
+    cap: usize,
+    range: bool,
+    tries: usize,
+) -> Result<Vec<u8>, MediaError> {
     let mut wait = Duration::from_millis(600);
-    for attempt in 0..RETRY_ATTEMPTS {
+    for attempt in 0..tries {
         // One gate slot per ATTEMPT, not per URL: the permit is released
         // during the backoff sleep, so a dead CDN can't pin a slot for its
         // whole retry cycle and starve the queue behind it.
@@ -293,7 +302,7 @@ async fn fetch_capped(url: &str, cap: usize, range: bool) -> Result<Vec<u8>, Med
                 Err(e) => e,
             }
         };
-        if outcome == MediaError::NotMedia || attempt + 1 == RETRY_ATTEMPTS {
+        if outcome == MediaError::NotMedia || attempt + 1 == tries {
             return Err(outcome);
         }
         tokio::time::sleep(wait).await;
@@ -461,14 +470,26 @@ const MAX_ALTERNATES: usize = 5;
 /// server can't swap the picture; the first good one is cached under
 /// `url`, and the next look finds it without asking anyone.
 pub async fn heal_image(url: &str, alternates: &[String]) -> Result<DecodedImage, MediaError> {
+    let body = find_copy(url, alternates).await?;
+    // Every copy has these same bytes, so one that isn't a picture settles it.
+    keep_copy(url, body).await
+}
+
+/// The file `url` names by its hash, from the first of `addresses` that
+/// has it. Each is asked once: strangers choose them, and a failed picture
+/// is tried again as a whole.
+pub(crate) async fn find_copy(url: &str, addresses: &[String]) -> Result<Vec<u8>, MediaError> {
     let Some((hash, _)) = blossom_target(url) else {
         return Err(MediaError::NotMedia);
     };
-    let body = first_match(&hash, alternates, async |alt| {
-        fetch_capped(alt, MAX_IMAGE_BYTES, false).await
+    first_match(&hash, addresses, async |address| {
+        fetch_tries(address, MAX_IMAGE_BYTES, false, 1).await
     })
-    .await?;
-    // Every copy has these same bytes, so one that isn't a picture settles it.
+    .await
+}
+
+/// Decode a copy [`find_copy`] found, and cache it under `url`.
+pub(crate) async fn keep_copy(url: &str, body: Vec<u8>) -> Result<DecodedImage, MediaError> {
     let key = cache_key(url);
     let decoded = decode_and_keep(&key, body.clone(), None).await?;
     let path = cache_path(&key);

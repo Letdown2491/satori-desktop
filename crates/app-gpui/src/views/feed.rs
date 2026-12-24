@@ -186,8 +186,10 @@ pub struct Feed {
     held_gaps: Option<Vec<Span>>,
     /// The gap being loaded.
     gap_loading: Option<Span>,
-    /// The last try got no answer: the row says so.
-    gap_unanswered: bool,
+    /// The gap whose last try got no answer: its row says so.
+    gap_unanswered: Option<Span>,
+    /// The reader hasn't scrolled since they clicked it.
+    gap_still: bool,
     /// The rows drawn with a gap row above them, `None` being the end cap,
     /// to measure them again when that changes.
     gap_marks: HashSet<Option<EventId>>,
@@ -432,7 +434,8 @@ impl Feed {
             gaps: Vec::new(),
             held_gaps: None,
             gap_loading: None,
-            gap_unanswered: false,
+            gap_unanswered: None,
+            gap_still: false,
             gap_marks: HashSet::new(),
             filling: false,
             starting: true,
@@ -489,6 +492,7 @@ impl Feed {
                     }
                     feed.wheeled = true;
                     feed.starting = false;
+                    feed.gap_still = false;
                     feed.maybe_older(feed.last_visible_end, cx);
                     // The trim can only fire once the reader is back above the
                     // trim line — the scroll stream is where that happens.
@@ -742,7 +746,8 @@ impl Feed {
             return;
         }
         self.gap_loading = Some(gap);
-        self.gap_unanswered = false;
+        self.gap_unanswered = None;
+        self.gap_still = true;
         self.mark_gaps();
         let mut rx = self.core.load_gap(gap, self.mode.kinds());
         let asked = self.window_gen;
@@ -755,7 +760,7 @@ impl Feed {
                         return;
                     }
                     if let FeedEvent::Gaps { gaps, .. } = &ev {
-                        feed.gap_unanswered = gaps.last().is_some_and(|g| g.1 == gap.1);
+                        feed.gap_unanswered = gaps.last().copied().filter(|g| g.1 == gap.1);
                     }
                     feed.filling = true;
                     feed.on_event(ev, cx);
@@ -1158,7 +1163,7 @@ impl Feed {
             // They clicked "Load missing posts" (#105). If that row was at
             // the top of the screen, its posts start there. They aren't
             // new, so the pill doesn't count them.
-            if let Some(at) = filled {
+            if let Some(at) = filled.filter(|_| self.gap_still) {
                 self.list.scroll_to(ListOffset {
                     item_ix: at,
                     offset_in_item: px(0.),
@@ -2058,7 +2063,7 @@ impl Render for Feed {
         let (loading, unanswered) = (self.gap_loading, self.gap_unanswered);
         let gap_state = move |gap: Span| match loading {
             Some(l) if l.0 <= gap.1 && gap.0 <= l.1 => GapState::Loading,
-            None if unanswered => GapState::Unanswered,
+            None if unanswered.is_some_and(|u| u.1 == gap.1) => GapState::Unanswered,
             _ => GapState::Idle,
         };
         // Rebuild the render snapshot only when the DATA changed (any

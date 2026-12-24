@@ -27,24 +27,27 @@ const MAX_RELAYS: usize = 250;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 struct Entry {
-    /// Oldest first, never touching.
+    /// Every period answered for. Oldest first, never touching.
     spans: Vec<Span>,
+    /// The parts of them to ask about again, besides what `at` makes due.
+    due: Vec<Span>,
     /// When the newest part was first checked.
     at: u64,
 }
 
 impl Entry {
-    /// What still counts at `now`: see [`RECHECK_AFTER`].
+    /// What may have got late posts since: from an hour before the check
+    /// on. See [`RECHECK_AFTER`].
+    fn late(&self, now: u64) -> Option<Span> {
+        let end = self.spans.last()?.1.max(self.at);
+        (now.saturating_sub(self.at) >= RECHECK_AFTER)
+            .then(|| (self.at.saturating_sub(LATE) + 1, end))
+    }
+
+    /// What needs no asking at `now`.
     fn fresh(&self, now: u64) -> Vec<Span> {
-        if now.saturating_sub(self.at) < RECHECK_AFTER {
-            return self.spans.clone();
-        }
-        let end = self.at.saturating_sub(LATE);
-        self.spans
-            .iter()
-            .filter(|s| s.0 <= end)
-            .map(|s| (s.0, s.1.min(end)))
-            .collect()
+        let due = joined(self.due.iter().copied().chain(self.late(now)).collect());
+        self.spans.iter().flat_map(|s| holes(&due, *s)).collect()
     }
 }
 
@@ -99,19 +102,39 @@ impl Checked {
         let of = relays.entry(relay.to_string()).or_default();
         for who in authors {
             let entry = of.entry(*who).or_insert_with(|| Entry {
-                spans: Vec::new(),
                 at: now,
+                ..Entry::default()
             });
-            if now.saturating_sub(entry.at) >= RECHECK_AFTER
-                && span.1 > entry.at.saturating_sub(LATE)
+            if let Some(late) = entry.late(now)
+                && span.1 >= late.0
             {
-                entry.spans = entry.fresh(now);
+                entry.due.push(late);
                 entry.at = now;
+            }
+            if !entry.due.is_empty() {
+                let due = joined(std::mem::take(&mut entry.due));
+                entry.due = due.iter().flat_map(|d| holes(&[span], *d)).collect();
             }
             entry.spans.push(span);
             entry.spans = joined(std::mem::take(&mut entry.spans));
         }
         self.sets.push(set);
+    }
+
+    /// The clock was ahead when something was recorded, and has been put
+    /// right: nothing after `now` can have been checked.
+    pub fn settle(&mut self, now: u64) {
+        for of in self.sets.iter_mut().flat_map(|(_, r)| r.values_mut()) {
+            for entry in of.values_mut().filter(|e| e.at > now) {
+                entry.at = now;
+                for spans in [&mut entry.spans, &mut entry.due] {
+                    spans.retain(|s| s.0 <= now);
+                    if let Some(last) = spans.last_mut() {
+                        last.1 = last.1.min(now);
+                    }
+                }
+            }
+        }
     }
 
     /// What to ask next so `need` is checked everywhere on `route`: one
@@ -124,7 +147,7 @@ impl Checked {
             let mut who = Vec::new();
             let mut span = (u64::MAX, 0);
             for author in authors {
-                let done = self.spans(kinds, Some(relay), author, Some(now));
+                let done = self.fresh(kinds, relay, author, now);
                 let Some(&(_, top)) = holes(&done, need).last() else {
                     continue;
                 };
@@ -148,43 +171,50 @@ impl Checked {
     /// one of `authors`. An older check still counts here: a gap is only
     /// shown where posts were never asked for.
     pub fn gaps(&self, kinds: &[u16], authors: &[PublicKey], need: Span) -> Vec<Span> {
+        let answered = self.answered(kinds);
         let all = authors
             .iter()
-            .flat_map(|who| holes(&self.spans(kinds, None, who, None), need));
+            .flat_map(|who| holes(answered.get(who).map_or(&[], Vec::as_slice), need));
         joined(all.collect())
     }
 
     /// The authors behind [`Checked::gaps`].
     pub fn unanswered(&self, kinds: &[u16], authors: &[PublicKey], need: Span) -> Vec<PublicKey> {
-        let lacks = |who: &&PublicKey| !holes(&self.spans(kinds, None, who, None), need).is_empty();
+        let answered = self.answered(kinds);
+        let lacks = |who: &&PublicKey| {
+            !holes(answered.get(who).map_or(&[], Vec::as_slice), need).is_empty()
+        };
         authors.iter().filter(lacks).copied().collect()
     }
 
-    /// An author's checked periods for `kinds`, on one relay or any. A
-    /// check of more kinds counts too. `now` leaves out what is due again.
-    fn spans(
-        &self,
-        kinds: &[u16],
-        relay: Option<&str>,
-        who: &PublicKey,
-        now: Option<u64>,
-    ) -> Vec<Span> {
-        let mut out = Vec::new();
-        for (set, relays) in &self.sets {
-            if !kinds.iter().all(|k| set.binary_search(k).is_ok()) {
-                continue;
-            }
-            let one = relay.map(|r| relays.get(r).into_iter());
-            let any = relay.is_none().then(|| relays.values());
-            for of in one.into_iter().flatten().chain(any.into_iter().flatten()) {
-                match (of.get(who), now) {
-                    (Some(entry), Some(now)) => out.extend(entry.fresh(now)),
-                    (Some(entry), None) => out.extend(&entry.spans),
-                    (None, _) => {}
-                }
+    /// The records that answer for `kinds`: a check of more kinds counts.
+    fn covering(&self, kinds: &[u16]) -> impl Iterator<Item = &ByRelay> {
+        self.sets
+            .iter()
+            .filter(|(set, _)| kinds.iter().all(|k| set.binary_search(k).is_ok()))
+            .map(|(_, relays)| relays)
+    }
+
+    /// Everything any relay ever answered for, by author.
+    fn answered(&self, kinds: &[u16]) -> HashMap<PublicKey, Vec<Span>> {
+        let mut out: HashMap<PublicKey, Vec<Span>> = HashMap::new();
+        for of in self.covering(kinds).flat_map(HashMap::values) {
+            for (who, entry) in of {
+                out.entry(*who).or_default().extend(&entry.spans);
             }
         }
-        joined(out)
+        for spans in out.values_mut() {
+            *spans = joined(std::mem::take(spans));
+        }
+        out
+    }
+
+    /// What one relay needn't be asked about an author again.
+    fn fresh(&self, kinds: &[u16], relay: &str, who: &PublicKey, now: u64) -> Vec<Span> {
+        let entries = self
+            .covering(kinds)
+            .filter_map(|relays| relays.get(relay)?.get(who));
+        joined(entries.flat_map(|entry| entry.fresh(now)).collect())
     }
 
     /// Posts from before `cutoff` were cleaned out of the store.
@@ -196,6 +226,7 @@ impl Checked {
                     if let Some(first) = entry.spans.first_mut() {
                         first.0 = first.0.max(cutoff);
                     }
+                    entry.due.retain(|s| s.1 >= cutoff);
                     !entry.spans.is_empty()
                 });
             }
@@ -275,6 +306,8 @@ struct DiskGroup {
     /// Places in [`Disk::authors`].
     who: Vec<usize>,
     spans: Vec<Span>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    due: Vec<Span>,
     at: u64,
 }
 
@@ -310,6 +343,7 @@ fn read(path: &Path) -> Checked {
             for g in groups {
                 let entry = Entry {
                     spans: joined(g.spans),
+                    due: joined(g.due),
                     at: g.at,
                 };
                 for who in g.who.iter().filter_map(|i| disk.authors.get(*i)) {
@@ -325,7 +359,8 @@ fn read(path: &Path) -> Checked {
     }
 }
 
-fn body(checked: &Checked) -> std::io::Result<Vec<u8>> {
+/// What [`save`] writes, made apart from it so nothing waits on the disk.
+pub(crate) fn encoded(checked: &Checked) -> std::io::Result<Vec<u8>> {
     let mut authors: Vec<PublicKey> = Vec::new();
     let mut place: HashMap<PublicKey, usize> = HashMap::new();
     let mut sets = Vec::new();
@@ -343,6 +378,7 @@ fn body(checked: &Checked) -> std::io::Result<Vec<u8>> {
             let groups = groups.into_iter().map(|(entry, who)| DiskGroup {
                 who,
                 spans: entry.spans.clone(),
+                due: entry.due.clone(),
                 at: entry.at,
             });
             relays.insert(relay.clone(), groups.collect());
@@ -355,20 +391,22 @@ fn body(checked: &Checked) -> std::io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&Disk { authors, sets })?)
 }
 
-fn write(path: &Path, checked: &Checked) -> std::io::Result<()> {
-    crate::sidecar::try_write_atomic(path, &body(checked)?)
-}
-
 pub fn load(store: &Path, account: &PublicKey) -> Checked {
     read(&path(store, account))
 }
 
-pub fn save(store: &Path, account: &PublicKey, checked: &Checked) {
+/// False when it couldn't be written.
+pub(crate) fn save(store: &Path, account: &PublicKey, body: &[u8]) -> bool {
     // Gone with its store: don't bring the directory back.
-    if store.is_dir()
-        && let Err(e) = write(&path(store, account), checked)
-    {
-        eprintln!("[core] checked periods: not saved ({})", e.kind());
+    if !store.is_dir() {
+        return true;
+    }
+    match crate::sidecar::try_write_atomic(&path(store, account), body) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[core] checked periods: not saved ({})", e.kind());
+            false
+        }
     }
 }
 
@@ -377,7 +415,9 @@ pub fn forget_everywhere(store: &Path, cutoff: u64) {
     for file in files(store) {
         let mut checked = read(&file);
         checked.forget_before(cutoff);
-        if let Err(e) = write(&file, &checked) {
+        let saved =
+            encoded(&checked).and_then(|body| crate::sidecar::try_write_atomic(&file, &body));
+        if let Err(e) = saved {
             // A record that says too much is worse than none.
             eprintln!("[core] checked periods: dropped ({})", e.kind());
             let _ = std::fs::remove_file(&file);
@@ -496,6 +536,26 @@ mod tests {
             c.plan(K, &r, (0, later), 0, later),
             [ask("a", &who, (NOW - LATE + 1, NOW - 1))]
         );
+        // And isn't a gap: it was asked about once.
+        assert_eq!(c.gaps(K, &who, (0, later)), []);
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_is_not_believed() {
+        let who = people(1);
+        let r = route(&["a"], &who);
+        let mut c = Checked::default();
+        // Seven hours ahead, then put right.
+        let ahead = NOW + 7 * 3600;
+        c.record(K, "a", &who, (0, ahead), ahead);
+        c.settle(NOW);
+        assert_eq!(c.plan(K, &r, (0, NOW), 0, NOW), []);
+        let soon = NOW + 60;
+        assert_eq!(c.gaps(K, &who, (0, soon)), [(NOW + 1, soon)]);
+        assert_eq!(
+            c.plan(K, &r, (0, soon), 0, soon),
+            [ask("a", &who, (NOW + 1, soon))]
+        );
     }
 
     #[test]
@@ -508,7 +568,7 @@ mod tests {
         c.record(K, "a", &who, (100, 900), NOW);
         c.record(K, "a", &who[..1], (950, 960), NOW);
         c.record(&[20], "b", &who[1..], (0, 50), NOW);
-        save(&dir, &me[0], &c);
+        assert!(save(&dir, &me[0], &encoded(&c).unwrap()));
         let need = (0, 1000);
         let back = load(&dir, &me[0]);
         for kinds in [K, &[20]] {
@@ -524,7 +584,7 @@ mod tests {
         assert_eq!(back.gaps(&[20], &who, need), [need]);
         // A removed store isn't brought back, and leaves no record.
         std::fs::remove_dir_all(&dir).unwrap();
-        save(&dir, &me[0], &c);
+        assert!(save(&dir, &me[0], &encoded(&c).unwrap()));
         assert!(!dir.exists());
         assert_eq!(load(&dir, &me[0]).gaps(K, &who, need), [need]);
     }

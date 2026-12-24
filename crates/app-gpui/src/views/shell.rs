@@ -3787,7 +3787,7 @@ impl Shell {
         let core = self.core.clone();
         cx.spawn(async move |this, cx| {
             let bytes = {
-                let mut rx = core.picture_original(url.clone());
+                let mut rx = core.picture_original(url.clone(), crate::media::author_of(&url));
                 rx.recv().await
             };
             let Some(Ok(bytes)) = bytes else {

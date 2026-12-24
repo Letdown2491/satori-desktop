@@ -250,11 +250,12 @@ async fn blossom_put(
 /// failing the SSRF guard are dropped before connect (upload.ts `safe`).
 pub async fn blossom_upload_all(
     servers: &[String],
-    bytes: Vec<u8>,
+    file: crate::strip::Cleaned,
     content_type: &str,
     hash: &str,
     signed: &Event,
 ) -> Result<Upload, String> {
+    let bytes = file.into_bytes();
     let safe: Vec<&String> = servers
         .iter()
         .filter(|s| media::is_safe_media_url(&format!("{}/upload", s.trim_end_matches('/'))))

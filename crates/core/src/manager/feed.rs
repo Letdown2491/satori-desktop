@@ -569,29 +569,13 @@ impl Core {
     /// notes and the ones shown is skipped (#92).
     pub fn refresh(self: &Arc<Self>, kinds: Vec<Kind>, anchor: Option<u64>) -> FeedRx {
         let (tx, rx) = mpsc::unbounded_channel();
-        // Single-flight (audit perf M4): overlapping refreshes stacked
-        // full routed fan-outs. A click while one runs used to drop the
-        // new tx — the caller's pump saw the closed channel and exited,
-        // a visible no-op; now it paints the store page (the in-flight
-        // refresh deepens further).
-        let set = super::gaps::kind_set(&kinds);
-        if !self.refreshing.lock().insert(set.clone()) {
-            let this = Arc::clone(self);
-            self.rt.spawn(async move {
-                if let Ok(active) = this.active().await
-                    && let Ok((page, reached)) = this.page_down_to(&active, &kinds, anchor).await
-                {
-                    Self::send_down_to(&tx, page, reached, &mut Some(0));
-                }
-            });
-            return rx;
-        }
+        // Overlapping refreshes wait for each other in `fill`, and the later
+        // ones find nothing left to ask.
         let this = Arc::clone(self);
         self.rt.spawn(async move {
             if let Err(e) = this.refresh_inner(&tx, kinds, anchor).await {
                 let _ = tx.send(FeedEvent::Failed(e.to_string()));
             }
-            this.refreshing.lock().remove(&set);
         });
         rx
     }
@@ -658,7 +642,10 @@ impl Core {
         if fill.asked {
             fill.deletions((read.bottom, fill.now)).await;
         }
-        let (page, reached) = self.page_down_to(active, kinds, anchor).await?;
+        let (mut page, reached) = self.page_down_to(active, kinds, anchor).await?;
+        // Deleted posts make room for older ones, and nobody was asked
+        // about those.
+        page.notes.retain(|n| n.created_at.as_secs() >= read.bottom);
         eprintln!("[core] caught up: {} notes", page.notes.len());
         Self::send_down_to(tx, page, reached, &mut anchor);
         let _ = tx.send(fill.found((read.bottom, fill.now)));
@@ -757,9 +744,10 @@ impl Core {
         let active = self.active().await?;
         let mut fill = self.fill(&active, kinds, TOPUP_DEPTH * 2).await;
         let mut from = until;
-        // A page whose every post is muted or deleted would leave the
-        // reader where they are, so go on to the next.
-        for _ in 0..20 {
+        let mut kept = FeedPage::default();
+        // A page with nothing older to show (muted, deleted) would leave
+        // the reader where they are, so go on to the next.
+        for _ in 0..200 {
             let mut read = self.read_older(&active, kinds, from).await?;
             while fill.round((read.bottom, from), 0).await {
                 read = self.read_older(&active, kinds, from).await?;
@@ -768,15 +756,22 @@ impl Core {
                 fill.deletions((read.bottom, from)).await;
             }
             let page = self.finish_page(&active, read.notes).await;
-            if page.notes.is_empty() && read.full && read.bottom < from {
+            let older = page.notes.iter().any(|n| n.created_at.as_secs() < until);
+            for note in page.notes {
+                if !kept.notes.iter().any(|k| k.id == note.id) {
+                    kept.notes.push(note);
+                }
+            }
+            kept.profiles.extend(page.profiles);
+            if !older && read.full && read.bottom < from {
                 from = read.bottom;
                 continue;
             }
-            let _ = tx.send(FeedEvent::Older(page, read.full));
+            let _ = tx.send(FeedEvent::Older(kept, read.full && older));
             let _ = tx.send(fill.found((read.bottom, until)));
             return Ok(());
         }
-        let _ = tx.send(FeedEvent::Older(FeedPage::default(), false));
+        let _ = tx.send(FeedEvent::Older(kept, false));
         Ok(())
     }
 
@@ -904,8 +899,6 @@ impl Core {
         PublicKey::from_str(&self.active_pubkey()).ok()
     }
 
-    /// One page projection: store query (a PAGE+1 window so "has more" is
-    /// knowable), then the mutes gate at the chokepoint.
     /// NIP-09/NIP-40 render filter: drop events their own author deleted
     /// (deletions.rs tombstone lookups — O(1), persisted, fed by the pool
     /// chokepoint) and events whose NIP-40 expiration has passed (the SDK
@@ -1473,7 +1466,7 @@ mod tests {
     /// saved posts still show, and asking again fills it.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unanswered_period_is_a_known_gap_until_it_loads() {
-        for mode in [Mode::Closes, Mode::Silent] {
+        for mode in [Mode::Closes, Mode::ClosesPlainly, Mode::Silent] {
             let f = follower("gap-known").await;
             let all = f.notes(1000..1100);
             f.mock.seed(all.clone());
@@ -1527,6 +1520,43 @@ mod tests {
         finish(f.core, f.active).await;
     }
 
+    /// Two columns of one feed catch up at once: both get the missed posts,
+    /// and the relay is asked once. A page that needs nothing asked doesn't
+    /// wait for a load that does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_columns_share_one_catch_up() {
+        let f = follower("gap-columns").await;
+        let all = f.notes(1000..1015);
+        f.save(&all[..10]).await;
+        f.mock.seed(all);
+        let kinds = vec![Kind::TextNote];
+        let first = f.core.refresh(kinds.clone(), Some(1000));
+        let second = f.core.refresh(kinds.clone(), Some(1000));
+        let (a, b) = tokio::join!(f.load(first), f.load(second));
+        assert_eq!(a, (down(1000..=1014), vec![]));
+        assert_eq!(b, a);
+        assert_eq!(f.mock.asked_for(Kind::TextNote), 1);
+
+        let _turn = f.core.fills.turn(&[1]).lock_owned().await;
+        let page = f.load(f.older(1010));
+        let page = tokio::time::timeout(std::time::Duration::from_secs(2), page).await;
+        assert_eq!(page.unwrap().0, down(1000..=1010));
+        finish(f.core, f.active).await;
+    }
+
+    /// Our clock is slow, so posts are dated after "now": no gap is made
+    /// up, since nobody can be asked about the future.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn posts_from_the_future_are_not_a_gap() {
+        let f = follower("gap-future").await;
+        let ahead = Timestamp::now().as_secs() + 3600;
+        let all = f.notes(ahead..ahead + 60);
+        f.save(&all).await;
+        let load = f.core.refresh(vec![Kind::TextNote], None);
+        assert_eq!(f.load(load).await.1, []);
+        finish(f.core, f.active).await;
+    }
+
     /// Another account, and posts the cleanup deleted, are checked anew.
     #[tokio::test(flavor = "multi_thread")]
     async fn accounts_and_the_cleanup_start_over() {
@@ -1560,14 +1590,17 @@ mod tests {
             .set_follows(vec![f.author.public_key(), loud.public_key()]);
         *f.core.active.lock() = Some(f.active.clone());
         f.core.muted.lock().insert(loud.public_key());
-        f.mock.seed(f.notes(1000..1010));
+        f.mock.seed(f.notes((1000..1010).chain([1300])));
         f.mock.seed((1100..1250).map(|ts| {
             EventBuilder::new(Kind::TextNote, format!("loud {ts}"))
                 .custom_created_at(Timestamp::from(ts))
                 .finalize(&loud)
                 .unwrap()
         }));
-        assert_eq!(f.load(f.older(1300)).await.0, down(1000..=1009));
+        // From the last post shown, which every page repeats.
+        let mut seen = vec![1300];
+        seen.extend(down(1000..=1009));
+        assert_eq!(f.load(f.older(1300)).await.0, seen);
         finish(f.core, f.active).await;
     }
 }

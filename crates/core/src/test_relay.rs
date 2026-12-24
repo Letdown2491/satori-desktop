@@ -30,6 +30,8 @@ pub enum Mode {
     Silent,
     /// REQs are refused with a CLOSED.
     Closes,
+    /// The same, in words without a machine-readable prefix.
+    ClosesPlainly,
     /// Reads work; events are refused.
     ReadOnly,
 }
@@ -249,6 +251,11 @@ impl MockRelay {
                             (Mode::Closes, "REQ") => {
                                 Some(serde_json::json!(["CLOSED", id(), "error: no"]))
                             }
+                            (Mode::ClosesPlainly, "REQ") => Some(serde_json::json!([
+                                "CLOSED",
+                                id(),
+                                "too many subscriptions"
+                            ])),
                             (Mode::ReadOnly, "EVENT") => {
                                 let id = id()["id"].clone();
                                 Some(serde_json::json!(["OK", id, false, "blocked: no"]))
@@ -540,6 +547,14 @@ pub async fn pool_with_mock(tag: &str) -> (LiveGuard, MockRelay, Pool, String) {
     crate::net_guard::allow_direct_url(&url);
     let pool = Pool::open_for_tests().await.expect("pool opens");
     pool.connect_reads(vec![url.clone()]).await.expect("reads");
+    // On a busy machine the handshake can outlast a read's budget, and a
+    // test that counts questions would see one asked twice.
+    for _ in 0..1000 {
+        if pool.is_connected(&url).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     (
         LiveGuard {
             _env: env,

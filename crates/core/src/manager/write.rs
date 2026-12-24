@@ -688,7 +688,14 @@ impl Core {
                 }
                 // Before the hash is taken: the cleaned file is the one sent
                 // (#150).
-                let bytes = crate::strip::clean(bytes, &content_type)?;
+                let kind = content_type.clone();
+                let (file, hash) = tokio::task::spawn_blocking(move || {
+                    let file = crate::strip::clean(bytes, &kind)?;
+                    let hash = crate::upload::sha256_hex(&file);
+                    Ok::<_, String>((file, hash))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
                 let active = this.active().await.map_err(|e| e.to_string())?;
                 let me = active.me();
                 // Your kind:10063 media-server list, newest wins (upload.ts
@@ -717,7 +724,6 @@ impl Core {
                     })
                     .unwrap_or_else(|| crate::upload::DEFAULT_BLOSSOM_SERVER.to_string());
                 let servers: Vec<String> = vec![server];
-                let hash = crate::upload::sha256_hex(&bytes);
                 let unsigned = crate::upload::blossom_auth_template(me, &hash);
                 let signed = active
                     .sign_report(unsigned)
@@ -725,7 +731,7 @@ impl Core {
                     .map_err(|e| e.to_string())?;
                 let up = crate::upload::blossom_upload_all(
                     &servers,
-                    bytes,
+                    file,
                     &content_type,
                     &hash,
                     &signed,
