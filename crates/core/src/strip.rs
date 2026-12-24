@@ -11,8 +11,10 @@
 //! as it was.
 //!
 //! MP4 and MOV videos are cleaned in place (see [`mp4`]), tracks of data
-//! included, such as the positions action cameras and drones record. WebM
-//! and MKV go unchanged, and any other kind of video is refused.
+//! included, such as the positions action cameras and drones record. Notes a
+//! camera writes into the picture data itself stay. WebM and MKV go unchanged, and any other kind of video is refused.
+
+use std::collections::HashMap;
 
 const UNREADABLE: &str = "Satori couldn't remove this picture's location and other private details, so it wasn't uploaded. Try saving it again as a JPEG or PNG.";
 
@@ -495,6 +497,10 @@ fn gif(b: &[u8]) -> Option<Vec<u8>> {
 /// How WebM and MKV files begin.
 const EBML: &[u8] = b"\x1a\x45\xdf\xa3";
 
+/// Far more chunks than any real video has. A made-up index could otherwise
+/// fill the memory.
+const MAX_PLACES: usize = 1_000_000;
+
 /// A box's name, where its contents start and where they end.
 type Atom = ([u8; 4], usize, usize);
 
@@ -521,6 +527,22 @@ fn u32_at(b: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(four.try_into().ok()?) as usize)
 }
 
+fn u64_at(b: &[u8], at: usize) -> Option<usize> {
+    let eight = b.get(at..at.checked_add(8)?)?;
+    usize::try_from(u64::from_be_bytes(eight.try_into().ok()?)).ok()
+}
+
+/// The boxes directly inside `parent`, less a few closing bytes.
+fn children(b: &[u8], (_, mut at, end): Atom) -> Option<Vec<Atom>> {
+    let mut out = Vec::new();
+    while end.checked_sub(at)? >= 8 {
+        let atom = atom_at(b, at, end)?;
+        at = atom.2;
+        out.push(atom);
+    }
+    Some(out)
+}
+
 /// The first `name` box directly inside `parent`.
 fn child(b: &[u8], (_, mut at, end): Atom, name: &[u8; 4]) -> Option<Atom> {
     while end.checked_sub(at)? >= 8 {
@@ -543,6 +565,8 @@ fn mp4(mut b: Vec<u8>) -> Option<Vec<u8>> {
     // picture.
     let (mut media, mut private) = (Vec::new(), DataTracks::default());
     let mut in_fragments = Vec::new();
+    // How long each track's samples are when a fragment doesn't say.
+    let mut defaults = HashMap::new();
     let mut at = 0;
     while at < b.len() {
         let Some(atom) = atom_at(&b, at, b.len()) else {
@@ -559,6 +583,11 @@ fn mp4(mut b: Vec<u8>) -> Option<Vec<u8>> {
                 // can't be cleaned.
                 child(&b, atom, b"trak")?;
                 index = true;
+                if let Some(mvex) = child(&b, atom, b"mvex") {
+                    for trex in children(&b, mvex)?.iter().filter(|a| &a.0 == b"trex") {
+                        defaults.insert(u32_at(&b, trex.1 + 4)?, u32_at(&b, trex.1 + 16)?);
+                    }
+                }
                 clean_index(&mut b, atom, &mut private)?;
             }
             b"mdat" => {
@@ -566,14 +595,7 @@ fn mp4(mut b: Vec<u8>) -> Option<Vec<u8>> {
                 media.push(atom.1..atom.2);
             }
             b"moof" => {
-                let mut at = atom.1;
-                while atom.2 - at >= 8 {
-                    let part = atom_at(&b, at, atom.2)?;
-                    if &part.0 == b"traf" {
-                        in_fragments.push(u32_at(&b, child(&b, part, b"tfhd")?.1 + 4)?);
-                    }
-                    at = part.2;
-                }
+                in_fragments.extend(read_fragment(&b, at, atom, &defaults, &mut private.kept)?);
                 clean_atoms(&mut b, atom)?;
             }
             b"ftyp" | b"styp" | b"mfra" | b"sidx" | b"ssix" => {}
@@ -581,10 +603,7 @@ fn mp4(mut b: Vec<u8>) -> Option<Vec<u8>> {
         }
         at = atom.2;
     }
-    // The index only says where everything is when nothing is in fragments.
-    if in_fragments.is_empty() {
-        forget_strays(&mut b, &media, &private)?;
-    }
+    forget_strays(&mut b, &media, &private)?;
     // A data track that goes on in fragments isn't followed there.
     if !index || in_fragments.iter().any(|id| private.ids.contains(id)) {
         return None;
@@ -610,14 +629,112 @@ fn mp4(mut b: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// What [`clean_index`] found of tracks that hold data.
-#[derive(Default)]
 struct DataTracks {
     ids: Vec<usize>,
     /// Their samples in the file.
     places: Vec<std::ops::Range<usize>>,
     /// The samples of the tracks that stay, or `None` if one of them can't
     /// be read. `true`: they may be longer than the index says.
-    kept: Option<Vec<(std::ops::Range<usize>, bool)>>,
+    kept: Kept,
+}
+
+type Kept = Option<Vec<(std::ops::Range<usize>, bool)>>;
+
+impl Default for DataTracks {
+    fn default() -> Self {
+        DataTracks {
+            ids: Vec::new(),
+            places: Vec::new(),
+            kept: Some(Vec::new()),
+        }
+    }
+}
+
+/// Add where a fragment's samples are to `kept`, and return the tracks it is
+/// about. `from`: where the fragment starts.
+fn read_fragment(
+    b: &[u8],
+    from: usize,
+    moof: Atom,
+    defaults: &HashMap<usize, usize>,
+    kept: &mut Kept,
+) -> Option<Vec<usize>> {
+    let mut tracks = Vec::new();
+    let mut end = from;
+    for traf in children(b, moof)?.into_iter().filter(|a| &a.0 == b"traf") {
+        let head = child(b, traf, b"tfhd")?.1;
+        // The flags say which numbers follow, in this order.
+        let flags = u32_at(b, head)?;
+        let track = u32_at(b, head + 4)?;
+        let mut next = head + 8;
+        let mut base = if flags & 0x20000 != 0 || tracks.is_empty() {
+            from
+        } else {
+            end
+        };
+        if flags & 0x1 != 0 {
+            base = u64_at(b, next)?;
+            next += 8;
+        }
+        next += 4 * [0x2, 0x8].iter().filter(|f| flags & **f != 0).count();
+        let same_size = if flags & 0x10 != 0 {
+            Some(u32_at(b, next)?)
+        } else {
+            defaults.get(&track).copied()
+        };
+        tracks.push(track);
+        end = base;
+        for run in children(b, traf)?.into_iter().filter(|a| &a.0 == b"trun") {
+            let place = run_place(b, run, base, end, same_size)?;
+            end = place.end;
+            if let Some(all) = kept {
+                if all.len() >= MAX_PLACES {
+                    return None;
+                }
+                all.push((place, false));
+            }
+        }
+    }
+    Some(tracks)
+}
+
+/// Where one run of samples is. `after`: where the last one ended.
+fn run_place(
+    b: &[u8],
+    (_, body, run_end): Atom,
+    base: usize,
+    after: usize,
+    same_size: Option<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let flags = u32_at(b, body)?;
+    let count = u32_at(b, body + 4)?;
+    let mut next = body + 8;
+    let mut start = after;
+    if flags & 0x1 != 0 {
+        // Signed: it can point back.
+        let offset = u32_at(b, next)? as u32 as i32;
+        start = base.checked_add_signed(offset as isize)?;
+        next += 4;
+    }
+    if flags & 0x4 != 0 {
+        next += 4;
+    }
+    let numbers = [0x100, 0x200, 0x400, 0x800];
+    let row = 4 * numbers.iter().filter(|f| flags & **f != 0).count();
+    if count.checked_mul(row)? > run_end.checked_sub(next)? {
+        return None;
+    }
+    let len = if flags & 0x200 != 0 {
+        let first = next + if flags & 0x100 != 0 { 4 } else { 0 };
+        let mut len = 0usize;
+        for n in 0..count {
+            len = len.checked_add(u32_at(b, first + n * row)?)?;
+        }
+        len
+    } else {
+        same_size?.checked_mul(count)?
+    };
+    Some(start..start.checked_add(len)?)
 }
 
 /// Zero what is between the samples: some dashcams put positions there,
@@ -660,7 +777,8 @@ fn forget_strays(
 /// drones write where they and their pilot are. Their boxes are
 /// blanked, and `private` gets the places in the file they point to.
 fn clean_index(b: &mut [u8], index: Atom, private: &mut DataTracks) -> Option<()> {
-    let mut kept = Some(Vec::new());
+    // Fragments may have come first.
+    let mut kept = private.kept.take();
     let mut at = index.1;
     while index.2 - at >= 8 {
         let atom = atom_at(b, at, index.2)?;
@@ -732,7 +850,10 @@ fn sample_places(b: &[u8], stbl: Atom) -> Option<Vec<std::ops::Range<usize>>> {
     };
     let same_size = u32_at(b, sizes + 4)?;
     let count = u32_at(b, chunks + 4)?;
-    if count > (chunks_end - chunks) / wide || u32_at(b, runs + 4)? > (runs_end - runs) / 12 {
+    if count > MAX_PLACES
+        || count > (chunks_end - chunks) / wide
+        || u32_at(b, runs + 4)? > (runs_end - runs) / 12
+    {
         return None;
     }
     // A run says how many samples each chunk has, from its first chunk on.
@@ -764,7 +885,7 @@ fn sample_places(b: &[u8], stbl: Atom) -> Option<Vec<std::ops::Range<usize>>> {
         let start = if wide == 4 {
             u32_at(b, row)?
         } else {
-            usize::try_from(u64::from_be_bytes(b.get(row..row + 8)?.try_into().ok()?)).ok()?
+            u64_at(b, row)?
         };
         out.push(start..start.checked_add(len)?);
     }
@@ -774,6 +895,20 @@ fn sample_places(b: &[u8], stbl: Atom) -> Option<Vec<std::ops::Range<usize>>> {
 fn blank(b: &mut [u8], at: usize, (_, body, end): Atom) {
     b[at + 4..at + 8].copy_from_slice(b"free");
     b[body..end].fill(0);
+}
+
+/// Everything is in the file itself, so where it once was, a path on
+/// someone's computer, isn't needed.
+fn forget_paths(b: &mut [u8], (_, body, end): Atom) -> Option<()> {
+    let mut at = body.checked_add(8)?;
+    while end.saturating_sub(at) >= 8 {
+        let entry = atom_at(b, at, end)?;
+        if let Some(path) = b[..entry.2].get_mut(entry.1 + 4..) {
+            path.fill(0);
+        }
+        at = entry.2;
+    }
+    Some(())
 }
 
 /// Keep what plays inside an index box, and blank the rest: user data
@@ -787,9 +922,14 @@ fn clean_atoms(b: &mut [u8], (parent, mut at, end): Atom) -> Option<()> {
         let atom = atom_at(b, at, end)?;
         let (kind, body, next) = atom;
         match (&parent, &kind) {
-            (b"moov", b"trak") | (b"trak", b"mdia") | (b"mdia", b"minf") | (b"moof", b"traf") => {
+            (b"moov", b"trak" | b"mvex")
+            | (b"trak", b"mdia")
+            | (b"mdia", b"minf")
+            | (b"minf", b"stbl" | b"dinf" | b"gmhd")
+            | (b"moof", b"traf") => {
                 clean_atoms(b, atom)?;
             }
+            (b"dinf", b"dref") => forget_paths(b, atom)?,
             // The kind of track stays. Its name can be the camera's.
             (b"mdia" | b"minf", b"hdlr") => {
                 let name = (body + 24).min(next);
@@ -800,7 +940,8 @@ fn clean_atoms(b: &mut [u8], (parent, mut at, end): Atom) -> Option<()> {
                 let times = if *b.get(body)? == 1 { 16 } else { 8 };
                 b[..next].get_mut(body + 4..body + 4 + times)?.fill(0);
             }
-            (b"moov", b"mvex" | b"iods" | b"ctab")
+            (b"moov", b"iods" | b"ctab")
+            | (b"mvex", b"mehd" | b"trex")
             | (b"trak", b"edts" | b"tref" | b"tapt" | b"load" | b"clip" | b"matt")
             | (b"mdia", b"elng")
             | (b"moof", b"mfhd")
@@ -809,9 +950,13 @@ fn clean_atoms(b: &mut [u8], (parent, mut at, end): Atom) -> Option<()> {
                 b"tfhd" | b"tfdt" | b"trun" | b"sbgp" | b"sgpd" | b"subs" | b"saiz" | b"saio"
                 | b"senc",
             )
+            | (b"minf", b"vmhd" | b"smhd" | b"hmhd" | b"nmhd" | b"sthd")
+            | (b"gmhd", b"gmin")
             | (
-                b"minf",
-                b"vmhd" | b"smhd" | b"hmhd" | b"nmhd" | b"sthd" | b"gmhd" | b"dinf" | b"stbl",
+                b"stbl",
+                b"stsd" | b"stts" | b"ctts" | b"cslg" | b"stsc" | b"stsz" | b"stz2" | b"stco"
+                | b"co64" | b"stss" | b"stps" | b"stsh" | b"sdtp" | b"stdp" | b"padb" | b"sbgp"
+                | b"sgpd" | b"subs" | b"saiz" | b"saio",
             ) => {}
             _ => blank(b, at, atom),
         }
@@ -1273,7 +1418,11 @@ mod tests {
         forget_strays(&mut b, &media, &tracks(false)).unwrap();
         assert_eq!(&b, b"0\x002\0\0\x0067\0\0");
         // A track whose samples can't be found: refuse.
-        assert!(forget_strays(&mut b, &media, &DataTracks::default()).is_none());
+        let unknown = DataTracks {
+            kept: None,
+            ..DataTracks::default()
+        };
+        assert!(forget_strays(&mut b, &media, &unknown).is_none());
     }
 
     #[test]
@@ -1371,5 +1520,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn numbers(all: &[u32]) -> Vec<u8> {
+        all.iter().flat_map(|n| n.to_be_bytes()).collect()
+    }
+
+    /// A picture track in fragments, as screen recorders make. `in_run`: its
+    /// sample sizes are in each run, not in the index.
+    fn fragmented(stray: &[u8], in_run: bool) -> Vec<u8> {
+        let stbl = atom(
+            b"stbl",
+            &[
+                &stsd(false),
+                &table(b"stsc", &[0], &[]),
+                &table(b"stsz", &[0, 0], &[]),
+                &table(b"stco", &[0], &[]),
+            ],
+        );
+        let mdia = atom(b"mdia", &[&hdlr(b"vide", false), &atom(b"minf", &[&stbl])]);
+        let trak = atom(
+            b"trak",
+            &[&atom(b"tkhd", &[&[0; 12], &[0, 0, 0, 1]]), &mdia],
+        );
+        let trex = atom(b"trex", &[&numbers(&[0, 1, 1, 0, 4, 0])]);
+        let moov = atom(b"moov", &[&trak, &atom(b"mvex", &[&trex])]);
+        // Two samples of four bytes, then the next run right after them.
+        let run = |at: Option<u32>| {
+            let mut flags = if in_run { 0x200 } else { 0 };
+            flags |= at.is_some() as u32;
+            let mut body = vec![flags, 2];
+            body.extend(at);
+            if in_run {
+                body.extend([4, 4]);
+            }
+            atom(b"trun", &[&numbers(&body)])
+        };
+        let moof = |at: u32| {
+            let tfhd = atom(b"tfhd", &[&numbers(&[0x20000, 1])]);
+            let traf = atom(b"traf", &[&tfhd, &run(Some(at)), &run(None)]);
+            atom(b"moof", &[&atom(b"mfhd", &[&[0; 8]]), &traf])
+        };
+        let at = moof(0).len() + 8 + stray.len();
+        [
+            atom(b"ftyp", &[b"isom"]),
+            moov,
+            moof(at as u32),
+            atom(b"mdat", &[stray, b"pppppppppppppppp", stray]),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn what_is_between_a_fragments_samples_is_zeroed() {
+        for in_run in [true, false] {
+            let dirty = fragmented(SECRET, in_run);
+            let expected = fragmented(&[0; SECRET.len()], in_run);
+            assert_eq!(*clean(dirty.clone(), "video/mp4").unwrap(), *expected);
+            for cut in 0..dirty.len() {
+                if let Ok(out) = clean(dirty[..cut].to_vec(), "video/mp4") {
+                    assert!(!has_secret(&out), "{cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paths_and_unknown_boxes_deep_in_the_index_go() {
+        let build = |private: &[u8], unknown: &[u8; 4]| {
+            let alias = atom(b"alis", &[&[0, 0, 0, 1], private]);
+            let dref = atom(b"dref", &[&numbers(&[0, 1]), &alias]);
+            let stbl = atom(
+                b"stbl",
+                &[
+                    &stsd(false),
+                    &table(b"stsc", &[1], &[1, 1, 1]),
+                    &table(b"stsz", &[3, 1], &[]),
+                    &table(b"stco", &[1], &[8]),
+                    &atom(unknown, &[private]),
+                ],
+            );
+            let gmhd = atom(
+                b"gmhd",
+                &[&atom(b"gmin", &[&[1; 16]]), &atom(unknown, &[private])],
+            );
+            let minf = atom(b"minf", &[&gmhd, &atom(b"dinf", &[&dref]), &stbl]);
+            let mdia = atom(b"mdia", &[&hdlr(b"vide", false), &minf]);
+            let trak = atom(b"trak", &[&atom(b"tkhd", &[&[0; 16]]), &mdia]);
+            let mvex = atom(b"mvex", &[&atom(unknown, &[private])]);
+            [atom(b"mdat", &[b"ppp"]), atom(b"moov", &[&trak, &mvex])].concat()
+        };
+        let out = clean(build(SECRET, b"XMP_"), "video/mp4").unwrap();
+        assert_eq!(*out, *build(&[0; SECRET.len()], b"free"));
+    }
+
+    #[test]
+    fn an_index_made_to_fill_the_memory_is_refused() {
+        let build = |chunks: usize| {
+            let stbl = atom(
+                b"stbl",
+                &[
+                    &stsd(false),
+                    &table(b"stsc", &[1], &[1, 1, 1]),
+                    &table(b"stsz", &[1, chunks as u32], &[]),
+                    &table(b"stco", &[chunks as u32], &vec![8; chunks]),
+                ],
+            );
+            let mdia = atom(b"mdia", &[&hdlr(b"vide", false), &atom(b"minf", &[&stbl])]);
+            let trak = atom(b"trak", &[&atom(b"tkhd", &[&[0; 16]]), &mdia]);
+            [atom(b"mdat", &[b"p"]), atom(b"moov", &[&trak])].concat()
+        };
+        assert!(clean(build(1000), "video/mp4").is_ok());
+        assert!(clean(build(MAX_PLACES + 1), "video/mp4").is_err());
     }
 }

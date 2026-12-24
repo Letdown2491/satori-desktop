@@ -6,6 +6,10 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## Unreleased
+
+- **Security:** videos you upload lose private details in a few more places: file paths and unknown data deep inside MP4 and MOV files, and leftover data in the kind screen recorders make. WebM and MKV videos still go up as they are, and files you've already uploaded don't change (#150).
+
 ## 0.21.0 - 2026-12-23
 
 Pictures and videos no longer carry private details when you upload them. Phones often record where and when they were taken and on what device, and Satori sent all of that to your media server, where anyone with the file could read it. Now it removes them first from JPEG, PNG, WebP and GIF pictures and MP4 and MOV videos in posts, articles and your profile, without lowering the quality, and photos taken upright stay upright. That includes the GPS tracks and subtitles in which action cameras, dashcams and drones record positions, and the camera's name. Any subtitles in a video go too. HDR photos are sent in standard range. A file it can't clean isn't uploaded, and Satori says so. WebM and MKV videos aren't cleaned yet (#150).
