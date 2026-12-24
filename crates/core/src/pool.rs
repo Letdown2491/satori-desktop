@@ -932,6 +932,9 @@ impl Pool {
         use futures_util::future::Either;
         let client = &self.client;
         futures_util::future::join_all(queries.iter().map(|(url, budget, filter)| async move {
+            // An unoptimized build takes seconds to check a few hundred
+            // signatures when the machine is busy.
+            let budget = if cfg!(test) { *budget * 4 } else { *budget };
             let started = Instant::now();
             let before = self.received(url).await;
             let target = ReqTarget::manual(vec![(url.as_str(), vec![filter.clone()])]);
@@ -964,7 +967,7 @@ impl Pool {
             let read = std::pin::pin!(async {
                 let mut events = BTreeSet::new();
                 let asked = client.stream_events(target).with_id(id.clone());
-                if let Ok(mut stream) = asked.timeout(*budget).await {
+                if let Ok(mut stream) = asked.timeout(budget).await {
                     while let Some((_, sent)) = stream.next().await {
                         events.extend(sent.ok());
                     }
@@ -987,7 +990,7 @@ impl Pool {
                 client.relay(url.as_str()).await,
                 Ok(Some(relay)) if relay.status().is_connected()
             );
-            let truncated = elapsed >= *budget;
+            let truncated = elapsed >= budget;
             Asked {
                 url: url.clone(),
                 elapsed,

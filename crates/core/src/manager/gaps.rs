@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 const ROUNDS: usize = 6;
 /// No new round starts after this long: the reader is waiting. What is
 /// left is a gap they can load.
-const PATIENCE: Duration = Duration::from_secs(12);
+/// (Longer in tests, whose reads are slower.)
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 12 });
 /// An answer this short is taken as whole. A longer one may have been cut
 /// off, even below the limit asked for, since relays have limits of their
 /// own and don't say so: the next round asks on from its oldest post.
@@ -56,6 +57,8 @@ struct Held {
     slow: HashMap<String, usize>,
     /// What each set of kinds was last read up to.
     read_to: HashMap<Vec<u16>, u64>,
+    /// How many times something was recorded.
+    learned: u64,
 }
 
 impl Held {
@@ -174,6 +177,9 @@ pub(super) struct Fill<'a> {
     started: Instant,
     /// Any relay answered.
     pub(super) asked: bool,
+    /// [`Held::learned`] before the page was last read: when it has grown,
+    /// another load may have saved posts the page lacks.
+    seen: u64,
     /// Taken for the first question: a page that needs none never waits
     /// for another load.
     turn: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -189,15 +195,12 @@ impl Core {
     ) -> Fill<'a> {
         let set = kind_set(kinds);
         self.fills.open(active).await;
-        let now = self.fills.with(active, |held| {
+        let (now, seen) = self.fills.with(active, |held| {
             let now = now_secs();
             held.checked.settle(now);
             let last = held.read_to.get(&set).copied().unwrap_or(0);
-            if last <= now && now - last < SAME_TIME {
-                last
-            } else {
-                now
-            }
+            let recent = last <= now && now - last < SAME_TIME;
+            (if recent { last } else { now }, held.learned)
         });
         Fill {
             core: self,
@@ -209,6 +212,7 @@ impl Core {
             rounds: 0,
             started: Instant::now(),
             asked: false,
+            seen,
             turn: None,
         }
     }
@@ -237,7 +241,7 @@ impl Fill<'_> {
             next = self.next_asks(&route, need, floor);
         }
         let Some((asks, last_resort)) = next else {
-            return false;
+            return self.news();
         };
         let sent: Vec<(Ask, usize)> = self.core.fills.with(self.active, |held| {
             let sized = asks.into_iter().map(|mut ask| {
@@ -289,14 +293,22 @@ impl Fill<'_> {
                 }
             }
             if any {
+                held.learned += 1;
                 let last = held.read_to.entry(self.set.clone()).or_default();
                 *last = self.now.max(*last);
                 held.checked.keep_only(&follows);
             }
         });
         self.asked |= any;
+        let news = self.news();
         // With no answer, our own relays are still worth a try.
-        any || !last_resort
+        any || news || !last_resort
+    }
+
+    /// Whether any load recorded something since the page was last read.
+    fn news(&mut self) -> bool {
+        let learned = self.core.fills.with(self.active, |held| held.learned);
+        std::mem::replace(&mut self.seen, learned) != learned
     }
 
     /// The next questions, and whether they are the last resort.

@@ -581,8 +581,21 @@ fn mp4(mut b: Vec<u8>) -> Option<Vec<u8>> {
         }
         at = atom.2;
     }
+    // The index only says where everything is when nothing is in fragments.
+    if in_fragments.is_empty() {
+        forget_strays(&mut b, &media, &private)?;
+    }
     // A data track that goes on in fragments isn't followed there.
     if !index || in_fragments.iter().any(|id| private.ids.contains(id)) {
+        return None;
+    }
+    // More than the file holds means the index points at the same bytes over
+    // and over, which would take forever to go through.
+    let mut total = 0usize;
+    for part in &private.places {
+        total = total.checked_add(part.len())?;
+    }
+    if total > b.len() {
         return None;
     }
     for part in private.places {
@@ -602,12 +615,52 @@ struct DataTracks {
     ids: Vec<usize>,
     /// Their samples in the file.
     places: Vec<std::ops::Range<usize>>,
+    /// The samples of the tracks that stay, or `None` if one of them can't
+    /// be read. `true`: they may be longer than the index says.
+    kept: Option<Vec<(std::ops::Range<usize>, bool)>>,
 }
 
-/// Clean the index. Tracks that are neither picture, sound nor text hold
-/// data: positions, sensor readings, the time of day. Their boxes are
+/// Zero what is between the samples: some dashcams put positions there,
+/// where no track points to them.
+fn forget_strays(
+    b: &mut [u8],
+    media: &[std::ops::Range<usize>],
+    tracks: &DataTracks,
+) -> Option<()> {
+    let kept = tracks.kept.as_ref()?;
+    let mut starts: Vec<usize> = kept.iter().map(|(r, _)| r.start).collect();
+    starts.extend(tracks.places.iter().map(|r| r.start));
+    starts.sort_unstable();
+    let mut keep: Vec<std::ops::Range<usize>> = kept
+        .iter()
+        .map(|(r, longer)| {
+            let next = starts.get(starts.partition_point(|s| *s <= r.start));
+            let end = next.copied().unwrap_or(usize::MAX);
+            r.start..if *longer { r.end.max(end) } else { r.end }
+        })
+        .collect();
+    keep.sort_unstable_by_key(|r| r.start);
+    for m in media {
+        let mut at = m.start;
+        for r in keep.iter().filter(|r| r.start < m.end) {
+            if r.start > at {
+                b[at..r.start].fill(0);
+            }
+            at = at.max(r.end);
+        }
+        if at < m.end {
+            b[at..m.end].fill(0);
+        }
+    }
+    Some(())
+}
+
+/// Clean the index. Tracks that are neither picture nor sound hold data:
+/// positions, sensor readings, the time of day. So do subtitles, where
+/// drones write where they and their pilot are. Their boxes are
 /// blanked, and `private` gets the places in the file they point to.
 fn clean_index(b: &mut [u8], index: Atom, private: &mut DataTracks) -> Option<()> {
+    let mut kept = Some(Vec::new());
     let mut at = index.1;
     while index.2 - at >= 8 {
         let atom = atom_at(b, at, index.2)?;
@@ -616,13 +669,28 @@ fn clean_index(b: &mut [u8], index: Atom, private: &mut DataTracks) -> Option<()
             let hdlr = child(b, mdia, b"hdlr")?;
             let handler: [u8; 4] = b[..hdlr.2].get(hdlr.1 + 8..hdlr.1 + 12)?.try_into().ok()?;
             let samples = child(b, mdia, b"minf").and_then(|minf| child(b, minf, b"stbl"));
+            let keeps = matches!(&handler, b"vide" | b"auxv" | b"pict" | b"soun" | b"clcp");
+            if keeps {
+                let places = samples.and_then(|s| sample_places(b, s));
+                // Old QuickTime sound counts each sample as one byte,
+                // however long it is.
+                let longer = &handler == b"soun"
+                    && samples
+                        .and_then(|s| child(b, s, b"stsz"))
+                        .and_then(|t| u32_at(b, t.1 + 4))
+                        .is_some_and(|size| size > 0);
+                kept = kept.zip(places).map(|(mut all, places)| {
+                    all.extend(places.into_iter().map(|r| (r, longer)));
+                    all
+                });
+            }
             match &handler {
                 b"vide" | b"auxv" | b"pict" => {
                     if let Some(stsd) = samples.and_then(|s| child(b, s, b"stsd")) {
                         forget_encoder(b, stsd)?;
                     }
                 }
-                b"soun" | b"text" | b"sbtl" | b"subt" | b"clcp" => {}
+                _ if keeps => {}
                 _ => {
                     // The track's number is after its two times.
                     let tkhd = child(b, atom, b"tkhd")?.1;
@@ -635,6 +703,7 @@ fn clean_index(b: &mut [u8], index: Atom, private: &mut DataTracks) -> Option<()
         }
         at = atom.2;
     }
+    private.kept = kept;
     clean_atoms(b, index)
 }
 
@@ -1022,6 +1091,13 @@ mod tests {
     /// `secret` true: with a location everywhere one can be. False: what
     /// cleaning it should give.
     fn video(secret: bool) -> Vec<u8> {
+        let pictures = b"the pictures";
+        let found = video_at(secret, 0);
+        let at = found.windows(12).position(|w| w == pictures).unwrap();
+        video_at(secret, at as u32)
+    }
+
+    fn video_at(secret: bool, at: u32) -> Vec<u8> {
         let zeros = [0u8; SECRET.len()];
         let private = |kind: &[u8; 4]| {
             if secret {
@@ -1055,7 +1131,18 @@ mod tests {
                                 &[
                                     &atom(b"mdhd", &[&[0; 4], &time[..8]]),
                                     &hdlr(b"vide", secret),
-                                    &atom(b"minf", &[&atom(b"stbl", &[&stsd(secret)])]),
+                                    &atom(
+                                        b"minf",
+                                        &[&atom(
+                                            b"stbl",
+                                            &[
+                                                &stsd(secret),
+                                                &table(b"stsc", &[1], &[1, 1, 1]),
+                                                &table(b"stsz", &[12, 1], &[]),
+                                                &table(b"stco", &[1], &[at]),
+                                            ],
+                                        )],
+                                    ),
                                     &private(b"udta"),
                                 ],
                             ),
@@ -1114,7 +1201,16 @@ mod tests {
                 };
                 atom(b"trak", &[&atom(b"tkhd", &[&[0; 12], id]), &mdia])
             };
-            let picture = atom(b"stbl", &[&stsd(false)]);
+            // The bytes between those chunks.
+            let picture = atom(
+                b"stbl",
+                &[
+                    &stsd(false),
+                    &table(b"stsc", &[1], &[1, 1, 1]),
+                    &table(b"stsz", &[0, 3], &[4, 4, 3]),
+                    &table(b"stco", &[3], &[at + 6, at + 16, at + 26]),
+                ],
+            );
             [
                 atom(b"ftyp", &[b"isom"]),
                 atom(b"moov", &[&trak(b"vide", &picture), &trak(handler, &stbl)]),
@@ -1129,7 +1225,7 @@ mod tests {
 
     #[test]
     fn a_track_of_positions_goes_with_its_data() {
-        for data in [b"meta", b"camm", b"tmcd"] {
+        for data in [b"meta", b"camm", b"tmcd", b"text", b"sbtl"] {
             let dirty = with_track(data, b"", 0);
             let out = clean(dirty.clone(), "video/mp4").unwrap();
             assert_eq!(out.len(), dirty.len());
@@ -1153,11 +1249,50 @@ mod tests {
                 let _ = clean(dirty[..cut].to_vec(), "video/mp4");
             }
         }
-        // Sound and subtitles stay.
-        for kept in [b"soun", b"sbtl"] {
-            let whole = with_track(kept, b"", 0);
-            assert_eq!(*clean(whole.clone(), "video/mp4").unwrap(), *whole);
-        }
+        // Sound stays.
+        let whole = with_track(b"soun", b"", 0);
+        assert_eq!(*clean(whole.clone(), "video/mp4").unwrap(), *whole);
+    }
+
+    #[test]
+    fn what_no_track_points_to_is_zeroed() {
+        let stray = atom(b"mdat", &[SECRET]);
+        let out = clean(with_track(b"soun", &stray, 0), "video/mp4").unwrap();
+        let gone = atom(b"mdat", &[&[0; SECRET.len()]]);
+        assert_eq!(*out, *with_track(b"soun", &gone, 0));
+
+        // Sound that may be longer than it says stays up to the next chunk.
+        let tracks = |longer| DataTracks {
+            kept: Some(vec![(2..3, longer), (6..8, false)]),
+            ..DataTracks::default()
+        };
+        let media = [1..5, 5..10];
+        let mut b = *b"0123456789";
+        forget_strays(&mut b, &media, &tracks(true)).unwrap();
+        assert_eq!(&b, b"0\x00234567\0\0");
+        forget_strays(&mut b, &media, &tracks(false)).unwrap();
+        assert_eq!(&b, b"0\x002\0\0\x0067\0\0");
+        // A track whose samples can't be found: refuse.
+        assert!(forget_strays(&mut b, &media, &DataTracks::default()).is_none());
+    }
+
+    #[test]
+    fn an_index_that_repeats_itself_is_refused() {
+        // Three chunks, all at the start of the same thousand bytes.
+        let build = |size: u32| {
+            let body = [9; 1000];
+            let mut b = with_track(b"camm", &atom(b"mdat", &[&body]), 0);
+            let place = b.windows(1000).position(|w| w == body).unwrap() as u32;
+            let last = |b: &[u8], name: &[u8]| b.windows(4).rposition(|w| w == name).unwrap();
+            let (sizes, chunks) = (last(&b, b"stsz") + 8, last(&b, b"stco") + 12);
+            b[sizes..sizes + 4].copy_from_slice(&size.to_be_bytes());
+            for row in 0..3 {
+                b[chunks + row * 4..][..4].copy_from_slice(&place.to_be_bytes());
+            }
+            b
+        };
+        assert!(clean(build(100), "video/mp4").is_ok());
+        assert!(clean(build(500), "video/mp4").is_err());
     }
 
     #[test]

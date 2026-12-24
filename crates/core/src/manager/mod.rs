@@ -2101,12 +2101,13 @@ impl Core {
 
     /// `who`'s media servers (kind 10063), looked up once in a while: a
     /// feed with several dead pictures from one author asks once. `None`
-    /// when no relay can be asked now. An empty answer is kept only
-    /// briefly, since a slow relay looks the same.
+    /// when no relay could say. An empty answer is kept only briefly,
+    /// since a relay we didn't hear from may have a list.
     async fn media_servers_of(&self, who: PublicKey) -> Option<Vec<String>> {
         const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
         const NONE_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
         const KEPT: usize = 500;
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
         if let Some((servers, at)) = self.media_servers.lock().get(&who)
             && at.elapsed()
                 < if servers.is_empty() {
@@ -2118,18 +2119,17 @@ impl Core {
             return Some(servers.clone());
         }
         let active = self.active().await.ok()?;
-        if !active.pool.any_connected().await {
-            return None;
-        }
+        let relays = active.pool.read_relays();
         let filter = Filter::new()
             .author(who)
             .kind(Kind::Custom(crate::upload::KIND_BLOSSOM_LIST))
             .limit(1);
-        let servers = active
-            .pool
-            .get(filter)
-            .await
-            .ok()?
+        let got = active.pool.fetch_answered(&relays, filter, BUDGET).await;
+        if got.events.is_empty() && got.answered == 0 {
+            return None;
+        }
+        let servers = got
+            .events
             .into_iter()
             .max_by_key(|ev| ev.created_at)
             .map(|ev| server_tags(&ev))
@@ -2184,13 +2184,13 @@ impl Core {
 mod linked_tests {
     use super::*;
     use crate::media::MediaError;
-    use crate::test_relay::pool_with_mock;
+    use crate::test_relay::{Mode, pool_with_mock};
 
     /// With no relay to ask for the poster's servers, a linked picture may
     /// still turn up. Once a relay says there's no list, it won't.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_linked_picture_is_only_given_up_on_after_asking() {
-        let (_guard, _mock, pool, url) = pool_with_mock("linked").await;
+        let (_guard, mock, pool, url) = pool_with_mock("linked").await;
         pool.only_read(&url);
         let me = Keys::generate();
         let (core, active) = drafts::tests::signed_in(pool, &url, &me);
@@ -2200,6 +2200,12 @@ mod linked_tests {
         let away = core.find_linked(&link, parsed.clone(), Some(me.public_key()));
         assert_eq!(away.await.err(), Some(MediaError::Transient));
         *core.active.lock() = Some(active.clone());
+        for mode in [Mode::Silent, Mode::Closes] {
+            mock.set_mode(mode);
+            let unheard = core.find_linked(&link, parsed.clone(), Some(me.public_key()));
+            assert_eq!(unheard.await.err(), Some(MediaError::Transient));
+        }
+        mock.set_mode(Mode::Normal);
         let asked = core.find_linked(&link, parsed, Some(me.public_key()));
         assert_eq!(asked.await.err(), Some(MediaError::NotMedia));
         drafts::tests::finish(core, active).await;

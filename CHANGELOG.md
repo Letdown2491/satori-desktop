@@ -8,7 +8,7 @@ truth, not the other way around).
 
 ## Unreleased
 
-Pictures and videos no longer carry private details when you upload them. Phones often record where and when they were taken and on what device, and Satori sent all of that to your media server, where anyone with the file could read it. Now it removes them first from JPEG, PNG, WebP and GIF pictures and MP4 and MOV videos in posts, articles and your profile, without lowering the quality, and photos taken upright stay upright. That includes the GPS tracks action cameras and drones record inside a video, and the camera's name. HDR photos are sent in standard range. A file it can't clean isn't uploaded, and Satori says so. WebM and MKV videos aren't cleaned yet (#150).
+Pictures and videos no longer carry private details when you upload them. Phones often record where and when they were taken and on what device, and Satori sent all of that to your media server, where anyone with the file could read it. Now it removes them first from JPEG, PNG, WebP and GIF pictures and MP4 and MOV videos in posts, articles and your profile, without lowering the quality, and photos taken upright stay upright. That includes the GPS tracks and subtitles in which action cameras, dashcams and drones record positions, and the camera's name. Any subtitles in a video go too. HDR photos are sent in standard range. A file it can't clean isn't uploaded, and Satori says so. WebM and MKV videos aren't cleaned yet (#150).
 
 Pictures linked with a `blossom:` address now show in posts and the lightbox, instead of a long line of text. These links name a file rather than a website, so Satori looks for it on the servers the link suggests, then on the poster's own, and only shows a file that is exactly the one named (#151).
 

@@ -122,18 +122,10 @@ impl Checked {
     }
 
     /// The clock was ahead when something was recorded, and has been put
-    /// right: nothing after `now` can have been checked.
+    /// right. When that really was isn't known, so it doesn't count.
     pub fn settle(&mut self, now: u64) {
         for of in self.sets.iter_mut().flat_map(|(_, r)| r.values_mut()) {
-            for entry in of.values_mut().filter(|e| e.at > now) {
-                entry.at = now;
-                for spans in [&mut entry.spans, &mut entry.due] {
-                    spans.retain(|s| s.0 <= now);
-                    if let Some(last) = spans.last_mut() {
-                        last.1 = last.1.min(now);
-                    }
-                }
-            }
+            of.retain(|_, entry| entry.at <= now);
         }
     }
 
@@ -549,13 +541,12 @@ mod tests {
         let ahead = NOW + 7 * 3600;
         c.record(K, "a", &who, (0, ahead), ahead);
         c.settle(NOW);
+        assert_eq!(c.gaps(K, &who, (0, NOW)), [(0, NOW)]);
+        assert_eq!(c.plan(K, &r, (0, NOW), 0, NOW), [ask("a", &who, (0, NOW))]);
+        // One made with a right clock stays.
+        c.record(K, "a", &who, (0, NOW), NOW);
+        c.settle(NOW);
         assert_eq!(c.plan(K, &r, (0, NOW), 0, NOW), []);
-        let soon = NOW + 60;
-        assert_eq!(c.gaps(K, &who, (0, soon)), [(NOW + 1, soon)]);
-        assert_eq!(
-            c.plan(K, &r, (0, soon), 0, soon),
-            [ask("a", &who, (NOW + 1, soon))]
-        );
     }
 
     #[test]

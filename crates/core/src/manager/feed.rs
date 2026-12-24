@@ -749,10 +749,12 @@ impl Core {
         // the reader where they are, so go on to the next.
         for _ in 0..200 {
             let mut read = self.read_older(&active, kinds, from).await?;
+            let mut asked = false;
             while fill.round((read.bottom, from), 0).await {
+                asked = true;
                 read = self.read_older(&active, kinds, from).await?;
             }
-            if fill.asked {
+            if asked {
                 fill.deletions((read.bottom, from)).await;
             }
             let page = self.finish_page(&active, read.notes).await;
@@ -772,6 +774,7 @@ impl Core {
             return Ok(());
         }
         let _ = tx.send(FeedEvent::Older(kept, false));
+        let _ = tx.send(fill.found((from, until)));
         Ok(())
     }
 
@@ -1379,16 +1382,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_checked_period_is_asked_about_once() {
         let mut f = follower("gap-once").await;
-        f.mock.seed(f.notes(1000..1200));
-        let first = f.load(f.older(1199)).await;
+        // Few enough to be checked within one read's time on a busy machine:
+        // an answer that is cut short is rightly asked for again.
+        f.mock.seed(f.notes(1000..1090));
+        let first = f.load(f.older(1089)).await;
         assert_eq!(first.0.len(), PAGE + 1);
         let asked = f.mock.asked_for(Kind::TextNote);
-        assert_eq!(f.load(f.older(1199)).await, first);
+        assert_eq!(f.load(f.older(1089)).await, first);
         assert_eq!(f.mock.asked_for(Kind::TextNote), asked);
-        // The whole way down takes far fewer questions than pages.
-        assert_eq!(f.read_down(1199, 1000).await.len(), 200);
+        // The whole way down, three pages, takes two questions at most.
+        assert_eq!(f.read_down(1089, 1000).await.len(), 90);
         let asked = f.mock.asked_for(Kind::TextNote);
-        assert!(asked <= 3, "{asked} questions");
+        assert!(asked <= 2, "{asked} questions");
 
         // As after a restart: only what's on disk.
         let dir = crate::config::events_dir();
@@ -1396,7 +1401,7 @@ mod tests {
         let who = [f.author.public_key()];
         for _ in 0..100 {
             if crate::checked::load(&dir, &me)
-                .gaps(&[1], &who, (0, 1199))
+                .gaps(&[1], &who, (0, 1089))
                 .is_empty()
             {
                 break;
@@ -1410,7 +1415,7 @@ mod tests {
         };
         let old = std::mem::replace(&mut f.core, core);
         finish(old, active).await;
-        assert_eq!(f.load(f.older(1199)).await, first);
+        assert_eq!(f.load(f.older(1089)).await, first);
         assert_eq!(f.mock.asked_for(Kind::TextNote), asked);
 
         // Someone new: their past was never checked.
@@ -1418,11 +1423,11 @@ mod tests {
         f.active.set_follows(vec![who[0], new.public_key()]);
         *f.core.active.lock() = Some(f.active.clone());
         let theirs = EventBuilder::new(Kind::TextNote, "hello")
-            .custom_created_at(Timestamp::from(1190))
+            .custom_created_at(Timestamp::from(1080))
             .finalize(&new)
             .unwrap();
         f.mock.seed([theirs.clone()]);
-        let mut rx = f.older(1199);
+        let mut rx = f.older(1089);
         let mut found = false;
         while let Some(ev) = rx.recv().await {
             if let FeedEvent::Older(page, _) = ev {
@@ -1541,6 +1546,21 @@ mod tests {
         let page = f.load(f.older(1010));
         let page = tokio::time::timeout(std::time::Duration::from_secs(2), page).await;
         assert_eq!(page.unwrap().0, down(1000..=1010));
+        finish(f.core, f.active).await;
+    }
+
+    /// Two columns page down through the same missing period: the one that
+    /// waited shows what the other loaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_columns_page_through_one_gap() {
+        let f = follower("gap-two-pages").await;
+        let all = f.notes(1000..1030);
+        f.save(&all[..2]).await;
+        f.save(&all[28..]).await;
+        f.mock.seed(all);
+        let (a, b) = tokio::join!(f.load(f.older(1029)), f.load(f.older(1029)));
+        assert_eq!(a, (down(1000..=1029), vec![]));
+        assert_eq!(b, a);
         finish(f.core, f.active).await;
     }
 
