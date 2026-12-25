@@ -20,6 +20,7 @@ use gpui::{
     WrappedLine, actions, div, fill, hsla, prelude::*, px, relative, rgb, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroize;
 
 use crate::theme;
 
@@ -158,6 +159,21 @@ pub struct Input {
     /// dismissible strip in the hosting pane. Off for fields that
     /// legitimately take a key (the login door).
     pub tripwire: bool,
+    /// A whole number, shown with thousands separators (D188). The commas
+    /// are in `content`; [`Input::amount`] reads the number.
+    amount: bool,
+    /// Where a decimal point was typed in an amount. What follows it isn't
+    /// part of the amount.
+    point: Option<usize>,
+    /// Its name for screen readers, when the placeholder doesn't say it.
+    name: Option<&'static str>,
+    /// The line sits in the middle of the field: the zap sheet's amount.
+    pub centered: bool,
+    /// Shows `*` for every letter, and can't be copied.
+    pub masked: bool,
+    /// What's typed is wiped from memory when it changes or goes away:
+    /// recovery words, a wallet's connection string.
+    pub secret: bool,
     /// The composer's `:`-emoji typeahead owns Enter while its strip is
     /// open (it inserts the shortcode); this field must not add a newline
     /// under it. The composer sets it from detect_emoji every frame.
@@ -208,6 +224,72 @@ fn splice(text: &str, range: &Range<usize>, new: &str) -> (String, usize) {
     )
 }
 
+/// `text` with every letter hidden. Each byte becomes one `*`, so a place in
+/// the text is the same place in the mask. Spaces stay: how many words there
+/// are is worth seeing.
+fn mask(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let shown = if c.is_whitespace() && c.is_ascii() {
+                c
+            } else {
+                '*'
+            };
+            std::iter::repeat_n(shown, c.len_utf8())
+        })
+        .collect()
+}
+
+/// The most digits an amount can have: a Scruple wallet holds at most
+/// 10,000,000,000 grains.
+const AMOUNT_DIGITS: usize = 11;
+
+/// Types `new` into an amount: the text, the caret, and where a decimal point
+/// was typed. "0.5" isn't 5, so digits right after a point do nothing.
+fn type_amount(
+    content: &str,
+    range: &Range<usize>,
+    new: &str,
+    point: Option<usize>,
+) -> (String, usize, Option<usize>) {
+    if !new.is_empty() && range.is_empty() && point == Some(range.start) {
+        return (content.to_string(), range.start, point);
+    }
+    let whole = new.split('.').next().unwrap_or_default();
+    let (text, caret) = splice(content, range, whole);
+    let (text, caret) = regroup(&text, caret);
+    (text, caret, new.contains('.').then_some(caret))
+}
+
+/// Keeps an amount's digits, groups them by thousands, and puts the caret
+/// after the same digit as before.
+fn regroup(text: &str, caret: usize) -> (String, usize) {
+    let is_digit = |c: &char| c.is_ascii_digit();
+    let mut digits: String = text.chars().filter(is_digit).collect();
+    let mut before = text[..clamp_offset(text, caret)]
+        .chars()
+        .filter(is_digit)
+        .count();
+    let zeros = digits.len() - digits.trim_start_matches('0').len();
+    // A lone zero can stay.
+    let zeros = zeros.min(digits.len().saturating_sub(1));
+    digits.drain(..zeros);
+    digits.truncate(AMOUNT_DIGITS);
+    before = before.saturating_sub(zeros).min(digits.len());
+    let mut out = String::new();
+    let mut at = 0;
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+        if i + 1 == before {
+            at = out.len();
+        }
+    }
+    (out, at)
+}
+
 /// The tripwire's shared alert (true = show the strip). A bool global, not
 /// per-entity state: the paste happens inside the Input entity, the strip
 /// renders in the pane around it. Carries NO pasted value — the key never
@@ -245,6 +327,12 @@ impl Input {
             blink_epoch: 0,
             caret_on: true,
             tripwire: false,
+            amount: false,
+            point: None,
+            name: None,
+            centered: false,
+            masked: false,
+            secret: false,
             suppress_newline: false,
             single_paragraph: false,
             goal_x: None,
@@ -279,9 +367,65 @@ impl Input {
         i.placeholder(placeholder)
     }
 
+    /// A field for an amount of sats or grains.
+    pub fn amount_line(name: &'static str, cx: &mut Context<Self>) -> Self {
+        let mut i = Self::single_line("0", cx);
+        i.name = Some(name);
+        i.amount = true;
+        i.tab_stop()
+    }
+
+    /// Tab stops here, in the views that move the focus with Tab (pay.rs).
+    pub fn tab_stop(mut self) -> Self {
+        self.focus_handle = self.focus_handle.clone().tab_stop(true);
+        self
+    }
+
+    /// The Paste button next to a field: the clipboard replaces what's there.
+    pub fn paste_all(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if self.tripwire && looks_like_nsec(&text) {
+            cx.update_global::<NsecWarn, _>(|w, _| w.0 = true);
+        } else {
+            self.set_text(text.trim(), cx);
+        }
+        cx.notify();
+    }
+
+    /// The number in an amount field. Zero when it's empty.
+    pub fn amount(&self) -> u64 {
+        let digits: String = self.content.chars().filter(char::is_ascii_digit).collect();
+        digits.parse().unwrap_or(0)
+    }
+
+    /// Put a number in an amount field, selected, so typing replaces it.
+    pub fn seed_amount(&mut self, amount: u64, cx: &mut Context<Self>) {
+        self.seed(&satori_core::scruple::grouped(amount), cx);
+    }
+
+    /// Every edit of the text goes through here.
+    fn replace_content(&mut self, new: String) {
+        if self.secret {
+            self.content.zeroize();
+        }
+        self.content = new;
+        self.point = None;
+    }
+
+    /// What's painted: the text itself, or its mask.
+    fn shown(&self) -> String {
+        if self.masked {
+            mask(&self.content)
+        } else {
+            self.content.clone()
+        }
+    }
+
     /// Replace the whole buffer, caret at the end (draft restore).
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.content = text.to_string();
+        self.replace_content(text.to_string());
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
@@ -588,7 +732,7 @@ impl Input {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[clamp_range(&self.content, &self.selected_range)].to_string(),
             ));
@@ -596,7 +740,7 @@ impl Input {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[clamp_range(&self.content, &self.selected_range)].to_string(),
             ));
@@ -621,7 +765,7 @@ impl Input {
 
     fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let (content, caret) = splice(&self.content, &self.selected_range, text);
-        self.content = content;
+        self.replace_content(content);
         self.selected_range = caret..caret;
         self.restart_blink(cx);
         self.reveal_caret();
@@ -630,7 +774,7 @@ impl Input {
 
     /// Empty the field and reset the cursor (an add-row after Add).
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.content.clear();
+        self.replace_content(String::new());
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.scroll_x = px(0.);
@@ -668,6 +812,7 @@ impl Input {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = clamp_offset(&self.content, offset);
+        self.point = None;
         self.selected_range = offset..offset;
         self.restart_blink(cx);
         self.reveal_caret();
@@ -862,7 +1007,12 @@ impl EntityInputHandler for Input {
     ) -> Option<String> {
         let range = clamp_range(&self.content, &self.range_from_utf16(&range_utf16));
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        let text = &self.content[range];
+        Some(if self.masked {
+            mask(text)
+        } else {
+            text.to_string()
+        })
     }
 
     fn selected_text_range(
@@ -911,8 +1061,14 @@ impl EntityInputHandler for Input {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        let (content, caret) = splice(&self.content, &range, new_text);
-        self.content = content;
+        let (content, caret, point) = if self.amount {
+            type_amount(&self.content, &range, new_text, self.point)
+        } else {
+            let (content, caret) = splice(&self.content, &range, new_text);
+            (content, caret, None)
+        };
+        self.replace_content(content);
+        self.point = point;
         self.selected_range = caret..caret;
         self.marked_range.take();
         self.restart_blink(cx);
@@ -935,7 +1091,7 @@ impl EntityInputHandler for Input {
         let range = clamp_range(&self.content, &range);
 
         let (content, _) = splice(&self.content, &range, new_text);
-        self.content = content;
+        self.replace_content(content);
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
@@ -1083,6 +1239,7 @@ impl Element for InputElement {
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let multiline = input.multiline;
+        let centered = input.centered;
         let mut scroll_x = input.scroll_x;
         let caret_visible = input.caret_on && input.focus_handle.is_focused(window);
         let style = window.text_style();
@@ -1100,7 +1257,7 @@ impl Element for InputElement {
         let display_text: SharedString = if empty {
             input.placeholder.clone()
         } else {
-            input.content.clone().into()
+            input.shown().into()
         };
 
         // One shaped block per paragraph ('\n'-separated).
@@ -1172,6 +1329,10 @@ impl Element for InputElement {
                 scroll_x = (caret - vis + px(24.)).min(scroll_max).max(px(0.));
             }
             scroll_x = scroll_x.min(scroll_max);
+            // A line shorter than the field is shifted right instead.
+            if centered && para.line.width() < vis {
+                scroll_x = (para.line.width() - vis) / 2.;
+            }
             let scrolled = scroll_x;
             self.input.update(cx, |input, _| input.scroll_x = scrolled);
         }
@@ -1378,6 +1539,15 @@ impl Render for Input {
             self.caret_on = true;
         }
         div()
+            .id(("input", cx.entity_id()))
+            .role(gpui::Role::TextInput)
+            .aria_label(match self.name {
+                Some(name) => name.into(),
+                None => self.placeholder.clone(),
+            })
+            .when(!self.masked && !self.secret, |d| {
+                d.aria_value(self.content.clone())
+            })
             .flex()
             .key_context("Input")
             .track_focus(&self.focus_handle)
@@ -1418,6 +1588,14 @@ impl Render for Input {
     }
 }
 
+impl Drop for Input {
+    fn drop(&mut self) {
+        if self.secret {
+            self.content.zeroize();
+        }
+    }
+}
+
 impl Focusable for Input {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -1426,7 +1604,50 @@ impl Focusable for Input {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_offset, clamp_range, splice, split_emoji_runs};
+    use super::{clamp_offset, clamp_range, mask, regroup, splice, split_emoji_runs, type_amount};
+
+    #[test]
+    fn amounts_are_grouped_and_the_caret_stays_with_its_digit() {
+        let at_end = |t: &str| regroup(t, t.len());
+        assert_eq!(at_end("1000"), ("1,000".into(), 5));
+        assert_eq!(at_end("12,3456"), ("123,456".into(), 7));
+        assert_eq!(at_end(""), (String::new(), 0));
+        assert_eq!(at_end("0"), ("0".into(), 1));
+        assert_eq!(at_end("007"), ("7".into(), 1));
+        assert_eq!(at_end("a1b2 "), ("12".into(), 2));
+        assert_eq!(at_end("123456789012345").0, "12,345,678,901");
+        // A digit typed after the 1 of "1,000".
+        assert_eq!(regroup("12,000", 2), ("12,000".into(), 2));
+        assert_eq!(regroup("15,000,000", 2), ("15,000,000".into(), 2));
+        // Deleting a comma only moves the caret before it.
+        assert_eq!(regroup("1000", 1), ("1,000".into(), 1));
+    }
+
+    #[test]
+    fn what_follows_a_decimal_point_is_ignored() {
+        let type_keys = |keys: &str| {
+            let (mut text, mut caret, mut point) = (String::new(), 0, None);
+            for key in keys.chars() {
+                (text, caret, point) = type_amount(&text, &(caret..caret), &key.to_string(), point);
+            }
+            (text, caret, point)
+        };
+        assert_eq!(type_keys("1.5").0, "1");
+        assert_eq!(type_keys("0.50").0, "0");
+        assert_eq!(type_keys("1500").0, "1,500");
+        assert_eq!(type_amount("", &(0..0), "2.75", None).0, "2");
+        // Replacing or deleting starts over.
+        assert_eq!(type_amount("1", &(0..1), "7", Some(1)).0, "7");
+        assert_eq!(type_amount("12", &(1..2), "", Some(2)).2, None);
+    }
+
+    #[test]
+    fn a_mask_hides_letters_and_keeps_every_offset() {
+        assert_eq!(mask("abandon zoo"), "******* ***");
+        for text in ["pässword 👍 x", "", "a\nb"] {
+            assert_eq!(mask(text).len(), text.len());
+        }
+    }
 
     /// #124: a click inside an empty field's placeholder left the caret at
     /// the placeholder's offset (say 9), and the next keystroke sliced the

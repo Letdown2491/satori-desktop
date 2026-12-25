@@ -39,7 +39,8 @@ impl Core {
 
     /// Connect a `nostr+walletconnect://` URI. Status streams on
     /// subscribe_wallet (Connecting → Ready | ConnectFailed).
-    pub fn connect_wallet(&self, uri: String) {
+    pub fn connect_wallet(&self, uri: impl Into<Zeroizing<String>>) {
+        let uri = uri.into();
         let w = Arc::clone(&self.wallet);
         self.rt.spawn(async move { w.connect(uri).await });
     }
@@ -47,7 +48,15 @@ impl Core {
     /// Disconnect and forget (wallet.json + the secret store entry).
     pub fn disconnect_wallet(&self) {
         let w = Arc::clone(&self.wallet);
-        self.rt.spawn(async move { w.disconnect().await });
+        let was = w.disconnect();
+        self.rt.spawn(async move { w.forget(was).await });
+    }
+
+    /// Asks the Lightning wallet for its balance again. A changed one arrives
+    /// as a status on subscribe_wallet.
+    pub fn refresh_wallet_balance(&self) {
+        let w = Arc::clone(&self.wallet);
+        self.rt.spawn(async move { w.refresh_balance().await });
     }
 
     /// Reconnect a persisted wallet and seed the own-zapped mirror from
@@ -69,6 +78,8 @@ impl Core {
         drop(zapped);
         let w = Arc::clone(&self.wallet);
         self.rt.spawn(async move { w.resume().await });
+        #[cfg(feature = "scruple")]
+        self.scruple.attach(self.pubkey().as_ref());
     }
 
     /// Zap-state lookup for render (the settled bolt).
@@ -168,7 +179,7 @@ impl Core {
         if pendings.is_empty() {
             return Err(WalletEvent::ZapFailed {
                 note,
-                reason: "nothing to retry for this note".into(),
+                reason: "there's nothing to try again".into(),
             });
         }
         // The stored requests replay as-is — re-signing would mint new
@@ -177,26 +188,33 @@ impl Core {
         // corrupt record doesn't block the rest.
         // One in-flight payment per note — the retry reclaims the slot.
         if !self.wallet.claim_flight(&note) {
-            return Err(WalletEvent::ZapFailed {
-                note,
-                reason: "a zap on this note is already in flight".into(),
-            });
+            return Err(WalletEvent::ZapBusy { note });
         }
         let _guard = FlightGuard(&self.wallet, &note);
+        if !self.wallet.is_ready() {
+            // The first try may have gone through.
+            return Err(WalletEvent::ZapUncertain {
+                note: note.clone(),
+                req: pendings[0].req.clone(),
+                msat: pendings[0].msat,
+            });
+        }
+        self.wallet
+            .emit(WalletEvent::ZapStarted { note: note.clone() });
         for record in pendings {
             let signed = match serde_json::from_str::<Event>(&record.event) {
                 Ok(s) => s,
                 Err(_) => {
                     let ev = WalletEvent::ZapFailed {
                         note: note.clone(),
-                        reason: "stored zap request is corrupt".into(),
+                        reason: "the saved zap can't be read".into(),
                     };
                     self.wallet.emit(ev.clone());
                     let _ = tx.send(ev);
                     continue;
                 }
             };
-            self.pay_stored(&record, &signed, tx).await;
+            self.pay_stored(&record, &signed, true, tx).await;
         }
         Ok(())
     }
@@ -213,17 +231,17 @@ impl Core {
         // One in-flight payment per note — the Feather rule (the wallet
         // owns the set; fresh zaps and retries both come through it).
         if !self.wallet.claim_flight(&note_hex) {
-            return Err(WalletEvent::ZapFailed {
-                note: note_hex,
-                reason: "a zap on this note is already in flight".into(),
-            });
+            return Err(WalletEvent::ZapBusy { note: note_hex });
         }
         let _guard = FlightGuard(&self.wallet, &note_hex);
+        self.wallet.emit(WalletEvent::ZapStarted {
+            note: note_hex.clone(),
+        });
 
         if !self.wallet.is_ready() {
             return Err(WalletEvent::ZapFailed {
                 note: note_hex.clone(),
-                reason: "no wallet connected".into(),
+                reason: "your Lightning wallet isn't connected".into(),
             });
         }
         let active = self.active().await.map_err(|e| WalletEvent::ZapFailed {
@@ -259,7 +277,7 @@ impl Core {
         if shares.is_empty() {
             return Err(WalletEvent::ZapFailed {
                 note: note_hex.clone(),
-                reason: "the zap split added up to nothing".into(),
+                reason: "it's too small to split between everyone".into(),
             });
         }
 
@@ -281,7 +299,12 @@ impl Core {
             }
             .ok_or_else(|| WalletEvent::ZapFailed {
                 note: note_hex.clone(),
-                reason: format!("no lightning address for {share_pk}"),
+                reason: if splits.is_empty() {
+                    "they have no Lightning address"
+                } else {
+                    "someone in the split has no Lightning address"
+                }
+                .into(),
             })?;
             let lnurl = wallet::lnurlp_url(&lud).map_err(|e| WalletEvent::ZapFailed {
                 note: note_hex.clone(),
@@ -327,17 +350,17 @@ impl Core {
         let note_hex = who.to_string();
         // One in-flight payment per target — the same Feather rule.
         if !self.wallet.claim_flight(&note_hex) {
-            return Err(WalletEvent::ZapFailed {
-                note: note_hex,
-                reason: "a zap on this profile is already in flight".into(),
-            });
+            return Err(WalletEvent::ZapBusy { note: note_hex });
         }
         let _guard = FlightGuard(&self.wallet, &note_hex);
+        self.wallet.emit(WalletEvent::ZapStarted {
+            note: note_hex.clone(),
+        });
 
         if !self.wallet.is_ready() {
             return Err(WalletEvent::ZapFailed {
                 note: note_hex.clone(),
-                reason: "no wallet connected".into(),
+                reason: "your Lightning wallet isn't connected".into(),
             });
         }
         let active = self.active().await.map_err(|e| WalletEvent::ZapFailed {
@@ -409,7 +432,7 @@ impl Core {
             event: serde_json::to_string(&signed).unwrap_or_default(),
         };
         wallet::ledger_update(record.clone());
-        self.pay_stored(&record, &signed, tx).await;
+        self.pay_stored(&record, &signed, false, tx).await;
         Ok(())
     }
 
@@ -493,16 +516,29 @@ impl Core {
         self: &Arc<Self>,
         record: &wallet::ZapRecord,
         signed: &Event,
+        may_be_paid: bool,
         tx: &mpsc::UnboundedSender<WalletEvent>,
     ) {
         if let Err(ev) = self.pay_stored_inner(record, signed, tx).await {
+            // The last try may have gone through, so this one failing doesn't
+            // mean nothing was paid. The record stays.
+            let ev = if may_be_paid {
+                wallet::ledger_set_state(&record.req, wallet::ZapState::Uncertain);
+                WalletEvent::ZapUncertain {
+                    note: record.note.clone(),
+                    req: record.req.clone(),
+                    msat: record.msat,
+                }
+            } else {
+                wallet::ledger_remove(&record.req);
+                ev
+            };
             self.wallet.emit(ev.clone());
             let _ = tx.send(ev);
         }
     }
 
-    /// `pay_stored`'s steps. An `Err` is a definite failure before any
-    /// invoice existed, so nothing was paid and the record is gone.
+    /// `pay_stored`'s steps. An `Err` means this try paid nothing.
     async fn pay_stored_inner(
         self: &Arc<Self>,
         record: &wallet::ZapRecord,
@@ -520,33 +556,23 @@ impl Core {
             .iter()
             .find(|t| t.as_slice().first().map(String::as_str) == Some("lnurl"))
             .and_then(|t| t.as_slice().get(1).cloned())
-            .ok_or_else(|| {
-                wallet::ledger_remove(&req);
-                WalletEvent::ZapFailed {
-                    note: note.clone(),
-                    reason: "zap request has no lnurl tag".into(),
-                }
-            })?;
-        let endpoint = wallet::lnurlp_url(&lnurl_tag).map_err(|e| {
-            wallet::ledger_remove(&req);
-            WalletEvent::ZapFailed {
+            .ok_or_else(|| WalletEvent::ZapFailed {
                 note: note.clone(),
-                reason: e,
-            }
+                reason: "the saved zap can't be read".into(),
+            })?;
+        let endpoint = wallet::lnurlp_url(&lnurl_tag).map_err(|e| WalletEvent::ZapFailed {
+            note: note.clone(),
+            reason: e,
         })?;
-        // No invoice yet → nothing CAN have been paid: a definite LNURL
-        // error erases the record, the user just taps again.
         let callback = match wallet::fetch_lnurlp(&endpoint).await {
             Ok(cb) => cb,
             Err(e) => {
-                wallet::ledger_remove(&req);
                 return Err(WalletEvent::ZapFailed { note, reason: e });
             }
         };
         let bolt11 = match wallet::fetch_zap_invoice(&callback, record.msat, signed).await {
             Ok(pr) => pr,
             Err(e) => {
-                wallet::ledger_remove(&req);
                 return Err(WalletEvent::ZapFailed { note, reason: e });
             }
         };
@@ -564,6 +590,7 @@ impl Core {
                 };
                 self.wallet.emit(ev.clone());
                 let _ = tx.send(ev);
+                self.refresh_wallet_balance();
                 // The watch keys off the request's own geometry: the e
                 // tag read off the SIGNED REQUEST (note zaps carry one;
                 // profile zaps don't — a pubkey-hex ledger key parses as
@@ -597,17 +624,11 @@ impl Core {
                 let _ = tx.send(ev);
                 Ok(())
             }
-            Err(e) => {
-                // Code(_) or NoWallet: the wallet never paid.
-                wallet::ledger_remove(&req);
-                let ev = WalletEvent::ZapFailed {
-                    note,
-                    reason: e.to_string(),
-                };
-                self.wallet.emit(ev.clone());
-                let _ = tx.send(ev);
-                Ok(())
-            }
+            // Code(_) or NoWallet: the wallet never paid.
+            Err(e) => Err(WalletEvent::ZapFailed {
+                note,
+                reason: e.to_string(),
+            }),
         }
     }
 
@@ -690,44 +711,62 @@ impl Core {
 mod tests {
     use super::*;
 
-    /// #125: a stored request that fails before any invoice exists (here,
-    /// it has no lnurl tag) must reach the UI as ZapFailed and leave the
-    /// ledger. It used to be dropped, which left the zap in flight with no
-    /// message.
-    #[test]
-    fn a_retry_that_fails_before_the_invoice_is_reported() {
-        let _env = crate::test_env::EnvGuard::new("zap-retry-fails");
-        let core = Arc::new(Core::new());
+    /// A stored request that fails before any invoice exists: it has no lnurl
+    /// tag.
+    fn broken_zap(note: &str) -> (wallet::ZapRecord, Event) {
         let keys = Keys::generate();
         let signed = EventBuilder::new(Kind::ZapRequest, "")
             .finalize(&keys)
             .expect("signs");
-        let note = EventId::from_byte_array([7; 32]).to_string();
-        wallet::ledger_update(wallet::ZapRecord {
+        let record = wallet::ZapRecord {
             req: signed.id.to_string(),
-            note: note.clone(),
+            note: note.to_string(),
             recipient: keys.public_key().to_string(),
             msat: 21_000,
             state: wallet::ZapState::Pending,
             created_at: 0,
             event: serde_json::to_string(&signed).unwrap(),
-        });
+        };
+        wallet::ledger_update(record.clone());
+        (record, signed)
+    }
+
+    /// #125: it must reach the UI and leave the ledger. It used to be
+    /// dropped, which left the zap in flight with no message.
+    #[tokio::test]
+    async fn a_zap_that_fails_before_the_invoice_is_reported() {
+        let _env = crate::test_env::EnvGuard::new("zap-fails");
+        let core = core();
+        let (record, signed) = broken_zap("note");
         let mut broadcast = core.subscribe_wallet();
-        let mut rx = core.retry_zap(note.clone());
-        let got = std::thread::spawn(move || rx.blocking_recv())
-            .join()
-            .unwrap();
-        assert!(
-            matches!(&got, Some(WalletEvent::ZapFailed { note: n, .. }) if *n == note),
-            "the retry's failure reached its caller: {got:?}"
-        );
-        assert!(
-            matches!(broadcast.try_recv(), Ok(WalletEvent::ZapFailed { .. })),
-            "and the wallet broadcast the feed listens to"
-        );
-        assert!(
-            wallet::ledger_for_note(&note).is_empty(),
-            "nothing was paid"
-        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        core.pay_stored(&record, &signed, false, &tx).await;
+        for got in [rx.try_recv().ok(), broadcast.try_recv().ok()] {
+            assert!(matches!(got, Some(WalletEvent::ZapFailed { .. })));
+        }
+        assert!(wallet::ledger_for_note("note").is_empty());
+    }
+
+    /// The first try may have been paid. A second one that fails doesn't
+    /// change that, and mustn't forget it.
+    #[tokio::test]
+    async fn a_failed_retry_keeps_a_zap_that_may_be_paid() {
+        let _env = crate::test_env::EnvGuard::new("zap-retry");
+        let core = core();
+        let (record, signed) = broken_zap("note");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        core.pay_stored(&record, &signed, true, &tx).await;
+        let got = rx.try_recv().ok();
+        assert!(matches!(got, Some(WalletEvent::ZapUncertain { .. })));
+        // Nor does one without a wallet.
+        assert!(core.retry_inner("note".into(), &tx).await.is_err());
+        let left = wallet::ledger_for_note("note");
+        assert_eq!(left.len(), 1);
+        assert!(matches!(left[0].state, wallet::ZapState::Uncertain));
+    }
+
+    /// Its runtime can't be dropped inside another.
+    fn core() -> std::mem::ManuallyDrop<Arc<Core>> {
+        std::mem::ManuallyDrop::new(Arc::new(Core::new()))
     }
 }

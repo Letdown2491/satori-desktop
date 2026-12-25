@@ -35,13 +35,26 @@ unicode-script = { workspace = true }
 # Secret round-trips wipe on drop (#31 hardening): the nsec/bunker/NWC
 # Strings that ride through load() don't linger in freed heap.
 zeroize = "1"
+# Scruple eCash (D188): the wallet, and the cipher its records are saved
+# with. The commit is the official repository plus four fixes offered there
+# as pull requests #25 to #28. Go back to the official one once they're in.
+scruple-cash-core = { workspace = true, optional = true }
+scruple-cash-wallet = { workspace = true, optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
 
 [features]
+# Zaps and a wallet in Scruple eCash (D188). Desktop turns it on; satori-web
+# doesn't have it yet.
+scruple = ["dep:scruple-cash-core", "dep:scruple-cash-wallet", "dep:chacha20poly1305"]
 # NIP-07 signing through a browser, for satori-web (D155, #132). Desktop
 # never enables it (D17).
 browser = []
 
 [dev-dependencies]
+# A Scruple mint of our own on this computer, so tests use the real
+# protocol and no real money.
+scruple-mint-api = { workspace = true }
+scruple-mint-fed = { workspace = true }
 # The decode_burst probe (#106) measures with the allocator the app uses.
 mimalloc = { workspace = true }
 # The NIP-45 fixture probe only: raw COUNT frames to a live relay (the SDK's

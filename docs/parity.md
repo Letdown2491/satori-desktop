@@ -163,6 +163,18 @@ they wait for the shared release, not a web catch-up.
 | Fixed video size while loading | 0.20 | 1.8.0 | yes (aspect-ratio 16/9) | satori.css:803-804 |
 | ALT badge opens description | ? | 1.8.0 | yes | media.rs:269-273 |
 
+## Zaps and wallet
+
+| Surface | Desktop | Android | Web | Evidence |
+|---|---|---|---|---|
+| One zap sheet with Lightning, Scruple and Other tabs | 0.22 | 1.11.0 | no (0.13.0, without Scruple) | views/zap.rs |
+| Saved amounts with messages, edited in the sheet | 0.22 | 1.11.0 | no (0.13.0) | views/zap.rs |
+| Asks before a large zap | 0.22 | 1.11.0 | no (0.13.0) | views/zap.rs |
+| Wallet page with a tab for each wallet | 0.22 | 1.11.0 | no (0.13.0) | views/wallet.rs |
+| Scruple wallet: create, import, send, receive, history | 0.22 | 1.11.0 | no (later) | views/scruple.rs |
+| Lightning send, receive and history | no | 1.11.0 | no | satori-desktop#152 |
+| Scruple zaps in notifications | 0.22 | 1.11.0 | no (later) | views/notifications.rs |
+
 ## Payment targets
 
 | Surface | Desktop | Android | Web | Evidence |

@@ -51,7 +51,7 @@ impl NotifType {
 
 fn notif_type(ev: &Event) -> NotifType {
     match u16::from(ev.kind) {
-        9735 => NotifType::Zap,
+        9735 | SCRUPLE_ZAP => NotifType::Zap,
         7 => NotifType::Reaction,
         6 | 16 => NotifType::Repost,
         1018 => NotifType::PollVote,
@@ -73,6 +73,13 @@ fn notif_type(ev: &Event) -> NotifType {
             }
         }
     }
+}
+
+/// A zap in Scruple eCash (D188). The core only passes on claimed ones.
+const SCRUPLE_ZAP: u16 = satori_core::scruple::proto::KIND_ZAP;
+
+fn is_zap(ev: &Event) -> bool {
+    notif_type(ev) == NotifType::Zap
 }
 
 /// The strip's timeframe dropdown: chips AND rows scope to it, so a
@@ -486,7 +493,7 @@ impl NotificationsView {
                     .into_iter()
                     // Zap receipts have empty content — the label carries
                     // them (parse_zap_receipt does the trust work).
-                    .filter(|e| !e.content.trim().is_empty() || u16::from(e.kind) == 9735)
+                    .filter(|e| !e.content.trim().is_empty() || is_zap(e))
                     .collect();
                 for p in profiles {
                     self.profiles.insert(p.pubkey, p);
@@ -811,7 +818,7 @@ fn notif_parent_id(ev: &Event) -> Option<String> {
             parent @ Some(comment::Ref::Address { .. }) => parent.map(|r| r.value()),
             _ => None,
         },
-        9735 | 1018 | 16 => ev
+        9735 | SCRUPLE_ZAP | 1018 | 16 => ev
             .tags
             .iter()
             .find(|t| t.as_slice().first().map(String::as_str) == Some("e"))
@@ -997,7 +1004,15 @@ fn notif_card(
     // The verb rides the header (the Dark Wisp anatomy): glyph, actor,
     // "name verb", time — one line, the news at a glance. Zap sats set
     // in ink: the amount is the second thing the eye hits.
-    let (verb, emph) = action_parts(t, ev);
+    let (verb, emph) = if u16::from(ev.kind) == SCRUPLE_ZAP {
+        // What arrived, not what the event says.
+        (
+            "zapped",
+            core.claimed_grains(&ev.id).map(super::pay::grains),
+        )
+    } else {
+        action_parts(t, ev)
+    };
     let verb_el: gpui::AnyElement = match emph {
         Some(sats) => div()
             .flex()
@@ -1021,14 +1036,15 @@ fn notif_card(
     };
 
     // The post menu (D146) acts on THE NOTE ON SCREEN, not the
-    // announcement: body rows (reply/mention/quote, a zap with a message)
+    // announcement: body rows (reply/mention/quote)
     // carry the note itself, a repost row carries the boosted note. Rows
-    // with no note content (a bare reaction, a receipt) get none.
+    // with no post of their own (a reaction, a zap) get none.
     let boosted = (t == NotifType::Repost)
         .then(|| content::repost_inner_cached(ev))
         .flatten();
     let seal: Option<&Event> =
-        if !matches!(t, NotifType::Reaction | NotifType::Repost) && !ev.content.trim().is_empty() {
+        // A zap isn't a post: there's nothing to quote or bookmark.
+        if !matches!(t, NotifType::Reaction | NotifType::Repost | NotifType::Zap) && !ev.content.trim().is_empty() {
             Some(ev)
         } else {
             boosted.as_deref()
@@ -1072,7 +1088,11 @@ fn notif_card(
     let zap_msg = if t == NotifType::Zap {
         // Display-capped: the core already refuses > MESSAGE_CAP on the
         // way OUT, but a RECEIPT's content is attacker-chosen input.
-        let msg = zap_info(ev).message;
+        let msg = if u16::from(ev.kind) == SCRUPLE_ZAP {
+            ev.content.trim().to_string()
+        } else {
+            zap_info(ev).message
+        };
         if msg.chars().count() > ZAP_MSG_DISPLAY_CAP {
             format!(
                 "{}…",
@@ -1556,6 +1576,8 @@ mod tests {
         tags.push(Tag::event(mine));
         let r = note(Kind::Reaction, tags, "🔥");
         assert_eq!(notif_parent_id(&r), Some(mine.to_string()));
+        let scruple = note(Kind::Custom(SCRUPLE_ZAP), Tags::new(), "");
+        assert!(is_zap(&scruple));
         assert_eq!(
             notif_parent_id(&note(Kind::Reaction, Tags::new(), "+")),
             None

@@ -47,8 +47,8 @@ pub enum Nav {
     /// The payment card for one NIP-A3 target (#138): QR code, Copy,
     /// and "Open in wallet".
     OpenPaymentTarget(satori_core::nip::payto::PaymentTarget),
-    /// The NWC wallet connect pane (D20).
-    OpenWallet,
+    /// The Wallet page (D20), on this tab. None picks one that has a wallet.
+    OpenWallet(Option<WalletTab>),
     /// A #tag tapped in a note body — the hashtag timeline (Phase 2 §4.2).
     OpenHashtag(String),
     /// The active pane closes itself (composer after commit/undo).
@@ -63,4 +63,11 @@ pub enum Nav {
     SaveVideo(String),
     /// The playing video, full screen (#99): the same player, moved.
     FullScreenVideo(String),
+}
+
+/// The Wallet page's tabs (D188).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalletTab {
+    Lightning,
+    Scruple,
 }

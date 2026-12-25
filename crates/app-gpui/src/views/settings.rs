@@ -24,7 +24,10 @@ use gpui::EventEmitter;
 
 use crate::{input::Input, prefs, theme};
 
-use super::{nav::Nav, states};
+use super::{
+    nav::{Nav, WalletTab},
+    states,
+};
 
 pub struct SettingsView {
     core: Arc<Core>,
@@ -75,9 +78,8 @@ pub struct SettingsView {
     // mutation — the audit's per-render re-read), and the add fields.
     zap_instant_sats_val: u64,
     zap_instant_sats: Entity<Input>,
-    zap_presets: Vec<prefs::ZapPreset>,
-    zap_add_sats: Entity<Input>,
-    zap_add_msg: Entity<Input>,
+    zap_instant_on: bool,
+    scruple: satori_core::scruple::State,
     // Relay-health pane (session-scoped): the "show all N relays" expand,
     // collapsed by default — flagged rows render inline, the full table hides.
     show_all_relays: bool,
@@ -209,9 +211,8 @@ impl SettingsView {
                 i.content = prefs::zap_instant_sats().to_string();
                 i.placeholder("")
             }),
-            zap_presets: prefs::zap_presets(),
-            zap_add_sats: cx.new(|cx| Input::single_line("sats", cx)),
-            zap_add_msg: cx.new(|cx| Input::single_line("message (optional)", cx)),
+            zap_instant_on: prefs::zap_instant(),
+            scruple: core.scruple().state(),
             machine_hidden: satori_core::store::machine_notes_hidden(),
             hidden_kinds: prefs::content_hidden(),
             reaction_notifs: prefs::get_bool("reactionNotifs"),
@@ -244,6 +245,8 @@ impl SettingsView {
         };
         view.pump_feed(core.fetch_media_servers(), cx);
         view.pump_wallet(cx);
+        super::scruple::follow(&view.core, cx, |view, state, _| view.scruple = state);
+        super::scruple::open_wallet(&view.core, cx);
         // The storage readout (D99): fetched once at open — the pane is
         // not a live meter, and a stale number on a long-open pane is
         // honest enough for a size.
@@ -819,45 +822,15 @@ impl SettingsView {
             Ok(sats) if (1..=100_000).contains(&sats) => {
                 self.zap_instant_sats_val = sats;
                 prefs::set_zap_instant_sats(sats);
-                self.set_status(format!("Bolt taps now send {sats} sats"), false);
+                self.set_status(
+                    format!("One click now sends {}", super::pay::sats(sats)),
+                    false,
+                );
             }
             _ => {
-                self.set_status("Instant zap is 1–100000 sats".into(), true);
+                self.set_status("One click can send 1 to 100,000 sats.".into(), true);
             }
         }
-        cx.notify();
-    }
-
-    /// Add a preset from the two fields (same sats replaces); the sheet's
-    /// "+ save preset" writes the same store.
-    fn add_zap_preset(&mut self, cx: &mut Context<Self>) {
-        let sats_raw = self.zap_add_sats.read(cx).content.trim().to_string();
-        let msg = self.zap_add_msg.read(cx).content.trim().to_string();
-        let Ok(sats) = sats_raw.parse::<u64>() else {
-            self.set_status("Preset amount is a number of sats".into(), true);
-            cx.notify();
-            return;
-        };
-        if sats == 0 {
-            self.set_status("Preset amount must be positive".into(), true);
-            cx.notify();
-            return;
-        }
-        let mut presets = prefs::zap_presets();
-        presets.retain(|p| p.sats != sats);
-        presets.insert(0, prefs::ZapPreset { sats, message: msg });
-        prefs::save_zap_presets(&presets);
-        self.zap_add_sats.update(cx, |i, cx| i.clear(cx));
-        self.zap_add_msg.update(cx, |i, cx| i.clear(cx));
-        self.set_status("Preset added".into(), false);
-        cx.notify();
-    }
-
-    fn remove_zap_preset(&mut self, sats: u64, cx: &mut Context<Self>) {
-        let mut presets = prefs::zap_presets();
-        presets.retain(|p| p.sats != sats);
-        prefs::save_zap_presets(&presets);
-        self.set_status("Preset removed".into(), false);
         cx.notify();
     }
 
@@ -2406,64 +2379,92 @@ impl SettingsView {
     }
 
     fn wallet_tab(&self, cx: &mut Context<Self>) -> Div {
-        let zap_instant_sats = self.zap_instant_sats.clone();
-        let zap_add_sats = self.zap_add_sats.clone();
-        let zap_add_msg = self.zap_add_msg.clone();
-        let zap_presets_snapshot = self.zap_presets.clone();
+        let row = |id: &'static str, name: &'static str, says: String, there: bool, tab| {
+            let does = if there { "Manage" } else { "Set up" };
+            div()
+                .id(id)
+                .a11y_button(format!("{does} your {name} wallet"))
+                .cursor_pointer()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .py_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::T_UI))
+                        .text_color(rgb(theme::ink()))
+                        .child(name)
+                        .child(muted(says)),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::T_UI))
+                        .text_color(rgb(theme::vermilion()))
+                        .child(does),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(Nav::OpenWallet(Some(tab)));
+                }))
+        };
         div()
             .flex()
             .flex_col()
-            // --- Wallet (NWC zaps, D20) --------------------------------------
+            // --- Wallets (NWC, D20; Scruple, D188) ---------------------------
             .child(
-                group(
-                    "Wallet",
-                    "Connect a lightning wallet (NIP-47) and the bolt on every post zaps.",
-                )
-                .child(
-                    div()
-                        .id("wallet-row")
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .py_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(theme::T_UI))
-                                .text_color(rgb(theme::ink()))
-                                .child(match &self.wallet {
-                                    Status::Disconnected => "No wallet connected".to_string(),
-                                    Status::Connecting => "Reaching the wallet…".to_string(),
-                                    Status::Ready(info) => {
-                                        let mut line = if info.alias.is_empty() {
-                                            "Wallet connected".to_string()
-                                        } else {
-                                            format!("Wallet connected, {}", info.alias)
-                                        };
-                                        if let Some(msat) = info.balance_msat {
-                                            line.push_str(&format!(" · {} sats", msat / 1000));
-                                        }
-                                        line
-                                    }
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme::T_UI))
-                                .text_color(rgb(theme::vermilion()))
-                                .child("Manage"),
-                        )
-                        .on_click(cx.listener(|_this, _, _, cx| {
-                            cx.emit(Nav::OpenWallet);
-                        })),
-                ),
+                group("Wallets", "What your zaps are paid from.")
+                    .child(row(
+                        "wallet-row",
+                        "Lightning",
+                        super::wallet::summary(&self.wallet),
+                        !matches!(self.wallet, satori_core::wallet::Status::Disconnected),
+                        WalletTab::Lightning,
+                    ))
+                    .child(row(
+                        "scruple-row",
+                        "Scruple",
+                        super::scruple::summary(&self.scruple),
+                        self.scruple.exists,
+                        WalletTab::Scruple,
+                    )),
             )
-            // --- Zap presets (D92) ------------------------------------------
+            // --- One-click zaps (D92) ----------------------------------------
             .child(
                 group(
-                    "Zap presets",
-                    "The zap sheet's pill strip. Add here or save from the sheet (right-click a pill removes it); a preset's message autofills only an empty message field.",
+                    "Zapping",
+                    "Your saved amounts are on the zap sheet, behind the pencil.",
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(theme::T_UI))
+                                .text_color(rgb(theme::ink()))
+                                .child("Zap with one click")
+                                .child(muted(
+                                    "The bolt sends sats right away, and asks first above 10,000. Hold it or right-click to choose an amount.",
+                                )),
+                        )
+                        .child(
+                            toggle("zap-instant", self.zap_instant_on)
+                            .a11y_toggle("Zap with one click", self.zap_instant_on)
+                            .on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.zap_instant_on = !this.zap_instant_on;
+                                    prefs::set_bool("zap_instant", this.zap_instant_on);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                 )
                 .child(
                     div()
@@ -2477,62 +2478,10 @@ impl SettingsView {
                                 .flex_1()
                                 .text_size(px(theme::T_UI))
                                 .text_color(rgb(theme::ink()))
-                                .child("Instant zap amount"),
+                                .child("One-click amount"),
                         )
-                        .child(field(zap_instant_sats, "zap-instant-field"))
-                        .child(muted("sats (1–100000, Enter applies)")),
-                )
-                .child({
-                    let mut col = div().w_full().flex().flex_col();
-                    for p in zap_presets_snapshot.iter() {
-                        let sats = p.sats;
-                        col = col.child(
-                            div()
-                                .id(SharedString::from(format!("zap-preset-{sats}")))
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .py_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(theme::T_UI))
-                                        .text_color(rgb(theme::ink()))
-                                        .child(if p.message.is_empty() {
-                                            format!("{} sats", p.sats)
-                                        } else {
-                                            format!("{} sats · {}", p.sats, p.message)
-                                        }),
-                                )
-                                .child(
-                                    seal(
-                                        format!("zap-preset-remove-{sats}"),
-                                        "Remove",
-                                        theme::muted(),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_zap_preset(sats, cx);
-                                    })),
-                                ),
-                        );
-                    }
-                    col
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .py_1()
-                        .child(field(zap_add_sats, "zap-add-sats-field"))
-                        .child(field(zap_add_msg, "zap-add-msg-field"))
-                        .child(
-                            seal("zap-preset-add", "Add", theme::muted()).on_click(
-                                cx.listener(|this, _, _, cx| this.add_zap_preset(cx)),
-                            ),
-                        ),
+                        .child(field(self.zap_instant_sats.clone(), "zap-instant-field"))
+                        .child(muted("sats, then Enter")),
                 ),
             )
     }
@@ -3050,18 +2999,6 @@ impl Render for SettingsView {
                         .is_focused(window)
                     {
                         this.apply_zap_instant(cx);
-                    } else if this
-                        .zap_add_sats
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window)
-                        || this
-                            .zap_add_msg
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window)
-                    {
-                        this.add_zap_preset(cx);
                     }
                 }
             }))

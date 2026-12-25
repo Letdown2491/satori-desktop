@@ -26,6 +26,7 @@ use super::{
     feed::{Feed, FeedType},
     lists::ListsView,
     nav::Nav,
+    nav::WalletTab,
     network::NetworkView,
     notifications::NotificationsView,
     payto::PaymentCard,
@@ -505,6 +506,8 @@ pub struct Shell {
     /// The payment card (#138), opened from a payment target chip on a
     /// profile or in the zap sheet; it floats above the zap sheet.
     pay_overlay: Option<Entity<PaymentCard>>,
+    /// People zapped from their profile, until we know how it went.
+    zapped_people: std::collections::HashSet<String>,
     /// The reply sheet (#21) — the COMPOSER in reply mode floating in a
     /// card (its tab strip is already suppressed for replies): the quick
     /// surface carries everything a note compose does — attachments,
@@ -605,6 +608,7 @@ impl Shell {
             video_overlay: None,
             zap_overlay: None,
             pay_overlay: None,
+            zapped_people: std::collections::HashSet::new(),
             reply_overlay: None,
             hold: None,
             post_menu: None,
@@ -666,6 +670,7 @@ impl Shell {
         shell.want_avatar(cx);
         shell.watch_notif(cx);
         shell.pump_signer(cx);
+        shell.pump_zaps(cx);
         shell.outbox_pending = Core::outbox_pending();
         shell
     }
@@ -696,6 +701,32 @@ impl Shell {
                     this.signer_down = down;
                     cx.notify();
                 });
+            }
+        })
+        .detach();
+    }
+
+    /// How zaps ended, said once and over any page (D188). The bolts have
+    /// their own pumps (engagement.rs).
+    fn pump_zaps(&self, cx: &mut Context<Self>) {
+        use tokio::sync::broadcast::error::RecvError;
+        let mut rx = self.core.subscribe_wallet();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(RecvError::Closed) => break,
+                    Err(RecvError::Lagged(_)) => continue,
+                };
+                let alive = this.update(cx, |shell, cx| {
+                    let said = super::engagement::outcome(&ev, &mut shell.zapped_people);
+                    if let Some(text) = said {
+                        shell.show_notice(&text, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -756,7 +787,7 @@ impl Shell {
             Nav::OpenZapSheet(ev) => this.open_zap_sheet(ev.clone(), cx),
             Nav::OpenProfileZap(who) => this.open_profile_zap(*who, cx),
             Nav::OpenPaymentTarget(t) => this.open_payment_card(t.clone(), cx),
-            Nav::OpenWallet => this.open_wallet(cx),
+            Nav::OpenWallet(tab) => this.open_wallet(*tab, cx),
             Nav::Pop => this.back(cx),
             Nav::SetTheme(dark) => this.set_theme(*dark, cx),
             Nav::SaveVideo(url) => this.save_video(url.clone(), cx),
@@ -979,11 +1010,21 @@ impl Shell {
         }
     }
 
-    /// The NWC wallet pane (settings door, or a bolt tap with no wallet).
-    fn open_wallet(&mut self, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| WalletView::new(self.core.clone(), cx));
+    /// The Wallet page. The zap sheet can lead here, and closes.
+    fn open_wallet(&mut self, tab: Option<WalletTab>, cx: &mut Context<Self>) {
+        self.zap_overlay = None;
+        self.pay_overlay = None;
+        if let Some(Pane::Wallet(view)) = self.stack.last() {
+            if let Some(tab) = tab {
+                view.update(cx, |v, cx| v.show_tab(tab, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let view = cx.new(|cx| WalletView::new(self.core.clone(), tab, cx));
         self.subscribe_nav(&view, cx);
         self.push_drill(Pane::Wallet(view), cx);
+        self.refocus = true;
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -1062,6 +1103,9 @@ impl Shell {
     /// The drill stack's capped push (D67's watch item, closed): past
     /// PANE_CAP the oldest drill drops, media released with it.
     fn push_drill(&mut self, pane: Pane, cx: &mut Context<Self>) {
+        if let Some(Pane::Wallet(view)) = self.stack.last() {
+            view.update(cx, |v, cx| v.hide_words(cx));
+        }
         if self.stack.len() >= PANE_CAP {
             // Columns mode: the stack holds ONLY drills, so the oldest
             // is stack[0]; single-pane mode keeps the base feed.
@@ -2281,10 +2325,18 @@ impl Shell {
         // sheets close first (their Nav::Pop and the Esc key both land
         // here), the pane underneath never notices.
         // The payment card sits above the zap sheet, so it closes first.
-        if self.pay_overlay.take().is_some()
-            || self.reply_overlay.take().is_some()
-            || self.zap_overlay.take().is_some()
-        {
+        if self.pay_overlay.take().is_some() || self.reply_overlay.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if let Some(sheet) = self.zap_overlay.clone() {
+            // What's open inside the sheet closes before the sheet does.
+            if !sheet.update(cx, |s, cx| s.step_back(cx)) {
+                let person = sheet.read(cx).zapped_person();
+                self.zapped_people.extend(person.map(|p| p.to_string()));
+                self.zap_overlay = None;
+                self.refocus = true;
+            }
             cx.notify();
             return;
         }
@@ -2302,6 +2354,11 @@ impl Shell {
                 self.add_menu = false;
                 cx.notify();
             }
+            return;
+        }
+        if let Some(Pane::Wallet(view)) = self.stack.last()
+            && view.update(cx, |v, cx| v.step_back(cx))
+        {
             return;
         }
         // In columns mode the stack holds ONLY drills, so a single pane
@@ -2859,6 +2916,13 @@ impl Render for Shell {
                     cx.notify();
                     return;
                 }
+                // The Wallet page has the keyboard even after a sheet above
+                // it closed.
+                if matches!(shell.stack.last(), Some(Pane::Wallet(_)))
+                    && super::pay::move_focus(ev, window, cx)
+                {
+                    return;
+                }
                 // The lightbox owns the keyboard while it's up: Esc closes it
                 // instead of popping the pane; arrows page through.
                 // An open picture menu (#128) takes Esc first.
@@ -3017,7 +3081,14 @@ impl Render for Shell {
                 d.child(video_overlay(&url, from_post, window.viewport_size(), cx))
             })
             .when_some(self.zap_overlay.clone(), |d, sheet| {
-                d.child(card_overlay("zap", sheet, 420., None, cx))
+                d.child(card_overlay(
+                    "zap",
+                    sheet,
+                    420.,
+                    // Short windows scroll the sheet.
+                    Some(f32::from(window.viewport_size().height) - 32.),
+                    cx,
+                ))
             })
             .when_some(self.reply_overlay.clone(), |d, sheet| {
                 d.child(card_overlay("reply", sheet, 560., Some(560.), cx))
@@ -3530,7 +3601,7 @@ impl Shell {
             theme::ink(),
             cx.listener(move |shell, _, _, cx| {
                 shell.close_me_menu();
-                shell.open_wallet(cx);
+                shell.open_wallet(None, cx);
             }),
         ));
         card = card.child(Self::me_row(
@@ -3583,13 +3654,23 @@ impl Shell {
                 .border_color(rgb(theme::hairline())),
         );
         card = card.child(Self::me_row(
-            match (self.me_signout_armed, self.core.unsynced_drafts()) {
-                (false, _) => "Sign out",
-                (true, 0) => "Really sign out?",
+            match (
+                self.me_signout_armed,
+                self.core.unsynced_drafts() > 0,
+                self.core.scruple().with_state(|s| s.exists),
+            ) {
+                (false, ..) => "Sign out",
+                (true, false, false) => "Really sign out?",
                 // They stay in this account's file, and sync after the
                 // next sign-in here.
-                (true, _) => {
+                (true, true, false) => {
                     "Some drafts haven't synced. They'll stay on this computer. Really sign out?"
+                }
+                (true, false, true) => {
+                    "Your Scruple wallet stays on this computer, encrypted. Really sign out?"
+                }
+                (true, true, true) => {
+                    "Drafts that haven't synced and your Scruple wallet stay on this computer. Really sign out?"
                 }
             },
             "me-signout",
@@ -4033,13 +4114,17 @@ impl Shell {
         .detach();
     }
 
-    /// Show a one-line confirmation for [`NOTICE_FOR`].
+    /// Show a short message, for at least [`NOTICE_FOR`].
     fn show_notice(&mut self, text: &str, cx: &mut Context<Self>) {
         let at = std::time::Instant::now();
+        // What went wrong takes longer to read than "Copied link".
+        let time_to_read = NOTICE_FOR.max(std::time::Duration::from_millis(
+            80 * text.chars().count() as u64,
+        ));
         self.notice = Some((text.to_string(), at));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NOTICE_FOR).await;
+            cx.background_executor().timer(time_to_read).await;
             let _ = this.update(cx, |shell, cx| {
                 if shell.notice.as_ref().is_some_and(|(_, t)| *t == at) {
                     shell.notice = None;
@@ -4069,8 +4154,10 @@ impl Shell {
             }))
             .flex()
             .justify_center()
+            .px_4()
             .child(
                 div()
+                    .max_w(px(420.))
                     .rounded(px(theme::R_EMBED))
                     .border_1()
                     .border_color(rgb(theme::hairline()))

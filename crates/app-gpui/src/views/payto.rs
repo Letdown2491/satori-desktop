@@ -126,77 +126,23 @@ fn letters(target_type: &str) -> String {
     name.chars().take(2).collect()
 }
 
-/// The chip's label: the display name, with the ticker when there is
-/// one ("Scruple · XSL"), and the network when it isn't mainnet.
-pub(crate) fn label(t: &PaymentTarget) -> String {
-    let mut s = payto::display_name(&t.target_type);
-    if let Some(ticker) = payto::ticker(&t.target_type) {
-        s.push_str(" · ");
-        s.push_str(ticker);
+/// A target's name in the zap sheet. On-chain Scruple has to be told apart
+/// from zaps in Scruple eCash.
+pub(crate) fn name_in_sheet(t: &PaymentTarget) -> String {
+    if t.target_type == "scruple" {
+        "Scruple on-chain".into()
+    } else {
+        payto::display_name(&t.target_type)
     }
-    if let Some(net) = network_label(payto::network(t)) {
-        s.push_str(" · ");
-        s.push_str(net);
-    }
-    s
 }
 
 /// "Testnet" or "Devnet"; None on mainnet.
-fn network_label(n: Network) -> Option<&'static str> {
+pub(crate) fn network_label(n: Network) -> Option<&'static str> {
     match n {
         Network::Main => None,
         Network::Test => Some("Testnet"),
         Network::Dev => Some("Devnet"),
     }
-}
-
-/// The chip: click opens the payment card, right-click copies the bare
-/// address (no amount is ever attached, D93). `host` is the view that
-/// carries the chip row; the card opens through its Nav. `text_size` is
-/// the host row's scale (the sheet's pills run T_UI, the profile
-/// header's row T_SMALL).
-pub(crate) fn chip<V: EventEmitter<Nav> + 'static>(
-    t: &PaymentTarget,
-    text_size: f32,
-    host: WeakEntity<V>,
-) -> Stateful<Div> {
-    let test_net = payto::network(t) != Network::Main;
-    div()
-        .id(SharedString::from(format!(
-            "payto-{}-{}",
-            t.target_type, t.authority
-        )))
-        .cursor_pointer()
-        .px_2()
-        .py_0p5()
-        .rounded(px(theme::R_EMBED))
-        .border_1()
-        .border_color(rgb(if test_net {
-            theme::warn()
-        } else {
-            theme::hairline()
-        }))
-        .hover(|s| s.border_color(rgb(theme::muted())))
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_size(px(text_size))
-        .text_color(rgb(theme::muted()))
-        .on_click({
-            let t = t.clone();
-            move |_, _, cx| {
-                let t = t.clone();
-                let _ = host.update(cx, |_, cx| cx.emit(Nav::OpenPaymentTarget(t)));
-            }
-        })
-        .on_mouse_down(gpui::MouseButton::Right, {
-            let address = t.authority.clone();
-            move |_, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(address.clone()));
-            }
-        })
-        .child(glyph(&t.target_type, theme::muted(), text_size + 2.0))
-        .child(label(t))
 }
 
 /// The profile header's targets, laid out like satori-android's
@@ -352,6 +298,8 @@ pub struct PaymentCard {
     /// None while the handler check runs; the button waits for it.
     can_open: Option<bool>,
     copied: bool,
+    /// Inside the zap sheet, which has its own way back.
+    embedded: bool,
 }
 
 impl EventEmitter<Nav> for PaymentCard {}
@@ -380,7 +328,13 @@ impl PaymentCard {
             qr,
             can_open: None,
             copied: false,
+            embedded: false,
         }
+    }
+
+    pub fn embedded(mut self) -> Self {
+        self.embedded = true;
+        self
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -397,21 +351,6 @@ impl PaymentCard {
             });
         })
         .detach();
-    }
-
-    fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
-        div()
-            .id(id)
-            .cursor_pointer()
-            .px_3()
-            .py_1()
-            .rounded(px(theme::R_EMBED))
-            .border_1()
-            .border_color(rgb(theme::hairline()))
-            .hover(|s| s.border_color(rgb(theme::muted())))
-            .text_size(px(theme::T_UI))
-            .text_color(rgb(theme::ink()))
-            .child(label)
     }
 }
 
@@ -439,35 +378,38 @@ impl Render for PaymentCard {
             .flex_col()
             .items_center()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(glyph(&t.target_type, theme::ink(), 20.0))
-                    .child(
-                        div()
-                            .text_size(px(theme::T_OPENED))
-                            .text_color(rgb(theme::ink()))
-                            .child(name.clone()),
-                    )
-                    .children(ticker.map(|tk| {
-                        div()
-                            .text_size(px(theme::T_UI))
-                            .text_color(rgb(theme::muted()))
-                            .child(tk)
-                    }))
-                    .children(network_label(network).map(|n| {
-                        div()
-                            .px_1()
-                            .rounded(px(theme::R_EMBED))
-                            .border_1()
-                            .border_color(rgb(theme::warn()))
-                            .text_size(px(theme::T_SMALL))
-                            .text_color(rgb(theme::warn()))
-                            .child(n)
-                    })),
-            )
+            // The sheet around it names the target already.
+            .when(!self.embedded, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(glyph(&t.target_type, theme::ink(), 20.0))
+                        .child(
+                            div()
+                                .text_size(px(theme::T_OPENED))
+                                .text_color(rgb(theme::ink()))
+                                .child(name.clone()),
+                        )
+                        .children(ticker.map(|tk| {
+                            div()
+                                .text_size(px(theme::T_UI))
+                                .text_color(rgb(theme::muted()))
+                                .child(tk)
+                        }))
+                        .children(network_label(network).map(|n| {
+                            div()
+                                .px_1()
+                                .rounded(px(theme::R_EMBED))
+                                .border_1()
+                                .border_color(rgb(theme::warn()))
+                                .text_size(px(theme::T_SMALL))
+                                .text_color(rgb(theme::warn()))
+                                .child(n)
+                        })),
+                )
+            })
             .children(self.qr.clone().map(|code| {
                 // Dark modules on white in both themes: phone scanners
                 // want the contrast, and the PNG carries its quiet zone.
@@ -508,19 +450,24 @@ impl Render for PaymentCard {
                     .flex()
                     .gap_2()
                     .child(
-                        Self::button("payto-copy", if self.copied { "Copied" } else { "Copy" })
-                            .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                        super::pay::button(
+                            "payto-copy",
+                            if self.copied { "Copied" } else { "Copy" },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
                     )
                     .when(self.can_open == Some(true), |d| {
                         d.child(
-                            Self::button("payto-open", "Open in wallet")
+                            super::pay::button("payto-open", "Open in wallet")
                                 .on_click(move |_, _, cx| cx.open_url(&uri)),
                         )
                     })
-                    .child(
-                        Self::button("payto-close", "Close")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::Pop))),
-                    ),
+                    .when(!self.embedded, |d| {
+                        d.child(
+                            super::pay::button("payto-close", "Close")
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Nav::Pop))),
+                        )
+                    }),
             )
     }
 }

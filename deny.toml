@@ -49,3 +49,6 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# The Scruple wallet, pinned to one commit in Cargo.toml (D188). Remove it
+# once the fixes are in the official repository.
+allow-git = ["https://github.com/Letdown2491/scruple-mint"]

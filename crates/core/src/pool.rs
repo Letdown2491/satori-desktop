@@ -1657,7 +1657,7 @@ impl PublishReport {
     }
 
     /// No relay said yes or no: they were silent or not connected.
-    fn unheard(&self) -> bool {
+    pub fn unheard(&self) -> bool {
         !self.accepted() && !self.failed.is_empty() && self.failed.iter().all(|(_, m)| silent(m))
     }
 
@@ -1687,7 +1687,7 @@ impl PublishReport {
 
 /// The SDK's own reasons for getting no answer. Anything else is the
 /// relay's.
-fn silent(reason: &str) -> bool {
+pub fn silent(reason: &str) -> bool {
     [
         "timeout",
         "relay not connected",

@@ -189,7 +189,7 @@ If a reply was opened, it starts at the top of the screen with earlier posts abo
 
 ## Zaps and wallets
 
-One sheet for every way to pay someone. Android has it first, in 1.11.0, and ships without waiting. Desktop 0.22 and web 0.13.0 bring the sheet and the wallet setup for Lightning and payment targets. Scruple eCash joins them in a later release (D187).
+One sheet for every way to pay someone. Android has it first, in 1.11.0, and ships without waiting. Desktop 0.22 brings all of it (D188). Web 0.13.0 brings the sheet and the wallet setup for Lightning and payment targets, and Scruple eCash in a later release (D187).
 
 - **The word is "Zap"**, for Lightning and for Scruple. Paying a payment target is "Pay", because Satori can't see it happen.
 - **Tabs:** Lightning, Scruple and Other, showing only the ones this person can take. With one, there are no tabs. The first that can be used right away opens first.
@@ -198,6 +198,8 @@ One sheet for every way to pay someone. Android has it first, in 1.11.0, and shi
 - **Other:** the person's payment targets as a list. One opens inside the sheet with its QR code. A Scruple address is called "Scruple on-chain" here, so it isn't mistaken for the Scruple tab.
 - **Without a wallet:** the tab says what is missing and has one button to set it up.
 - **The wallet screen:** Lightning (NWC) and Scruple can both be connected, with a tab each. Scruple has its balance, Send, Receive, recent payments and its settings.
+- **While it sends:** the sheet closes and the post's bolt pulses. It turns vermilion once the zap is sent. A zap that fails says why in a message. One that was paid but not delivered stays in the wallet's recent payments, where it can be sent again without paying twice.
+- **Large zaps:** above 10,000 sats or 1,000,000 grains, the sheet asks once more.
 - **In your menu:** the row says Wallet, with no balance.
 - **Setting up Scruple:** create a wallet or import 24 words, on one screen laid out like the NWC one. The words are hidden until asked for, and a reminder stays until they're saved. Always say who holds the money, that it's experimental, and that the words belong in one app at a time.
 
@@ -205,7 +207,7 @@ One sheet for every way to pay someone. Android has it first, in 1.11.0, and shi
 
 Someone's NIP-A3 payment targets (kind 10133) are their other ways to be paid, beside the zap address.
 
-- **On a profile:** a Lightning target shows as its own row with its address, unless it is the profile's `lud16`, which the zap address row already shows. The rest sit in three columns, each a mark and a name, such as Bitcoin or Scruple. Desktop also shows the targets as chips in the zap sheet.
+- **On a profile:** a Lightning target shows as its own row with its address, unless it is the profile's `lud16`, which the zap address row already shows. The rest sit in three columns, each a mark and a name, such as Bitcoin or Scruple. In the zap sheet they are the Other tab.
 - **The card:** clicking or tapping a target opens a card with its name and ticker, a QR code of the bare address with no amount, the address with Copy, and "Open in wallet". Desktop shows "Open in wallet" only when something can open the address. The Flatpak always shows it and lets the system's app chooser decide.
 - **Names and tickers:** both apps use the same table. Lightning, Silent Payments and DNS Address have no ticker, since L-BTC is Liquid's ticker and a Lightning payment is plain BTC. Scruple is "Scruple · XSL", and `xsl` means `scruple`.
 - **Marks:** coins use the spothq/cryptocurrency-icons marks (CC0), Lightning uses the zap bolt, and Scruple uses its ℈ mark without the disc (MIT). Payment apps get a two-letter lettermark, because their logos are trademarks.

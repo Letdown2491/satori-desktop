@@ -326,53 +326,75 @@ pub fn set_string(key: &str, val: &str) {
     }
 }
 
-/// The zap picker's presets (D92): amount + optional default message,
-/// stored in prefs.json under `zap_presets`. Missing key = the built-in
-/// strip (the 0.10.0 picker's constants). The optional message only ever
-/// autofills an EMPTY message field — it never clobbers typing.
+/// A saved amount on the zap sheet (D92), with an optional message. Sats
+/// and grains each have their own list in prefs.json.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ZapPreset {
-    pub sats: u64,
+    /// In the list's unit. The file has always called it `sats`.
+    #[serde(rename = "sats")]
+    pub amount: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
 }
 
-/// The built-in strip (the hardcoded defaults, kept as the missing-key
-/// default).
-pub fn default_zap_presets() -> Vec<ZapPreset> {
-    [21, 100, 500, 1000, 2100, 5000]
-        .into_iter()
-        .map(|sats| ZapPreset {
-            sats,
+impl ZapPreset {
+    pub fn new(amount: u64) -> Self {
+        Self {
+            amount,
             message: String::new(),
-        })
-        .collect()
+        }
+    }
 }
 
-/// The stored strip; missing/corrupt key = the built-ins. Capped at
-/// READ too: the write paths enforce 8, but a hand-edited prefs.json
-/// must not render unbounded rows per frame (D94's memory lens).
-pub fn zap_presets() -> Vec<ZapPreset> {
-    let mut presets = read_value(config::files::PREFS)
-        .get("zap_presets")
+/// What a zap is counted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZapUnit {
+    Sats,
+    /// Scruple eCash (D188).
+    Grains,
+}
+
+/// The most saved amounts each unit can have: they're a row, not a list.
+pub const MAX_ZAP_PRESETS: usize = 8;
+
+impl ZapUnit {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Sats => "zap_presets",
+            Self::Grains => "zap_grain_presets",
+        }
+    }
+
+    fn defaults(self) -> &'static [u64] {
+        match self {
+            Self::Sats => &[21, 100, 500, 1000, 2100, 5000],
+            // The same as Android's.
+            Self::Grains => &[1_000, 10_000, 100_000, 1_000_000],
+        }
+    }
+}
+
+/// The saved amounts, or the usual ones if none are saved. The file can be
+/// edited by hand, so the length is checked here too.
+pub fn zap_presets(unit: ZapUnit) -> Vec<ZapPreset> {
+    let saved = read_value(config::files::PREFS)
+        .get(unit.key())
         .and_then(|p| serde_json::from_value::<Vec<ZapPreset>>(p.clone()).ok())
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(default_zap_presets);
-    presets.truncate(8);
+        .filter(|p| !p.is_empty());
+    let mut presets =
+        saved.unwrap_or_else(|| unit.defaults().iter().map(|n| ZapPreset::new(*n)).collect());
+    presets.truncate(MAX_ZAP_PRESETS);
     presets
 }
 
-/// Merge-save the strip (the columns-layout pattern: the file holds keys
-/// this struct doesn't). Hard cap 8 — the strip is a row, not a list.
-pub fn save_zap_presets(presets: &[ZapPreset]) {
-    // The cap lives at the write, and the READ is capped too (zap_presets)
-    // — the invariant holds whichever path a prefs.json came in from.
-    let capped: Vec<ZapPreset> = presets.iter().take(8).cloned().collect();
-    save_overlay("zap_presets", &capped)
+pub fn save_zap_presets(unit: ZapUnit, presets: &[ZapPreset]) {
+    let capped = &presets[..presets.len().min(MAX_ZAP_PRESETS)];
+    save_overlay(unit.key(), &capped)
 }
 
 /// Does a short bolt tap send the quick amount directly (true, the D20
-/// sketch) or open the sheet? The sheet's toggle row owns this pref.
+/// sketch) or open the sheet? The sheet's saved amounts and Settings have
+/// its switch.
 pub fn zap_instant() -> bool {
     get_bool_or("zap_instant", true)
 }

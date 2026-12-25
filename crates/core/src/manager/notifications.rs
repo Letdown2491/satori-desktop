@@ -27,6 +27,9 @@ pub(super) fn live_kinds() -> Vec<Kind> {
     if reactions_wanted() {
         kinds.push(Kind::Reaction);
     }
+    if cfg!(feature = "scruple") {
+        kinds.push(Kind::Custom(SCRUPLE_ZAP));
+    }
     kinds
 }
 
@@ -108,6 +111,8 @@ impl Core {
                         .await
                         .unwrap_or_default(),
                 );
+                #[cfg(feature = "scruple")]
+                cached.extend(this.claimed_zaps(&active).await);
                 cached.retain(|ev| ev.pubkey != me);
                 // Dedup (the extras overlap replies: a reply p-tags me
                 // too) and the relay phase's @geek gate: a store row must

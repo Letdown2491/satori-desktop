@@ -77,7 +77,7 @@ parking_lot = { workspace = true }
 gpui = { workspace = true }
 gpui-pre-linux = { workspace = true }
 nostr = { workspace = true }
-satori-core = { path = "../core" }
+satori-core = { path = "../core", features = ["scruple"] }
 image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -108,6 +108,8 @@ url = { workspace = true }
 libc = "0.2"
 mimalloc = { workspace = true }
 tokio = { workspace = true }
+# Wipes the recovery words and connection strings that were typed (D188).
+zeroize = "1"
 # The Date timestamp mode (timefmt.rs) — local-time rendering.
 chrono = { workspace = true }
 

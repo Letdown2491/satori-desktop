@@ -19,6 +19,8 @@ impl Core {
             // WS4: the scheduled-posts sweep arms alongside it — restart
             // catch-up is just its first tick finding due entries on disk.
             this.spawn_scheduled_sweep();
+            #[cfg(feature = "scruple")]
+            this.spawn_scruple();
             if let Err(e) = this.bootstrap_inner(&tx, kinds).await {
                 let _ = tx.send(FeedEvent::Failed(e.to_string()));
             }

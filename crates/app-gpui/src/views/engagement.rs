@@ -15,7 +15,7 @@ use std::sync::Arc;
 use gpui::{Context, Entity, EventEmitter};
 use nostr::prelude::*;
 use satori_core::manager::{Core, PublishEvent, reaction_content};
-use satori_core::wallet::{Status, WalletEvent};
+use satori_core::wallet::WalletEvent;
 
 use super::nav::Nav;
 use crate::prefs;
@@ -31,8 +31,6 @@ pub struct Engagement {
     pub zapped: HashSet<EventId>,
     /// Session zap-in-flight set; the wallet broadcast clears it.
     pub zap_pending: HashSet<EventId>,
-    /// Whether the NWC wallet answers (the dim-bolt affordance).
-    pub wallet_ready: bool,
     /// Which reactions you sent, by post (`+` for a like), so the button
     /// shows yours and the popup marks them (D151).
     pub reactions: HashMap<EventId, Vec<String>>,
@@ -46,7 +44,6 @@ impl Engagement {
             reposted: core.reposted_set(),
             zapped: core.zapped_set(),
             zap_pending: HashSet::new(),
-            wallet_ready: core.wallet().is_ready(),
             reactions: core.my_reactions(),
         }
     }
@@ -103,7 +100,6 @@ impl Engagement {
             bookmarked: self.bookmarked.contains(id),
             zapped: self.zapped.contains(id),
             zapping: self.zap_pending.contains(id),
-            wallet_ready: self.wallet_ready,
             mine: self.mine(id),
             replies,
             reduced_motion,
@@ -152,45 +148,71 @@ pub fn reseed<H: Host>(host: &mut H) {
     host.touched();
 }
 
-/// The wallet broadcast → glyph states + the quiet status whisper. (The
-/// ConnectFailed arm is the wallet pane's concern, not the mirrors'.)
+/// The wallet broadcast → the bolts. What went wrong is said by the shell,
+/// where it shows on every page (D188).
 pub fn on_wallet<H: Host>(host: &mut H, ev: WalletEvent, cx: &mut Context<H>) {
+    let e = host.engagement();
+    let id = |note: &str| EventId::from_hex(note).ok();
     match ev {
-        WalletEvent::Status(s) => {
-            host.engagement().wallet_ready = matches!(s, Status::Ready(_));
-        }
-        WalletEvent::RelayScreened { .. } => {
-            // The wallet pane's concern (its dialog derives the banner
-            // and the allow list); the mirrors keep their glyph states.
-        }
-        WalletEvent::ZapPaid { note, .. } => {
-            if let Ok(note) = EventId::from_hex(&note) {
-                let e = host.engagement();
+        WalletEvent::ZapStarted { note } => e.zap_pending.extend(id(&note)),
+        WalletEvent::ZapPaid { note, .. }
+        | WalletEvent::ScrupleZap {
+            note,
+            problem: None,
+        } => {
+            if let Some(note) = id(&note) {
                 e.zap_pending.remove(&note);
                 e.zapped.insert(note);
             }
         }
-        WalletEvent::ZapUncertain { note, .. } => {
-            if let Ok(note) = EventId::from_hex(&note) {
-                host.engagement().zap_pending.remove(&note);
-            }
-            host.whisper("We couldn't tell whether the zap went through. Check your wallet before trying again.".into());
-        }
-        WalletEvent::ZapFailed { note, reason } => {
-            if let Ok(note) = EventId::from_hex(&note) {
-                host.engagement().zap_pending.remove(&note);
-            }
-            host.whisper(format!("That zap didn't go through: {reason}"));
-        }
-        WalletEvent::ZapReceipt { note, .. } => {
-            if let Ok(note) = EventId::from_hex(&note) {
-                host.engagement().zapped.insert(note);
+        WalletEvent::ZapBusy { .. } => return,
+        WalletEvent::ZapUncertain { note, .. }
+        | WalletEvent::ZapFailed { note, .. }
+        | WalletEvent::ScrupleZap { note, .. } => {
+            if let Some(note) = id(&note) {
+                e.zap_pending.remove(&note);
             }
         }
-        WalletEvent::ConnectFailed(_) => {}
+        WalletEvent::ZapReceipt { note, .. } => e.zapped.extend(id(&note)),
+        // The Wallet page's concern.
+        WalletEvent::Status(_)
+        | WalletEvent::RelayScreened { .. }
+        | WalletEvent::ConnectFailed(_) => return,
     }
     host.touched();
     cx.notify();
+}
+
+/// What to say about a wallet event, wherever the reader is. A zap that went
+/// through only gets a word when no post shows it: `people` are those zapped
+/// from their profile who haven't had an answer yet.
+pub fn outcome(ev: &WalletEvent, people: &mut HashSet<String>) -> Option<String> {
+    let from_profile = match ev {
+        WalletEvent::ZapUncertain { note, .. }
+        | WalletEvent::ZapFailed { note, .. }
+        | WalletEvent::ZapPaid { note, .. }
+        | WalletEvent::ScrupleZap { note, .. } => people.remove(note),
+        _ => false,
+    };
+    match ev {
+        WalletEvent::ZapUncertain { .. } => Some(
+            "We couldn't tell whether the zap went through. Check your wallet before trying again."
+                .into(),
+        ),
+        WalletEvent::ZapBusy { .. } => Some("Your last zap here is still being sent.".into()),
+        WalletEvent::ZapFailed { reason, .. } => {
+            Some(format!("That zap didn't go through: {reason}"))
+        }
+        WalletEvent::ScrupleZap {
+            problem: Some(p), ..
+        } => Some(p.message().into()),
+        WalletEvent::ZapPaid { .. } | WalletEvent::ScrupleZap { problem: None, .. }
+            if from_profile =>
+        {
+            Some("Zap sent".into())
+        }
+        _ => None,
+    }
 }
 
 /// The wallet broadcast pump (D20): bolt glyphs follow every zap —
@@ -402,22 +424,22 @@ pub fn toggle_bookmark<H: Host>(host: &mut H, ev: &Event, cx: &mut Context<H>) {
     cx.notify();
 }
 
-/// The bolt's tap: 21 sats, no dialog — the money rule. No wallet behind
-/// it? The dim glyph opens the wallet pane instead. Errors and settle flow
-/// back on the wallet broadcast (on_wallet).
+/// The bolt's tap: 21 sats, no dialog. When that can't be sent right away,
+/// it opens the sheet, which knows the other ways to pay this person (D188):
+/// without a Lightning wallet, with one-click zaps off (D92), for an amount
+/// that needs asking first, and for someone with no Lightning address.
 pub fn zap_tap<H: Host>(host: &mut H, ev: &Event, cx: &mut Context<H>) {
-    // The instant pref (D92): off means the tap opens the sheet instead
-    // (the sheet's toggle row owns it).
-    if !prefs::zap_instant() {
+    let sats = prefs::zap_instant_sats();
+    let no_address = || {
+        satori_core::wallet::zap_splits(ev).is_empty()
+            && (host.core().profile_of(&ev.pubkey)).is_some_and(|p| p.lud.trim().is_empty())
+    };
+    if !prefs::zap_instant()
+        || sats > super::zap::ASK_ABOVE_SATS
+        || !host.core().wallet().is_ready()
+        || no_address()
+    {
         cx.emit(Nav::OpenZapSheet(ev.clone()));
-        return;
-    }
-    // wallet_ready is GLYPH render-state (a broadcast-refreshed mirror);
-    // action gating convention (D94's audit): the sheet checks
-    // core.wallet().is_ready() live. The tap routes to the wallet pane,
-    // so a stale mirror costs one wrong hop at worst.
-    if !host.engagement().wallet_ready {
-        cx.emit(Nav::OpenWallet);
         return;
     }
     // One zap in flight per note (the Feather rule; core enforces too).
@@ -427,7 +449,7 @@ pub fn zap_tap<H: Host>(host: &mut H, ev: &Event, cx: &mut Context<H>) {
     host.touched();
     host.core().zap(
         ev.clone(),
-        prefs::zap_instant_sats() * 1000,
+        sats * 1000,
         String::new(),
         satori_core::wallet::ZapPrivacy::Attributed,
     );
@@ -445,9 +467,33 @@ mod tests {
             bookmarked: HashSet::new(),
             zapped: HashSet::new(),
             zap_pending: HashSet::new(),
-            wallet_ready: false,
             reactions: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn a_zap_from_a_profile_says_it_was_sent_and_problems_always_show() {
+        use satori_core::scruple::Problem;
+        let zap = |problem| WalletEvent::ScrupleZap {
+            note: "alice".into(),
+            problem,
+        };
+        let mut people = HashSet::from(["bob".to_string()]);
+        assert_eq!(outcome(&zap(None), &mut people), None);
+        people.insert("alice".into());
+        assert_eq!(outcome(&zap(None), &mut people), Some("Zap sent".into()));
+        // Told once.
+        assert_eq!(outcome(&zap(None), &mut people), None);
+        assert!(people.contains("bob"));
+        // A second zap that was refused doesn't use up the first one's word.
+        people.insert("alice".into());
+        let busy = WalletEvent::ZapBusy {
+            note: "alice".into(),
+        };
+        assert!(outcome(&busy, &mut people).is_some());
+        assert_eq!(outcome(&zap(None), &mut people), Some("Zap sent".into()));
+        let failed = outcome(&zap(Some(Problem::Undelivered)), &mut people);
+        assert_eq!(failed.as_deref(), Some(Problem::Undelivered.message()));
     }
 
     #[test]

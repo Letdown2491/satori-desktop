@@ -6,6 +6,14 @@ becomes the `<release>` entry in
 `packaging/io.github.Letdown2491.satori.metainfo.xml` (Keep this source of
 truth, not the other way around).
 
+## Unreleased
+
+A new zap window. It shows every way you can pay someone, in tabs: Lightning, Scruple eCash and their other payment addresses. The amount is large and easy to change, your saved amounts can each carry a message, and you can edit them right there. Under the message it says who can see the zap. Satori asks once more before a large one. If you haven't connected a wallet, the bolt now opens this window and offers to set one up.
+
+Scruple eCash. Satori can hold a small Scruple wallet and use it to zap people who take Scruple, and to be zapped even while you're offline. Create a wallet, or import one with its 24 words. You can also send and receive on-chain or as eCash, and see your recent payments. It's experimental, so keep only what you can afford to lose, and use your 24 words in one app at a time.
+
+A new Wallet page, with a tab for Lightning and one for Scruple. When a zap fails, the message says why in plain words, fits a narrow window and stays long enough to read.
+
 ## 0.21.2 - 2026-12-24
 
 If you paste your private key (nsec) into search by mistake, Satori now stops and warns you. Before, it sent the key to your relays as a search when you pressed Enter. The post editor and the zap window already blocked a pasted key, and now also catch one in the middle of other text. If you've ever searched for your real key, treat it as exposed.

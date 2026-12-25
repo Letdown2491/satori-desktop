@@ -82,6 +82,8 @@ pub mod rate;
 pub mod relay_latency;
 pub mod routing;
 pub mod scheduled;
+#[cfg(feature = "scruple")]
+pub mod scruple;
 pub mod search;
 pub mod seen;
 pub mod seen_event;

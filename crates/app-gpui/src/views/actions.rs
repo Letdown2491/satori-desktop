@@ -172,8 +172,6 @@ pub struct ActionState {
     pub zapped: bool,
     /// A zap is in flight on this note (the Feather one-per-note rule).
     pub zapping: bool,
-    /// No wallet behind the tap → the dim glyph opens the wallet pane.
-    pub wallet_ready: bool,
     /// Comment/reply count for the bubble (0 = bare glyph).
     pub replies: usize,
     /// Your reactions to this post, oldest first (`+` for a like).
@@ -388,15 +386,12 @@ pub(crate) fn action_row<H: ActionHost>(
             button
         })
         // The bolt (NIP-57, D20): tap = 21 sats, no dialog; hold (~500ms)
-        // or right-click = the amount sheet. States: dim (no wallet) /
-        // muted (idle) / amber breathing (in flight) / vermilion (settled).
+        // or right-click = the amount sheet. States: muted (idle) / amber breathing (in flight) / vermilion (settled).
         .child({
             let color = if st.zapping {
                 theme::warn()
             } else if st.zapped {
                 theme::vermilion()
-            } else if !st.wallet_ready {
-                theme::hairline()
             } else {
                 theme::muted()
             };

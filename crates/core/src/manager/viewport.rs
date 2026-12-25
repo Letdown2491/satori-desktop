@@ -649,6 +649,12 @@ impl Core {
             if u16::from(event.kind) == 3 {
                 crate::wot::observe(&event);
             }
+            // A Scruple zap rings the bell once it's claimed: anyone can
+            // publish a made-up one (D188).
+            if u16::from(event.kind) == SCRUPLE_ZAP {
+                let _ = live.send(Live::ScrupleZap(event.id));
+                continue;
+            }
             // Duplicate-content gate (issue #2 WS2, AntiSpamFilter
             // .kt): a hidden spammer's events never ping the bell
             // (the SDK has already persisted them — the gate keeps

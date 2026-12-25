@@ -82,10 +82,8 @@ changed in each release, including the next one.
   Settings.
 - **Polls:** Satori shows the vote you already cast, including votes it
   finds from other apps. It also uses the relays a poll asks for.
-- **Zaps:** NIP-57 zaps for posts and profiles, with verified receipts,
-  paid through a connected wallet (NIP-47). They can carry a message and
-  be sent anonymously. If someone lists other ways to pay them (NIP-A3),
-  Satori shows those too.
+- **Zaps:** zap posts and profiles over Lightning (NIP-57, from a wallet connected with NIP-47) or in Scruple eCash, with a message or anonymously. If someone lists other ways to pay them (NIP-A3), the zap window shows those too.
+- **Scruple wallet:** create a wallet or import its 24 words, get zapped while you're offline, and send or receive XSL. It's experimental, and a mint holds the money, so keep only what you can afford to lose.
 - **Notifications:** replies, mentions, quotes, reposts, comments, zaps
   and poll votes, with reactions optional. Totals cover 24 hours, 7 days
   or 30 days. Anything held back is in a hidden list that says why.

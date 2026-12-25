@@ -51,6 +51,8 @@ mod lists;
 mod login;
 mod notifications;
 mod reads;
+#[cfg(feature = "scruple")]
+pub mod scruple;
 mod viewport;
 mod write;
 mod zaps;
@@ -146,6 +148,9 @@ impl ZapSigner {
         }
     }
 }
+
+/// A zap in Scruple eCash, as `scruple::KIND_ZAP`, for builds without it.
+const SCRUPLE_ZAP: u16 = 9322;
 
 /// Where an ANONYMOUS zap's receipt is asked to publish (the 9734's
 /// relays tag, visible to anyone reading the receipt): a fixed neutral
@@ -541,6 +546,10 @@ fn split_wot_tier(notifs: Vec<Event>, count_velocity: bool) -> (Vec<Event>, Vec<
 /// callers (the bell has no ledger).
 fn gate_reason(ev: &Event, tier_on: bool, count_velocity: bool) -> Option<String> {
     let kind = u16::from(ev.kind);
+    // A Scruple zap is only here once it was claimed, so it's paid (D188).
+    if kind == SCRUPLE_ZAP {
+        return None;
+    }
     if crate::dedup::is_hidden(&ev.pubkey.to_string()) {
         return Some("duplicate-content filter".to_string());
     }
@@ -776,6 +785,8 @@ pub enum Live {
     Engagement,
     /// The user voted in this poll; the ballot is in the store.
     Voted(EventId),
+    /// A zap in Scruple eCash came in, to be claimed (D188).
+    ScrupleZap(EventId),
 }
 
 /// A reply's parent, for the timeline context whisper: author + a plain
@@ -1123,6 +1134,9 @@ pub struct Core {
     scheduled_started: std::sync::atomic::AtomicBool,
     /// The NIP-47 wallet handle (D20) — one per process, like the pool.
     wallet: Arc<Wallet>,
+    /// The Scruple eCash wallet and its zaps (D188).
+    #[cfg(feature = "scruple")]
+    scruple: scruple::Scruple,
     /// Bitcoin timestamp→height service (blocktime, Phase 2 §4.4) — one
     /// per process; its table outlives sessions like the ledger.
     blocktime: Arc<Blocktime>,
@@ -1231,6 +1245,8 @@ impl Core {
             payto_refreshed: Mutex::new(HashSet::new()),
             tombstones_hydrated: std::sync::atomic::AtomicBool::new(false),
             wallet: Arc::new(Wallet::new()),
+            #[cfg(feature = "scruple")]
+            scruple: scruple::Scruple::new(Default::default()),
             profiles_mem: Mutex::new(ProfileMem::new()),
             holds: Mutex::new(std::collections::HashMap::new()),
             live: tokio::sync::broadcast::Sender::new(64),
@@ -1415,6 +1431,8 @@ impl Core {
                         if pool.any_connected().await {
                             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                             this.fills.wake();
+                            #[cfg(feature = "scruple")]
+                            this.scruple.ask_relays_again();
                             let _ = this.live.send(Live::Back);
                             return;
                         }
@@ -1476,7 +1494,11 @@ impl Core {
             self.rt.spawn(async move { p.clear_routed().await });
         }
         let w = Arc::clone(&self.wallet);
-        self.rt.spawn(async move { w.disconnect().await });
+        let was = w.disconnect();
+        self.rt.spawn(async move { w.forget(was).await });
+        // The Scruple wallet closes and stays on disk: it holds money.
+        #[cfg(feature = "scruple")]
+        self.scruple.attach(None);
         self.own_liked.lock().clear();
         self.own_reactions.lock().clear();
         self.own_reposted.lock().clear();

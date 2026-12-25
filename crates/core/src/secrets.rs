@@ -154,14 +154,23 @@ pub fn install_id() -> String {
     }
     let fresh = format!("{:032x}", rand::random::<u128>());
     let _ = std::fs::create_dir_all(&dir);
-    // create_new: two processes racing on a new folder agree on the
-    // winner's id, and a planted link is never followed.
+    // Written under another name first and then linked, so the file is
+    // never seen half written: someone reading it empty would use the
+    // path's hash, and lose what they store under it (D188). A link never
+    // replaces a file, so two racing on a new folder agree on the winner's
+    // id, and a planted link is never followed.
+    let tmp = dir.join(format!("{INSTALL_ID_FILE}.{fresh}"));
     let wrote = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
-        .and_then(|mut f| writeln!(f, "{fresh}"));
+        .open(&tmp)
+        .and_then(|mut f| {
+            writeln!(f, "{fresh}")?;
+            f.sync_all()?;
+            std::fs::hard_link(&tmp, &path)
+        });
+    let _ = std::fs::remove_file(&tmp);
     match wrote {
         Ok(()) => fresh,
         Err(_) => read(&path).unwrap_or_else(|| path_hash(&dir)),
@@ -226,7 +235,7 @@ fn fallback_path(name: &str) -> PathBuf {
 
 /// Best-effort store: Secret Service (2s deadline), falling back to a
 /// 0600 file.
-pub async fn store(name: &'static str, secret: &str) -> Result<()> {
+pub async fn store(name: &str, secret: &str) -> Result<()> {
     // A pending fire-and-forget delete (logout) must not eat this fresh
     // secret: taking a ticket supersedes it (see delete).
     take_ticket(name);
@@ -278,6 +287,26 @@ pub async fn load(name: &str) -> Result<Option<Zeroizing<String>>> {
     Ok(adopt_shared(name).await)
 }
 
+/// Every value this install has for `name`: the keyring's, then the
+/// fallback file's. They differ if the keyring was away for one store and
+/// back for the next, and what a Scruple wallet is encrypted with must be
+/// found either way (D188).
+#[cfg(feature = "scruple")]
+pub async fn load_all(name: &str) -> Vec<Zeroizing<String>> {
+    let mut out = Vec::new();
+    if !files_only() {
+        let u = user(name);
+        let found = with_deadline(move || Ok(vault::get(SERVICE, &u)?.map(Zeroizing::new)));
+        out.extend(found.await.ok().flatten());
+    }
+    if let Ok(Some(v)) = file_load(name)
+        && !out.contains(&v)
+    {
+        out.push(v);
+    }
+    out
+}
+
 /// The pre-D139 shared entry for `name`, copied into this install's own
 /// entry. Never deleted: another install may still be using it. Any
 /// keyring trouble is a clean miss.
@@ -310,38 +339,38 @@ async fn adopt_shared(name: &str) -> Option<Zeroizing<String>> {
 /// sign-out-then-sign-in race in the app too). Every store and delete
 /// takes a ticket per slot; a spawned delete only fires while its ticket
 /// is still current, so any newer store or delete supersedes it.
-pub fn delete(name: &'static str) {
+pub fn delete(name: &str) {
     let ticket = take_ticket(name);
     // Named now: the data folder (and so the install) is the caller's.
     let own = user(name);
     let file = fallback_path(name);
+    let name = name.to_string();
     std::thread::spawn(move || {
-        if !ticket_live(name, ticket) {
+        if !ticket_live(&name, ticket) {
             return; // superseded: a newer store or delete owns this slot
         }
         if !files_only() {
             let _ = vault::delete(SERVICE, &own);
         }
-        if ticket_live(name, ticket) {
+        if ticket_live(&name, ticket) {
             let _ = std::fs::remove_file(&file);
         }
     });
 }
 
-fn tickets() -> &'static Mutex<HashMap<&'static str, u64>> {
-    static TICKETS: std::sync::OnceLock<Mutex<HashMap<&'static str, u64>>> =
-        std::sync::OnceLock::new();
+fn tickets() -> &'static Mutex<HashMap<String, u64>> {
+    static TICKETS: std::sync::OnceLock<Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
     TICKETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn take_ticket(name: &'static str) -> u64 {
+fn take_ticket(name: &str) -> u64 {
     let mut map = tickets().lock();
-    let slot = map.entry(name).or_insert(0);
+    let slot = map.entry(name.to_string()).or_insert(0);
     *slot += 1;
     *slot
 }
 
-fn ticket_live(name: &'static str, ticket: u64) -> bool {
+fn ticket_live(name: &str, ticket: u64) -> bool {
     tickets().lock().get(name).copied() == Some(ticket)
 }
 
@@ -456,6 +485,22 @@ mod tests {
         assert_ne!(install_id(), id, "another folder is another install");
         use_install(&a);
         assert_eq!(install_id(), id);
+    }
+
+    /// Everyone asking a new folder at the same time gets the same id: a
+    /// secret stored under another one would be lost.
+    #[test]
+    fn a_new_install_gets_one_id_however_many_ask() {
+        let env = crate::test_env::EnvGuard::new("secrets-id-race");
+        for round in 0..30 {
+            use_install(&env.dir().join(format!("new-{round}")));
+            let ids: Vec<String> = std::thread::scope(|s| {
+                let asked: Vec<_> = (0..8).map(|_| s.spawn(install_id)).collect();
+                asked.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(ids.iter().all(|id| *id == install_id()), "{ids:?}");
+            assert_ne!(ids[0], path_hash(&config::data_dir()));
+        }
     }
 
     /// #123: signing in, signing out and changing the wallet in one

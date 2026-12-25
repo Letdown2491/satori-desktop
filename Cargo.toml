@@ -96,6 +96,10 @@ regex = "1"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 unicode-script = "0.5"
+scruple-cash-core = { git = "https://github.com/Letdown2491/scruple-mint", rev = "7eb1a198e88600d0ee3c80bd0873f2cac4bc778a" }
+scruple-cash-wallet = { git = "https://github.com/Letdown2491/scruple-mint", rev = "7eb1a198e88600d0ee3c80bd0873f2cac4bc778a" }
+scruple-mint-api = { git = "https://github.com/Letdown2491/scruple-mint", rev = "7eb1a198e88600d0ee3c80bd0873f2cac4bc778a" }
+scruple-mint-fed = { git = "https://github.com/Letdown2491/scruple-mint", rev = "7eb1a198e88600d0ee3c80bd0873f2cac4bc778a" }
 
 # Daily-driver release: stripped (the 25GB debug tree is dev-only), thin
 # LTO and a single codegen unit for the render hot paths (D25).
@@ -103,3 +107,28 @@ unicode-script = "0.5"
 lto = "thin"
 strip = "symbols"
 codegen-units = 1
+
+# The Scruple wallet's proofs, signatures and key derivation take minutes
+# without optimization, in a debug build of the app and in tests (D188).
+[profile.dev.package]
+argon2 = { opt-level = 3 }
+blake2 = { opt-level = 3 }
+blake3 = { opt-level = 3 }
+fips204 = { opt-level = 3 }
+hybrid-array = { opt-level = 3 }
+rayon = { opt-level = 3 }
+scruple-cash-core = { opt-level = 3 }
+scruple-cash-wallet = { opt-level = 3 }
+scruple-cash-zk = { opt-level = 3 }
+scruple-mint-fed = { opt-level = 3 }
+sha3 = { opt-level = 3 }
+sqisign-rs = { opt-level = 3 }
+sqisign-verify = { opt-level = 3 }
+winter-air = { opt-level = 3 }
+winter-crypto = { opt-level = 3 }
+winter-fri = { opt-level = 3 }
+winter-math = { opt-level = 3 }
+winter-prover = { opt-level = 3 }
+winter-utils = { opt-level = 3 }
+winter-verifier = { opt-level = 3 }
+winterfell = { opt-level = 3 }

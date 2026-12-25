@@ -404,6 +404,12 @@ impl Store {
         Ok(out)
     }
 
+    /// Whatever matches one filter, for a caller with a query of its own.
+    #[cfg(feature = "scruple")]
+    pub(crate) async fn matching(&self, filter: Filter) -> NostrResult<BTreeSet<Event>> {
+        self.query(filter).await
+    }
+
     /// Latest kind-0 metadata for each of the given authors, from the cache.
     pub async fn profiles(&self, authors: &[PublicKey]) -> NostrResult<Vec<Event>> {
         let filter = Filter::new().kind(Kind::Metadata).authors(authors.to_vec());

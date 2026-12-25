@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nostr::prelude::*;
@@ -67,6 +68,16 @@ pub enum WalletEvent {
     Status(Status),
     /// The URI failed to connect (status is back to Disconnected).
     ConnectFailed(String),
+    /// A zap is under way, in Lightning or Scruple. One of the zap events
+    /// below ends it. `note` is the post's id, or the person's key.
+    ZapStarted {
+        note: String,
+    },
+    /// Another zap there was refused, because the one before it is still
+    /// being sent. That one carries on.
+    ZapBusy {
+        note: String,
+    },
     /// The NWC wallet confirmed the payment: bolt settles accent.
     ZapPaid {
         note: String,
@@ -91,6 +102,13 @@ pub enum WalletEvent {
     ZapReceipt {
         note: String,
         req: String,
+    },
+    /// A zap in Scruple eCash ended (D188): None when it was sent. `note` is
+    /// the post's id, or the person's key.
+    #[cfg(feature = "scruple")]
+    ScrupleZap {
+        note: String,
+        problem: Option<crate::scruple::Problem>,
     },
     /// Paste-time relay screening refused a private-network relay in the
     /// pasted URI (issue #11): the full verdicts. The dialog derives the
@@ -126,7 +144,7 @@ impl std::fmt::Display for PayError {
                 f,
                 "payment state unknown, check your wallet before retrying"
             ),
-            Self::NoWallet => write!(f, "no wallet connected"),
+            Self::NoWallet => write!(f, "your Lightning wallet isn't connected"),
         }
     }
 }
@@ -138,22 +156,22 @@ impl std::fmt::Display for PayError {
 fn classify_pay_error(raw: &str) -> PayError {
     let lower = raw.to_lowercase();
     if lower.contains("insufficientbalance") {
-        return PayError::Code("not enough balance in the wallet".into());
+        return PayError::Code("there isn't enough in your wallet".into());
     }
     if lower.contains("ratelimited") {
-        return PayError::Code("wallet is rate-limiting, try again later".into());
+        return PayError::Code("your wallet is busy, try again later".into());
     }
     if lower.contains("quotaexceeded") {
-        return PayError::Code("wallet spending quota exceeded".into());
+        return PayError::Code("your wallet's spending limit is reached".into());
     }
     if lower.contains("paymentfailed") {
-        return PayError::Code("the payment failed (routing)".into());
+        return PayError::Code("your wallet couldn't find a way to pay it".into());
     }
     if lower.contains("restricted") || lower.contains("unauthorized") {
-        return PayError::Code("the wallet restricts this connection".into());
+        return PayError::Code("your wallet doesn't let Satori pay".into());
     }
     if lower.contains("notimplemented") {
-        return PayError::Code("the wallet doesn't support pay_invoice".into());
+        return PayError::Code("your wallet can't pay from other apps".into());
     }
     if lower.contains("timeout") || lower.contains("timed out") {
         return PayError::Uncertain;
@@ -351,7 +369,7 @@ pub fn lnurlp_url(lud: &str) -> Result<String, String> {
         }
         return String::from_utf8(data).map_err(|_| "bad lnurl payload".into());
     }
-    Err("no lightning address on the profile".into())
+    Err("they have no Lightning address".into())
 }
 
 /// bech32-encode a lnurl-pay URL as an `lnurl` (for the 9734 `lnurl` tag —
@@ -361,18 +379,25 @@ pub fn lnurl_encode(url: &str) -> String {
     bech32::encode::<bech32::Bech32>(hrp, url.as_bytes()).unwrap_or_else(|_| url.to_string())
 }
 
+/// Why a Lightning zap failed before there was anything to pay. They follow
+/// "That zap didn't go through:".
+const NO_ANSWER: &str = "their Lightning wallet didn't answer";
+const BROKEN_ADDRESS: &str = "their Lightning address doesn't work";
+
 /// GET a LNURL-pay endpoint (SSRF-guarded, uncached) → its callback URL.
 pub async fn fetch_lnurlp(url: &str) -> Result<String, String> {
-    let json = crate::media::fetch_json_uncached(url).await?;
+    let json = crate::media::fetch_json_uncached(url)
+        .await
+        .map_err(|_| NO_ANSWER)?;
     let cb = json
         .get("callback")
         .and_then(|v| v.as_str())
-        .ok_or("lnurl-pay response has no callback")?
+        .ok_or(BROKEN_ADDRESS)?
         .to_string();
     if crate::media::is_safe_media_url(&cb) {
         Ok(cb)
     } else {
-        Err("lnurl-pay callback is not a safe URL".into())
+        Err(BROKEN_ADDRESS.into())
     }
 }
 
@@ -390,33 +415,47 @@ pub async fn fetch_zap_invoice(
         q.append_pair("amount", &msat.to_string());
         q.append_pair("nostr", &req_json);
     }
-    let json = crate::media::fetch_json_uncached(url.as_str()).await?;
+    // Its own words would hold the whole address, zap request included.
+    let json = crate::media::fetch_json_uncached(url.as_str())
+        .await
+        .map_err(|_| NO_ANSWER)?;
     if json.get("status").and_then(|v| v.as_str()) == Some("ERROR") {
-        let reason = json
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown lnurl error");
-        return Err(format!("lightning address said: {reason}"));
+        // Written by a server we don't know: one short line of it.
+        let reason = json.get("reason").and_then(|v| v.as_str());
+        let reason: String = reason
+            .unwrap_or("no reason given")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        return Err(format!("their Lightning wallet refused it ({reason})"));
     }
     let pr = json
         .get("pr")
         .and_then(|v| v.as_str())
-        .ok_or("lnurl callback returned no invoice")?
+        .ok_or(BROKEN_ADDRESS)?
         .to_string();
     if !pr.to_lowercase().starts_with("lnbc") {
-        return Err("lnurl callback returned no bolt11 invoice".into());
+        return Err(BROKEN_ADDRESS.into());
     }
     // Amount check: the server mints to OUR number (LNURL-pay). A mismatch
     // would pay someone else's price — refuse; zero-amount invoices (no HRP
     // amount to parse) pass through to the wallet's own display.
     let asked = crate::notifications::msats_from_bolt11(&pr);
     if asked != 0 && asked != msat {
-        return Err("invoice amount doesn't match the zap".into());
+        return Err("their Lightning wallet asked for a different amount".into());
     }
     Ok(pr)
 }
 
 // --- the wallet handle ----------------------------------------------------
+
+/// A connection that just ended, for [`Wallet::forget`].
+#[must_use]
+pub struct Disconnected {
+    turn: u64,
+    client: Option<Arc<NostrWalletConnect>>,
+}
 
 pub struct Wallet {
     events: tokio::sync::broadcast::Sender<WalletEvent>,
@@ -424,6 +463,11 @@ pub struct Wallet {
     client: Mutex<Option<Arc<NostrWalletConnect>>>,
     /// Note ids with a payment in flight (one per note — the Feather rule).
     in_flight: Mutex<HashSet<String>>,
+    /// Counts connects and disconnects. One that isn't the latest any more
+    /// changes nothing.
+    turn: AtomicU64,
+    /// Held while the saved connection is written or wiped.
+    saving: tokio::sync::Mutex<()>,
 }
 
 impl Default for Wallet {
@@ -439,6 +483,35 @@ impl Wallet {
             status: Mutex::new(Status::Disconnected),
             client: Mutex::new(None),
             in_flight: Mutex::new(HashSet::new()),
+            turn: AtomicU64::new(0),
+            saving: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn take_turn(&self) -> u64 {
+        self.turn.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn is_turn(&self, turn: u64) -> bool {
+        self.turn.load(Ordering::SeqCst) == turn
+    }
+
+    /// Uses a wallet that answered, unless it was disconnected meanwhile.
+    async fn install(&self, turn: u64, client: Arc<NostrWalletConnect>, info: WalletInfo) {
+        let unused = {
+            let mut now = self.client.lock();
+            if self.is_turn(turn) {
+                let old = now.replace(client);
+                self.set_status(Status::Ready(info));
+                old
+            } else {
+                Some(client)
+            }
+        };
+        // Shut down, not just dropped: a drop doesn't stop its relay sockets
+        // or pumps.
+        if let Some(c) = unused {
+            c.shutdown().await;
         }
     }
 
@@ -464,16 +537,17 @@ impl Wallet {
     /// the pool's screening), seal the secret in the secret store, persist
     /// the secret-free record, probe the wallet. Status events stream on
     /// the channel (Connecting → Ready | failed).
-    pub async fn connect(&self, uri: String) {
+    pub async fn connect(&self, uri: Zeroizing<String>) {
         let parsed = match NostrWalletConnectUri::parse(uri.trim()) {
             Ok(u) => u,
-            Err(e) => {
-                let _ = self.events.send(WalletEvent::ConnectFailed(format!(
-                    "not a valid nostr+walletconnect:// URI: {e}"
-                )));
+            Err(_) => {
+                let _ = self.events.send(WalletEvent::ConnectFailed(
+                    "That isn't a connection string. It starts with nostr+walletconnect://".into(),
+                ));
                 return;
             }
         };
+        let before = self.turn.load(Ordering::SeqCst);
         // Paste-time relay screen: the NWC client dials these relays
         // directly (no pool screening), so private-space answers are
         // refused BEFORE anything opens — the dialog offers the consent
@@ -499,20 +573,33 @@ impl Wallet {
                 .map(|v| v.host.clone())
                 .collect(),
         };
-        self.set_status(Status::Connecting);
-        if let Err(e) = secrets::store(
-            secrets::NWC_SECRET,
-            &Zeroizing::new(parsed.secret.to_secret_hex()),
-        )
-        .await
-        {
-            let _ = self
-                .events
-                .send(WalletEvent::ConnectFailed(format!("secret store: {e}")));
-            self.set_status(Status::Disconnected);
+        // Signing out or disconnecting meanwhile calls this off.
+        let turn = before + 1;
+        let next = (self.turn).compare_exchange(before, turn, Ordering::SeqCst, Ordering::SeqCst);
+        if next.is_err() {
             return;
         }
-        save_conn(&conn);
+        {
+            let _saving = self.saving.lock().await;
+            if !self.is_turn(turn) {
+                return;
+            }
+            self.set_status(Status::Connecting);
+            if let Err(e) = secrets::store(
+                secrets::NWC_SECRET,
+                &Zeroizing::new(parsed.secret.to_secret_hex()),
+            )
+            .await
+            {
+                eprintln!("[core] wallet connection not saved: {e}");
+                let _ = self.events.send(WalletEvent::ConnectFailed(
+                    "Couldn't save the connection on this computer.".into(),
+                ));
+                self.set_status(Status::Disconnected);
+                return;
+            }
+            save_conn(&conn);
+        }
 
         let client = Arc::new(
             NostrWalletConnect::builder(parsed)
@@ -521,25 +608,39 @@ impl Wallet {
                 .build(),
         );
         match probe(&client).await {
-            Ok(info) => {
-                // A live client (wallet B pasted while A is Ready, or a
-                // double connect) must be shut down, not just dropped:
-                // drop does not stop its relay sockets or pumps.
-                let old = self.client.lock().replace(client);
+            Ok(info) => self.install(turn, client, info).await,
+            Err(e) => {
+                client.shutdown().await;
+                eprintln!(
+                    "[core] wallet connect failed: {}",
+                    crate::pool::clean_reason(&e.to_string())
+                );
+                let _saving = self.saving.lock().await;
+                if !self.is_turn(turn) {
+                    return;
+                }
+                clear_conn();
+                secrets::delete(secrets::NWC_SECRET);
+                // The wallet this one was to replace can't come back after a
+                // restart any more, so it doesn't stay now either.
+                let old = self.client.lock().take();
                 if let Some(c) = old {
                     c.shutdown().await;
                 }
-                self.set_status(Status::Ready(info));
-            }
-            Err(e) => {
-                client.shutdown().await;
-                clear_conn();
-                secrets::delete(secrets::NWC_SECRET);
-                let _ = self.events.send(WalletEvent::ConnectFailed(format!(
-                    "wallet didn't answer: {e}"
-                )));
+                let _ = self.events.send(WalletEvent::ConnectFailed(
+                    "Your wallet didn't answer. Check in your wallet app that the connection is still there, then try again.".into(),
+                ));
                 self.set_status(Status::Disconnected);
             }
+        }
+    }
+
+    /// Forgets a saved connection that can't be used, unless the user has
+    /// connected another since.
+    async fn drop_conn(&self, turn: u64) {
+        let _saving = self.saving.lock().await;
+        if self.is_turn(turn) {
+            clear_conn();
         }
     }
 
@@ -549,7 +650,12 @@ impl Wallet {
         if self.client.lock().is_some() {
             return;
         }
-        let Some(conn) = load_conn() else {
+        // Doesn't take a turn: whatever the user does meanwhile goes first.
+        let (turn, conn) = {
+            let _saving = self.saving.lock().await;
+            (self.turn.load(Ordering::SeqCst), load_conn())
+        };
+        let Some(conn) = conn else {
             return;
         };
         // Re-seed the consent ledger from the persisted record, then
@@ -560,6 +666,9 @@ impl Wallet {
         net_guard::allow_direct_relays(conn.direct.iter().map(String::as_str));
         let verdicts = net_guard::screen_uri_relays(conn.relays.iter().map(String::as_str)).await;
         let refused = net_guard::refused_verdicts(&verdicts);
+        if !self.is_turn(turn) {
+            return;
+        }
         if !refused.is_empty() {
             let _ = self
                 .events
@@ -568,15 +677,15 @@ impl Wallet {
             return;
         }
         let Some(secret_hex) = secrets::load(secrets::NWC_SECRET).await.ok().flatten() else {
-            clear_conn(); // secret gone — the connection is unrecoverable
+            self.drop_conn(turn).await; // unrecoverable without it
             return;
         };
         let Ok(secret) = SecretKey::from_str(&secret_hex) else {
-            clear_conn();
+            self.drop_conn(turn).await;
             return;
         };
         let Ok(wallet) = PublicKey::from_str(&conn.wallet) else {
-            clear_conn();
+            self.drop_conn(turn).await;
             return;
         };
         let relays = conn
@@ -585,6 +694,9 @@ impl Wallet {
             .filter_map(|r| RelayUrl::parse(r).ok())
             .collect();
         let uri = NostrWalletConnectUri::new(wallet, relays, secret, None);
+        if !self.is_turn(turn) {
+            return;
+        }
         self.set_status(Status::Connecting);
         let client = Arc::new(
             NostrWalletConnect::builder(uri)
@@ -594,14 +706,16 @@ impl Wallet {
         );
         match probe(&client).await {
             Ok(info) => {
-                // A live client (wallet B pasted while A is Ready, or a
-                // double connect) must be shut down, not just dropped:
-                // drop does not stop its relay sockets or pumps.
-                let old = self.client.lock().replace(client);
-                if let Some(c) = old {
-                    c.shutdown().await;
+                // Forgotten meanwhile, by a disconnect that began earlier.
+                let _saving = self.saving.lock().await;
+                if load_conn().is_some() {
+                    self.install(turn, client, info).await;
+                } else {
+                    client.shutdown().await;
+                    if self.is_turn(turn) {
+                        self.set_status(Status::Disconnected);
+                    }
                 }
-                self.set_status(Status::Ready(info));
             }
             Err(e) => {
                 client.shutdown().await;
@@ -609,21 +723,65 @@ impl Wallet {
                     "[core] wallet resume failed: {}",
                     crate::pool::clean_reason(&e.to_string())
                 );
-                self.set_status(Status::Disconnected);
+                if self.is_turn(turn) {
+                    self.set_status(Status::Disconnected);
+                }
             }
         }
     }
 
-    /// Disconnect and forget: shut the client down, wipe both stores.
-    pub async fn disconnect(&self) {
-        let old = self.client.lock().take();
-        if let Some(c) = old {
+    /// Disconnects at once: nothing more is paid from this wallet. Then
+    /// [`Self::forget`] cleans up.
+    pub fn disconnect(&self) -> Disconnected {
+        let turn = self.take_turn();
+        let client = self.client.lock().take();
+        self.set_status(Status::Disconnected);
+        Disconnected { turn, client }
+    }
+
+    /// Wipes what was saved, unless another wallet took its place, and shuts
+    /// the client down.
+    pub async fn forget(&self, was: Disconnected) {
+        {
+            let _saving = self.saving.lock().await;
+            if self.is_turn(was.turn) {
+                clear_conn();
+                secrets::delete(secrets::NWC_SECRET);
+            }
+        }
+        if let Some(c) = was.client {
             c.shutdown().await;
         }
-        clear_conn();
-        secrets::delete(secrets::NWC_SECRET);
-        self.in_flight.lock().clear();
-        self.set_status(Status::Disconnected);
+    }
+
+    /// Asks the wallet for its balance again. Without an answer, the last one
+    /// stays.
+    pub async fn refresh_balance(&self) {
+        let Some(client) = self.client.lock().clone() else {
+            return;
+        };
+        let Ok(Ok(resp)) = tokio::time::timeout(PROBE_TIMEOUT, client.get_balance()).await else {
+            return;
+        };
+        // Another wallet may have been connected meanwhile.
+        let same = |now: &Option<Arc<NostrWalletConnect>>| {
+            now.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client))
+        };
+        if !same(&self.client.lock()) {
+            return;
+        }
+        let fresh = {
+            let mut status = self.status.lock();
+            let Status::Ready(info) = &mut *status else {
+                return;
+            };
+            if info.balance_msat == Some(resp.balance) {
+                return;
+            }
+            info.balance_msat = Some(resp.balance);
+            status.clone()
+        };
+        let _ = self.events.send(WalletEvent::Status(fresh));
     }
 
     /// Pay one bolt11 invoice. Ok = the wallet confirmed (preimage back).
@@ -845,6 +1003,34 @@ pub fn split_shares(msat: u64, splits: &[ZapSplit]) -> Vec<(PublicKey, u64)> {
 mod tests {
     use super::*;
 
+    /// A wallet that answers after it was disconnected, or after its account
+    /// signed out, must not come back: the next account would pay from it.
+    #[tokio::test]
+    async fn a_wallet_that_answers_too_late_stays_disconnected() {
+        let _env = crate::test_env::EnvGuard::new("wallet-late");
+        let client = || {
+            let key = Keys::generate();
+            let relay = RelayUrl::parse("ws://127.0.0.1:9").unwrap();
+            let uri = NostrWalletConnectUri::new(
+                key.public_key(),
+                vec![relay],
+                key.secret_key().clone(),
+                None,
+            );
+            Arc::new(NostrWalletConnect::builder(uri).build())
+        };
+        let w = Wallet::new();
+        let turn = w.take_turn();
+        let was = w.disconnect();
+        w.install(turn, client(), WalletInfo::default()).await;
+        assert!(!w.is_ready() && w.client.lock().is_none());
+        w.forget(was).await;
+
+        let turn = w.take_turn();
+        w.install(turn, client(), WalletInfo::default()).await;
+        assert!(w.is_ready() && w.client.lock().is_some());
+    }
+
     // --- URI / connection record round-trip ------------------------------
 
     const NWC_URI: &str = "nostr+walletconnect://b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4?secret=71a8c14c1407c113601079c4302dab36460f0ccd0ad506f1f2dc73b5100e4f3c&relay=wss%3A%2F%2Frelay.damus.io";
@@ -923,11 +1109,11 @@ mod tests {
     fn wallet_answers_classify_as_code_not_uncertain() {
         assert_eq!(
             classify_pay_error("not enough funds [InsufficientBalance]"),
-            PayError::Code("not enough balance in the wallet".into())
+            PayError::Code("there isn't enough in your wallet".into())
         );
         assert_eq!(
             classify_pay_error("slow down [RateLimited]"),
-            PayError::Code("wallet is rate-limiting, try again later".into())
+            PayError::Code("your wallet is busy, try again later".into())
         );
         assert!(matches!(
             classify_pay_error("route not found [PaymentFailed]"),
