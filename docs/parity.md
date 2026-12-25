@@ -41,17 +41,18 @@ The roadmap now carries a Web column (D177); this table mirrors it.
 | Conversations | 0.19 | 1.8.0 | 0.10.0 (claims it) |
 | Photos and video | 0.20 | 1.8.0, with 0.19's | 0.10.0 and 0.11.0 (claim it) |
 | Reliable relays | 0.21 | 1.10.0 | 0.12.0 (joins the trio) |
-| Relay controls and people search | 0.22 | 1.11.0 | 0.13.0 |
-| Choose what you see | 0.23 | 1.12.0 | 0.14.0 |
-| Recipes and Apps | 0.24 | 1.13.0 | 0.15.0 |
-| New user setup | 0.25 | 1.14.0 | 0.16.0 |
-| Ready for 1.0 | 0.26 | 1.15.0 | 0.17.0 |
+| Zaps and wallet | 0.22 | 1.11.0 | 0.13.0 |
+| Relay controls and people search | 0.23 | 1.12.0 | 0.14.0 |
+| Choose what you see | 0.24 | 1.13.0 | 0.15.0 |
+| Recipes and Apps | 0.25 | 1.14.0 | 0.16.0 |
+| New user setup | 0.26 | 1.15.0 | 0.17.0 |
+| Ready for 1.0 | 0.27 | 1.16.0 | 0.18.0 |
 | Release candidate | 1.0 | decided later | 1.0 with desktop |
 
 Web's 0.10.0 and 0.11.0 claim the shared surfaces from 0.18 to 0.20. The matrix
 below is where that claim is now checked surface by surface. It mostly holds; the
 misses are named in each row. Four of them are not web's alone: report (NIP-56),
-onboarding and blocked relays are desktop's 0.24, 0.25 and 0.22 as well (D136), so
+onboarding and blocked relays are desktop's 0.25, 0.26 and 0.23 as well (D136, D187), so
 they wait for the shared release, not a web catch-up.
 
 ## Colors
@@ -121,7 +122,7 @@ they wait for the shared release, not a web catch-up.
 | Surface | Desktop | Android | Web | Evidence |
 |---|---|---|---|---|
 | Source picker (Follows, hashtag, relay) | 0.18 | 1.6.0 | yes | pages/home.rs:1-6 |
-| Source picker: Extended, lists, hashtag sets | ? (#95, 0.23) | ? | ? | design.md |
+| Source picker: Extended, lists, hashtag sets | ? (#95, 0.24) | ? | ? | design.md |
 | Type filter All/Notes/Articles/Photos/Videos/Polls | 0.18 | 1.6.0 | yes (relays greyed) | pages/home.rs:44-63,400-405 |
 | Polls: zap polls (kind 6969) | n/a (excluded) | included | ? | design.md |
 | New posts pill "↑ 3 new posts" | 0.18 | 1.7.0? | yes | pages/home.rs:537-556 |
@@ -177,15 +178,15 @@ they wait for the shared release, not a web catch-up.
 
 | Surface | Desktop | Android | Web | Evidence |
 |---|---|---|---|---|
-| Blocked relays screen | ? (#114, 0.22) | has | no (not found) | grep clean |
-| Search relays screen | ? (#115, 0.22) | has | partial (setting only) | pages/settings_tabs.rs:576 |
-| Report dialog (NIP-56 reasons) | ? (#118, 0.24) | ? | no (not found) | grep clean |
+| Blocked relays screen | ? (#114, 0.23) | has | no (not found) | grep clean |
+| Search relays screen | ? (#115, 0.23) | has | partial (setting only) | pages/settings_tabs.rs:576 |
+| Report dialog (NIP-56 reasons) | ? (#118, 0.25) | ? | no (not found) | grep clean |
 
 ## Onboarding
 
 | Surface | Desktop | Android | Web | Evidence |
 |---|---|---|---|---|
-| Relays, profile, topics, suggestions, first post | ? (#119, 0.25) | has | no (not found) | grep clean |
+| Relays, profile, topics, suggestions, first post | ? (#119, 0.26) | has | no (not found) | grep clean |
 | No account creation in-app (signer app) | ? | ? | yes (NIP-07 / bunker) | pages/login.rs |
 | Suggested accounts chosen by maintainer | ? | ? | n/a (no onboarding) | design.md |
 | Ask before publishing relay list | ? | ? | no (not found) | grep clean |
@@ -227,12 +228,12 @@ that are meant to exist in all three apps, the web column is `yes` for the large
 majority. The real gaps, in order of weight:
 
 1. **Onboarding is absent.** No relays/profile/topics/suggestions/first-post flow
-   and no "ask before publishing a relay list". Desktop builds this in 0.25, so
+   and no "ask before publishing a relay list". Desktop builds this in 0.26, so
    this may just be "not yet", but nothing says so.
-2. **Report dialog is absent** (NIP-56). Desktop plans it for 0.24; Android has no
+2. **Report dialog is absent** (NIP-56). Desktop plans it for 0.25; Android has no
    clear row either.
 3. **Blocked relays screen is absent**; search relays is a setting, not a screen.
-   Desktop plans both for 0.22.
+   Desktop plans both for 0.23.
 4. **The post menu has no Report item**, and its order differs from design.md
    (mute thread before pin/delete).
 5. **Settings has no Account section**; it uses Posting and Data instead.

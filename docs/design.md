@@ -20,11 +20,12 @@ Inside a trio the work has one order. A change that touches `satori-core` lands 
 | Conversations | 0.19 | 1.8.0 | 0.10.0 (claims it) |
 | Photos and video | 0.20 | 1.8.0, with 0.19's | 0.10.0 and 0.11.0 (claim it) |
 | Reliable relays | 0.21 | 1.10.0 | 0.12.0 (joins the trio) |
-| Relay controls and people search | 0.22 | 1.11.0 | 0.13.0 |
-| Choose what you see | 0.23 | 1.12.0 | 0.14.0 |
-| Recipes and Apps | 0.24 | 1.13.0 | 0.15.0 |
-| New user setup | 0.25 | 1.14.0 | 0.16.0 |
-| Ready for 1.0 | 0.26 | 1.15.0 | 0.17.0 |
+| Zaps and wallet | 0.22 | 1.11.0 | 0.13.0 |
+| Relay controls and people search | 0.23 | 1.12.0 | 0.14.0 |
+| Choose what you see | 0.24 | 1.13.0 | 0.15.0 |
+| Recipes and Apps | 0.25 | 1.14.0 | 0.16.0 |
+| New user setup | 0.26 | 1.15.0 | 0.17.0 |
+| Ready for 1.0 | 0.27 | 1.16.0 | 0.18.0 |
 | Release candidate | 1.0 | Decided later | 1.0 with desktop |
 
 **Shared:** everything the apps have works and reads the same. **Platform-only, on purpose:** Android's direct messages, group chats, several accounts, anonymous mode, Tor, live streams and proof of work mining (D126, D138, D149); desktop's columns (D131), and desktop's round back-to-top button (D161); web's NIP-07 sign-in, direct messages, the Tor hidden service and the private local relay (D155).
@@ -188,7 +189,7 @@ If a reply was opened, it starts at the top of the screen with earlier posts abo
 
 ## Zaps and wallets
 
-One sheet for every way to pay someone. Android has it first (satori-android 1.11.0). Desktop and web follow.
+One sheet for every way to pay someone. Android has it first, in 1.11.0, and ships without waiting. Desktop 0.22 and web 0.13.0 bring the sheet and the wallet setup for Lightning and payment targets. Scruple eCash joins them in a later release (D187).
 
 - **The word is "Zap"**, for Lightning and for Scruple. Paying a payment target is "Pay", because Satori can't see it happen.
 - **Tabs:** Lightning, Scruple and Other, showing only the ones this person can take. With one, there are no tabs. The first that can be used right away opens first.
