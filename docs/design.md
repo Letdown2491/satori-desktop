@@ -186,6 +186,19 @@ If a reply was opened, it starts at the top of the screen with earlier posts abo
 - **Video:** the play button, time and controls sit over the video, and fade after two seconds of playing. Both apps keep a video's size fixed while it loads (#113). Desktop moved its controls from under the video in 0.20 (#99): they show while the pointer moves over a playing video, and its full screen keeps the video playing where it was.
 - **Alt text:** an "ALT" badge on images that have it, which opens the description.
 
+## Zaps and wallets
+
+One sheet for every way to pay someone. Android has it first (satori-android 1.11.0). Desktop and web follow.
+
+- **The word is "Zap"**, for Lightning and for Scruple. Paying a payment target is "Pay", because Satori can't see it happen.
+- **Tabs:** Lightning, Scruple and Other, showing only the ones this person can take. With one, there are no tabs. The first that can be used right away opens first.
+- **The sheet:** who gets it, the tabs, the amount as a large number in the zap color that you can tap to type in, saved amounts with a pencil to edit them, a message with who can see the zap under it, and one button that says what it does: "Zap 10,000 grains". The balance and the fee sit under the button.
+- **Units:** sats for Lightning and grains for Scruple, with the XSL amount in small text. Never add the two together, and give each its own row in notifications.
+- **Other:** the person's payment targets as a list. One opens inside the sheet with its QR code. A Scruple address is called "Scruple on-chain" here, so it isn't mistaken for the Scruple tab.
+- **Without a wallet:** the tab says what is missing and has one button to set it up.
+- **The wallet screen:** Lightning (NWC) and Scruple can both be connected, with a tab each. Scruple has its balance, Send, Receive, recent payments and its settings.
+- **Setting up Scruple:** create a wallet or import 24 words, on one screen laid out like the NWC one. The words are hidden until asked for, and a reminder stays until they're saved. Always say who holds the money, that it's experimental, and that the words belong in one app at a time.
+
 ## Payment targets
 
 Someone's NIP-A3 payment targets (kind 10133) are their other ways to be paid, beside the zap address.
