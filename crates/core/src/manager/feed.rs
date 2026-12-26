@@ -1327,11 +1327,13 @@ mod tests {
         }
         assert_eq!(asked(), 0);
         // An ordinary search does ask, or the count above means nothing.
-        for mut rx in [f.core.search("hello".into()), f.core.find("hello".into())] {
-            let before = asked();
-            while rx.recv().await.is_some() {}
-            assert!(asked() > before);
-        }
+        let mut rx = f.core.search("hello".into());
+        while rx.recv().await.is_some() {}
+        let after_search = asked();
+        assert!(after_search > 0);
+        let mut rx = f.core.find("hello".into());
+        while rx.recv().await.is_some() {}
+        assert!(asked() > after_search);
         finish(f.core, f.active).await;
     }
 

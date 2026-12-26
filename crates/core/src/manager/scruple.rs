@@ -1371,16 +1371,22 @@ mod tests {
         mock.seed((0..queue::MAX + 20).map(|i| fake(i, now - 100)));
         mock.seed([real.clone()]);
         other.seed([fake(9_999, now - 1_000_000)]);
+        // Only these two. The pool also has public relays, which may be down.
+        let ours = [url.clone(), other.url()];
+        let all_read = || {
+            let past = core.scruple.past.lock();
+            ours.iter().all(|u| past.get(u).is_some_and(|p| p.is_done))
+        };
         // On a busy computer an answer can come too late, and is asked for
         // again in the next round.
         for _ in 0..5 {
             core.scruple_round(&mut None, None).await;
-            if core.scruple.past.lock().values().all(|p| p.is_done) {
+            if all_read() {
                 break;
             }
         }
         assert_eq!(core.claimed_grains(&real.id), Some(4_999));
-        assert!(core.scruple.past.lock().values().all(|p| p.is_done));
+        assert!(all_read());
 
         // One that took days to deliver comes with its old date.
         let late = zap_for(core.scruple(), &active.me, &bob_keys, &bob, 200_000).await;
