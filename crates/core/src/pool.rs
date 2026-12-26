@@ -1685,17 +1685,24 @@ impl PublishReport {
     }
 }
 
-/// The SDK's own reasons for getting no answer. Anything else is the
-/// relay's.
+/// The SDK's own reasons for getting no answer, and ours. Anything else is
+/// the relay's.
 pub fn silent(reason: &str) -> bool {
-    [
-        "timeout",
-        "relay not connected",
-        "relay is initialized but not ready",
-        "premature exit",
-        "can't send message to the transport dispatcher",
-    ]
-    .contains(&reason)
+    let is_unknown = reason.starts_with("relay '") && reason.ends_with("' not found");
+    is_unknown
+        || [
+            "relay not found",
+            "relay banned",
+            "write actions are disabled",
+            "shutdown",
+            "sent, no OK",
+            "timeout",
+            "relay not connected",
+            "relay is initialized but not ready",
+            "premature exit",
+            "can't send message to the transport dispatcher",
+        ]
+        .contains(&reason)
 }
 
 /// The publish gate (WS2, issue #4): the outgoing half of the chokepoint.
@@ -1735,6 +1742,21 @@ pub fn clean_reason(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Giving up on a zap erases its token, so only a relay's own words
+    /// count as an answer.
+    #[test]
+    fn our_own_errors_are_not_a_relays_answer() {
+        for ours in [
+            "timeout",
+            "sent, no OK",
+            "relay 'wss://a.example' not found",
+        ] {
+            assert!(silent(ours), "{ours}");
+        }
+        assert!(!silent("blocked: not allowed"));
+        assert!(!silent("invalid: event not found"));
+    }
 
     /// Any 32-byte value; a throwaway test key, never an identity.
     const TEST_HEX: &str = "e1d4a5b33a9d2f0c8b7e6f5a4d3c2b1a0918273645f4e3d2c1b0a99887766554";

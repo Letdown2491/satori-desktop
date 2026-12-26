@@ -186,6 +186,41 @@ async fn a_copy_with_more_in_it_cannot_block_a_zap() {
     assert_eq!((got.amount, got.person), (9_999, Some(a)));
 }
 
+/// The secret is public in every zap. Someone can pay a little with the same
+/// one and be claimed first, and the real zap still has to be collected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_payment_with_the_same_secret_does_not_hide_a_zap() {
+    let _env = EnvGuard::new("scruple-same-secret");
+    let mint = TestMint::start(17).await;
+    let ((alice, a), (bob, b)) = tokio::join!(new_wallet(&mint), new_wallet(&mint));
+    let (eve, _) = new_wallet(&mint).await;
+    tokio::join!(mint.fund(&alice, 50_000), mint.fund(&eve, 50_000));
+    let paid = alice.lock_zap(order(&a, &b, config_of(&bob), 10_000));
+    let zap = arrives(&paid.await.unwrap());
+    let secret = TokenV1::decode_string(&zap.token).unwrap().notes[0].secret;
+    let small = eve
+        .pay_with_secret(100, &config_of(&bob).key, secret)
+        .await
+        .unwrap();
+    let got = bob.claim(copy_of(&zap, small)).await.unwrap().unwrap();
+    assert_eq!((got.amount, got.person), (99, None));
+    let got = bob.claim(zap).await.unwrap().unwrap();
+    assert_eq!((got.amount, got.person), (9_999, Some(a)));
+    assert_eq!(bob.state().balance, 9_999 + 99);
+}
+
+/// Nobody knows whether money left, so nobody is told to try again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_while_paying_is_not_called_a_failure() {
+    let _env = EnvGuard::new("scruple-crash");
+    let mint = TestMint::start(18).await;
+    let (wallet, _) = new_wallet(&mint).await;
+    let crashed = wallet.panic_while_paying().await.unwrap_err();
+    assert_eq!(crashed, Problem::Unfinished);
+    assert!(crashed.is_paid());
+    wallet.refresh().await.unwrap();
+}
+
 /// Made-up zaps that don't fit in the wallet never reach the mint.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_zap_that_does_not_fit_costs_nothing() {

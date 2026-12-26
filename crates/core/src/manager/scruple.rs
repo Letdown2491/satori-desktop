@@ -31,6 +31,9 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// for this long.
 const TRY_ELSEWHERE_EVERY: Duration = Duration::from_secs(30 * 60);
 const KEEP_TRYING_SECS: u64 = 7 * 24 * 60 * 60;
+/// How often each relay is asked for zaps that came late, and how late.
+const ASK_AGAIN_SECS: u64 = 30 * 60;
+const DELIVERED_LATE_SECS: u64 = KEEP_TRYING_SECS + 24 * 60 * 60;
 const MAX_RELAYS: usize = 8;
 /// Each try uses up one of the wallet's counters, and a long run of unused
 /// ones can hide money from the next import.
@@ -50,6 +53,9 @@ const MAX_IN_A_SECOND: usize = 5_000;
 /// How far back one relay has been asked for zaps.
 #[derive(Clone, Copy)]
 struct Past {
+    began: u64,
+    /// The first time, everything is asked for.
+    since: Option<u64>,
     until: u64,
     pages: usize,
     is_done: bool,
@@ -718,11 +724,19 @@ impl Core {
         let relays = active.pool.read_relays();
         let ask = relays.iter().map(|url| async move {
             let known = self.scruple.past.lock().get(url).copied();
-            let mut past = known.unwrap_or_else(|| Past {
+            let from = |since| Past {
+                began: now_secs(),
+                since,
                 until: now_secs() + queue::MAX_AHEAD_SECS,
                 pages: 0,
                 is_done: false,
-            });
+            };
+            let mut past = known.unwrap_or_else(|| from(None));
+            // A zap that was hard to deliver can come up to a week after its
+            // date, and nobody announces those.
+            if past.is_done && now_secs().saturating_sub(past.began) >= ASK_AGAIN_SECS {
+                past = from(Some(past.began.saturating_sub(DELIVERED_LATE_SECS)));
+            }
             if past.is_done || (known.is_some() && !active.pool.is_connected(url).await) {
                 return;
             }
@@ -731,7 +745,11 @@ impl Core {
                 active.pool.fetch_answered(relay, filter, QUERY_BUDGET)
             };
             for _ in 0..MAX_PAGES {
-                let got = fetch(incoming_filter(&me, past.until)).await;
+                let mut filter = incoming_filter(&me, past.until);
+                if let Some(since) = past.since {
+                    filter = filter.since(Timestamp::from(since));
+                }
+                let got = fetch(filter).await;
                 if got.answered == 0 {
                     break;
                 }
@@ -753,6 +771,7 @@ impl Core {
                     }
                     _ => past.is_done = true,
                 }
+                past.is_done |= past.since.is_some_and(|since| past.until < since);
                 if past.is_done {
                     break;
                 }
@@ -1362,6 +1381,22 @@ mod tests {
         }
         assert_eq!(core.claimed_grains(&real.id), Some(4_999));
         assert!(core.scruple.past.lock().values().all(|p| p.is_done));
+
+        // One that took days to deliver comes with its old date.
+        let late = zap_for(core.scruple(), &active.me, &bob_keys, &bob, 200_000).await;
+        mock.seed([late.clone()]);
+        core.scruple_round(&mut None, None).await;
+        assert_eq!(core.claimed_grains(&late.id), None);
+        for past in core.scruple.past.lock().values_mut() {
+            past.began -= ASK_AGAIN_SECS;
+        }
+        for _ in 0..5 {
+            core.scruple_round(&mut None, None).await;
+            if core.claimed_grains(&late.id).is_some() {
+                break;
+            }
+        }
+        assert_eq!(core.claimed_grains(&late.id), Some(4_999));
         finish(core, active).await;
     }
 

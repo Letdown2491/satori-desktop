@@ -29,9 +29,9 @@ use std::time::Duration;
 use futures_util::FutureExt as _;
 use parking_lot::Mutex;
 use scruple_cash_core::{
-    Hash32, LockDescriptor, MAX_SWAP_INPUTS, MeltSpeed, MeltState, MintQuoteState, Network,
-    P2pkLock, PK_LEN, TokenV1, compute_context_secret, compute_note_id, parse_address_for_network,
-    parse_mnemonic_24,
+    BEARER_LOCK_HASH, Hash32, LockDescriptor, MAX_SWAP_INPUTS, MeltSpeed, MeltState,
+    MintQuoteState, Network, P2pkLock, PK_LEN, TokenV1, compute_commitment, compute_context_secret,
+    compute_note_id, compute_nullifier, parse_address_for_network, parse_mnemonic_24,
 };
 use scruple_cash_wallet::{Wallet, WalletError, WalletNoteState, WalletStore};
 use tokio::sync::watch;
@@ -483,7 +483,7 @@ impl Wallets {
     /// recipient. The record has the token, and stays open until
     /// [`Wallets::mark_delivered`].
     pub async fn lock_zap(&self, order: ZapOrder) -> Result<Record> {
-        self.work(true, move |job, slot| {
+        self.pay(move |job, slot| {
             Box::pin(async move {
                 if job.account.pubkey != order.account {
                     return Err(Problem::NoWallet);
@@ -561,11 +561,39 @@ impl Wallets {
 
     // --- eCash, deposits and withdrawals ---------------------------------------
 
+    /// What someone can do who read `secret` in another person's zap.
+    #[cfg(test)]
+    pub async fn pay_with_secret(&self, amount: u64, key: &str, secret: Hash32) -> Result<String> {
+        let key = unhex(key).and_then(|k| k.try_into().ok()).unwrap();
+        self.pay(move |job, slot| {
+            Box::pin(async move {
+                let open = job.opened(slot).await?;
+                let (fed, _) = open.mint(&open.mints()[0].id)?;
+                let lock = LockDescriptor::P2pk(P2pkLock {
+                    receiver_pk: key,
+                    locktime: 0,
+                    refund_pk: [0; PK_LEN],
+                });
+                let sent = open
+                    .wallet
+                    .send_with_lock_and_secret(&fed, amount, "", Some(lock), Some(secret))
+                    .await;
+                Ok(sent.map_err(problem_of)?.token)
+            })
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub async fn panic_while_paying(&self) -> Result<()> {
+        self.pay(|_, _| Box::pin(async { panic!("a test") })).await
+    }
+
     /// eCash anyone can redeem, to hand over outside Nostr. It stays in the
     /// records until then.
     pub async fn send_token(&self, amount: u64, mint_id: &str) -> Result<Record> {
         let mint_id = mint_id.to_string();
-        self.work(true, move |job, slot| {
+        self.pay(move |job, slot| {
             Box::pin(async move {
                 let open = job.opened(slot).await?;
                 let sent = open.send_token(amount, &mint_id).await;
@@ -619,7 +647,7 @@ impl Wallets {
             return Err(Problem::BadAddress);
         }
         let (address, mint_id) = (address.trim().to_string(), mint_id.to_string());
-        self.work(true, move |job, slot| {
+        self.pay(move |job, slot| {
             Box::pin(async move {
                 let open = job.opened(slot).await?;
                 let sent = open.withdraw(address, amount, &mint_id).await;
@@ -640,9 +668,27 @@ impl Wallets {
         rt.spawn(work)
     }
 
-    /// Runs `work` on the current wallet, one at a time. It carries on if the
-    /// caller goes away.
     async fn work<T, F>(&self, online: bool, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a Job, &'a mut Option<Open>) -> Work<'a, T> + Send + 'static,
+    {
+        self.work_or(Problem::Other, online, work).await
+    }
+
+    /// Like `work`, for what takes money out. If it panics, nobody knows
+    /// whether that happened, so nothing may say "try again".
+    async fn pay<T, F>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a Job, &'a mut Option<Open>) -> Work<'a, T> + Send + 'static,
+    {
+        self.work_or(Problem::Unfinished, true, work).await
+    }
+
+    /// Runs `work` on the current wallet, one at a time. It carries on if the
+    /// caller goes away. `panicked` is the answer if it panics.
+    async fn work_or<T, F>(&self, panicked: Problem, online: bool, work: F) -> Result<T>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a Job, &'a mut Option<Open>) -> Work<'a, T> + Send + 'static,
@@ -681,11 +727,11 @@ impl Wallets {
                     // What's in memory may be half changed. The file isn't.
                     eprintln!("[scruple] an operation panicked; the wallet will be read again");
                     *slot = None;
-                    Err(Problem::Other)
+                    Err(panicked)
                 }
             }
         });
-        task.await.unwrap_or(Err(Problem::Other))
+        task.await.unwrap_or(Err(panicked))
     }
 
     /// Changes the records only.
@@ -1224,7 +1270,7 @@ impl Open {
         let [only] = &info.notes[..] else {
             return Err(Problem::SeveralNotes);
         };
-        let secret = only.secret;
+        let id = format!("token:{}", hex(&nullifier_of(&info.fed_id, only)?));
         let (note, _) = self.wallet.receive(token).await.map_err(problem_of)?;
         // One of our own tokens, taken back.
         let ours = self
@@ -1241,12 +1287,7 @@ impl Open {
         self.book.put(Record {
             fee: mint.fee,
             status: RecordStatus::Done,
-            ..Record::new(
-                format!("token:{}", hex(&compute_note_id(&secret))),
-                RecordKind::TokenReceived,
-                note.amount,
-                now_secs(),
-            )
+            ..Record::new(id, RecordKind::TokenReceived, note.amount, now_secs())
         })?;
         Ok(note.amount)
     }
@@ -1292,7 +1333,10 @@ impl Open {
         let [only] = &info.notes[..] else {
             return Ok(None);
         };
-        let note = hex(&compute_note_id(&only.secret));
+        let Ok(note) = nullifier_of(&info.fed_id, only) else {
+            return Ok(None);
+        };
+        let note = hex(&note);
         let has_note = |r: &&Record| r.note.as_deref() == Some(&*note);
         if let Some(old) = self.book.all().iter().find(has_note).cloned() {
             // Someone else's copy was claimed first. This one shows who
@@ -1660,6 +1704,21 @@ fn lock_of(note: &scruple_cash_core::CompactNote) -> Result<Option<LockDescripto
         .map(LockDescriptor::from_bytes)
         .transpose()
         .map_err(|_| Problem::BadToken)
+}
+
+/// What the mint knows the money by. The secret alone isn't enough: it can be
+/// read in every zap, and anyone can pay for another note with the same one.
+fn nullifier_of(fed: &Hash32, note: &scruple_cash_core::CompactNote) -> Result<Hash32> {
+    let lock = lock_of(note)?.map_or(BEARER_LOCK_HASH, |lock| lock.lock_hash());
+    let id = compute_note_id(&note.secret);
+    let commitment = compute_commitment(fed, note.tree_id, note.amount, &lock, &id)
+        .map_err(|_| Problem::BadToken)?;
+    Ok(compute_nullifier(
+        fed,
+        note.tree_id,
+        &commitment,
+        &note.secret,
+    ))
 }
 
 /// The grains in a token, or None if any part of it isn't `mine` for good. A

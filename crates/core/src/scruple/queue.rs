@@ -17,6 +17,8 @@ const MAX_KNOWN: usize = 3_000;
 /// several questions, and anyone can send zaps that fail.
 const MAX_FAILED: usize = 60;
 const FAILED_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// What was wrong may pass, but not at once.
+const SECOND_TRY_AFTER: Duration = Duration::from_secs(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Added {
@@ -31,6 +33,7 @@ struct Waiting {
     ev: Event,
     mint: String,
     tries: u32,
+    failed_at: Option<Instant>,
     /// There's no room for it in the wallet.
     is_held: bool,
     place: u64,
@@ -72,6 +75,7 @@ impl ZapQueue {
         let zap = Waiting {
             mint: mint.to_string(),
             tries: 0,
+            failed_at: None,
             is_held: false,
             place: self.next,
             ev,
@@ -103,7 +107,11 @@ impl ZapQueue {
     pub fn in_turn(&self, came: Option<EventId>, now: Instant) -> Vec<Event> {
         let is_calm = |w: &Waiting| self.failed_lately(&w.mint, now) < MAX_FAILED / 2;
         let came = came.filter(|id| self.waiting.get(id).is_some_and(is_calm));
-        let mut out: Vec<&Waiting> = self.waiting.values().collect();
+        let is_ready = |w: &&Waiting| {
+            let failed = w.failed_at.map(|at| now.duration_since(at));
+            failed.is_none_or(|ago| ago >= SECOND_TRY_AFTER)
+        };
+        let mut out: Vec<&Waiting> = self.waiting.values().filter(is_ready).collect();
         out.sort_by_key(|w| (Some(w.ev.id) != came, w.is_held, w.tries, w.place));
         out.into_iter().map(|w| w.ev.clone()).collect()
     }
@@ -144,6 +152,7 @@ impl ZapQueue {
         failures.retain(|at| now.duration_since(*at) < FAILED_WITHIN);
         failures.push(now);
         zap.tries += 1;
+        zap.failed_at = Some(now);
         if zap.tries >= 2 {
             self.waiting.remove(id);
         }
@@ -173,8 +182,11 @@ mod tests {
         let ev = zap(10);
         assert_eq!(q.add(ev.clone(), "a", 100), Added::New);
         assert_eq!(q.add(ev.clone(), "a", 100), Added::Known);
-        q.failed(&ev.id, Instant::now());
+        let now = Instant::now();
+        q.failed(&ev.id, now);
         assert_eq!(q.len(), 1);
+        assert!(q.in_turn(Some(ev.id), now).is_empty(), "not right away");
+        assert_eq!(q.in_turn(None, now + SECOND_TRY_AFTER).len(), 1);
         q.failed(&ev.id, Instant::now());
         assert!(q.is_empty());
         assert_eq!(q.add(ev, "a", 100), Added::Known, "it doesn't come back");
