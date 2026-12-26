@@ -5882,7 +5882,7 @@ dependencies = [
 
 [[package]]
 name = "satori-core"
-version = "0.21.2"
+version = "0.22.0"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -5920,7 +5920,7 @@ dependencies = [
 
 [[package]]
 name = "satori-gpui"
-version = "0.21.2"
+version = "0.22.0"
 dependencies = [
  "blurhash",
  "chrono",
