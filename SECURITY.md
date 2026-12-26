@@ -14,6 +14,7 @@ reproduction. You should get an acknowledgement within a few days.
 - The network guard: bypasses of relay screening, the consent ledger, the
   media/URI guards, or the SOCKS transport's fail-closed resolution.
 - Secret Service / keyring storage of session material.
+- Wallets and zaps: anything that loses, steals or hides money in the Scruple wallet or a zap, or leaks its 24 words, eCash tokens or the Lightning connection secret.
 - Anything that lets remote content (event fields, media URIs, NIP-46
   payloads) reach private addresses or exfiltrate data.
 
