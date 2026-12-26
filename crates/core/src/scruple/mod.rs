@@ -10,7 +10,7 @@
 //! joined, and never joins one because an event names it.
 //!
 //! Behind the `scruple` feature, because the wallet brings a prover and
-//! post-quantum signatures that satori-web doesn't build yet.
+//! post-quantum signatures that a build without the wallet can leave out.
 
 pub mod proto;
 pub mod queue;

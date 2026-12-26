@@ -43,8 +43,8 @@ scruple-cash-wallet = { workspace = true, optional = true }
 chacha20poly1305 = { version = "0.10", optional = true }
 
 [features]
-# Zaps and a wallet in Scruple eCash (D188). Desktop turns it on; satori-web
-# doesn't have it yet.
+# Zaps and a wallet in Scruple eCash (D188, D189). Desktop and satori-web
+# both turn it on.
 scruple = ["dep:scruple-cash-core", "dep:scruple-cash-wallet", "dep:chacha20poly1305"]
 # NIP-07 signing through a browser, for satori-web (D155, #132). Desktop
 # never enables it (D17).

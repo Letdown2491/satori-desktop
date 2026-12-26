@@ -189,7 +189,7 @@ If a reply was opened, it starts at the top of the screen with earlier posts abo
 
 ## Zaps and wallets
 
-One sheet for every way to pay someone. Android has it first, in 1.11.0, and ships without waiting. Desktop 0.22 brings all of it (D188). Web 0.13.0 brings the sheet and the wallet setup for Lightning and payment targets, and Scruple eCash in a later release (D187).
+One sheet for every way to pay someone. Android has it first, in 1.11.0, and ships without waiting. Desktop 0.22 brings all of it (D188). Web 0.13.0 brings all of it too (D189), with the wallet kept on your server, so its words say "this server" where the others say "this computer" or "this phone".
 
 - **The word is "Zap"**, for Lightning and for Scruple. Paying a payment target is "Pay", because Satori can't see it happen.
 - **Tabs:** Lightning, Scruple and Other, showing only the ones this person can take. With one, there are no tabs. The first that can be used right away opens first.
