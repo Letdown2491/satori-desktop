@@ -2,6 +2,7 @@
 //! they must not keep out real ones.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use nostr::prelude::*;
 
@@ -12,6 +13,10 @@ pub const MAX: usize = 300;
 pub const MAX_AHEAD_SECS: u64 = 60 * 60;
 /// How many zaps are remembered, so each is tried once.
 const MAX_KNOWN: usize = 3_000;
+/// How many claims may fail in this time at each mint. Each asks the mint
+/// several questions, and anyone can send zaps that fail.
+const MAX_FAILED: usize = 60;
+const FAILED_WITHIN: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Added {
@@ -37,6 +42,8 @@ pub struct ZapQueue {
     known: HashSet<EventId>,
     order: VecDeque<EventId>,
     next: u64,
+    /// By mint, when claims failed.
+    failures: HashMap<String, Vec<Instant>>,
 }
 
 impl ZapQueue {
@@ -91,8 +98,11 @@ impl ZapQueue {
     }
 
     /// The order to claim them in: the one that just `came`, then whoever has
-    /// waited longest. Later ones, however many, never get in front.
-    pub fn in_turn(&self, came: Option<EventId>) -> Vec<Event> {
+    /// waited longest. After many failures the one that came waits too, or a
+    /// stream of made-up ones would always be first.
+    pub fn in_turn(&self, came: Option<EventId>, now: Instant) -> Vec<Event> {
+        let is_calm = |w: &Waiting| self.failed_lately(&w.mint, now) < MAX_FAILED / 2;
+        let came = came.filter(|id| self.waiting.get(id).is_some_and(is_calm));
         let mut out: Vec<&Waiting> = self.waiting.values().collect();
         out.sort_by_key(|w| (Some(w.ev.id) != came, w.is_held, w.tries, w.place));
         out.into_iter().map(|w| w.ev.clone()).collect()
@@ -114,11 +124,25 @@ impl ZapQueue {
         self.waiting.retain(|_, w| w.ev.created_at > at);
     }
 
+    fn failed_lately(&self, mint: &str, now: Instant) -> usize {
+        let is_recent = |at: &&Instant| now.duration_since(**at) < FAILED_WITHIN;
+        let failures = self.failures.get(mint).into_iter().flatten();
+        failures.filter(is_recent).count()
+    }
+
+    /// Whether too many claims failed at this mint to try another one now.
+    pub fn is_paused(&self, mint: &str, now: Instant) -> bool {
+        self.failed_lately(mint, now) >= MAX_FAILED
+    }
+
     /// It gets a second try, and that's it.
-    pub fn failed(&mut self, id: &EventId) {
+    pub fn failed(&mut self, id: &EventId, now: Instant) {
         let Some(zap) = self.waiting.get_mut(id) else {
             return;
         };
+        let failures = self.failures.entry(zap.mint.clone()).or_default();
+        failures.retain(|at| now.duration_since(*at) < FAILED_WITHIN);
+        failures.push(now);
         zap.tries += 1;
         if zap.tries >= 2 {
             self.waiting.remove(id);
@@ -149,9 +173,9 @@ mod tests {
         let ev = zap(10);
         assert_eq!(q.add(ev.clone(), "a", 100), Added::New);
         assert_eq!(q.add(ev.clone(), "a", 100), Added::Known);
-        q.failed(&ev.id);
+        q.failed(&ev.id, Instant::now());
         assert_eq!(q.len(), 1);
-        q.failed(&ev.id);
+        q.failed(&ev.id, Instant::now());
         assert!(q.is_empty());
         assert_eq!(q.add(ev, "a", 100), Added::Known, "it doesn't come back");
     }
@@ -172,21 +196,70 @@ mod tests {
         for i in 1..MAX as u64 {
             assert_eq!(q.add(zap(100 + i), "a", 10_000), Added::New);
         }
-        assert_eq!(q.in_turn(None)[0].id, first.id, "it came first");
+        assert_eq!(
+            q.in_turn(None, Instant::now())[0].id,
+            first.id,
+            "it came first"
+        );
         let late = zap(6_000);
         assert_eq!(q.add(late.clone(), "a", 10_000), Added::Full);
         assert_eq!(q.add(zap(6_001), "b", 10_000), Added::New, "its own room");
         // One that failed makes room, and doesn't come back.
-        let failed = q.in_turn(None)[5].clone();
-        q.failed(&failed.id);
+        let failed = q.in_turn(None, Instant::now())[5].clone();
+        q.failed(&failed.id, Instant::now());
         assert_eq!(q.add(late.clone(), "a", 10_000), Added::New);
-        assert!(q.in_turn(None).iter().all(|e| e.id != failed.id));
+        assert!(
+            q.in_turn(None, Instant::now())
+                .iter()
+                .all(|e| e.id != failed.id)
+        );
         assert_eq!(q.add(failed, "a", 10_000), Added::Known);
-        assert_eq!(q.in_turn(Some(late.id))[0].id, late.id);
+        assert_eq!(q.in_turn(Some(late.id), Instant::now())[0].id, late.id);
         // One that's held makes room too, and may come back.
         q.hold(&first.id);
         assert_eq!(q.add(zap(6_002), "a", 10_000), Added::New);
         assert!(!q.knows(&first.id));
+    }
+
+    /// 60 in 10 minutes, so a new fake every 5 seconds could take each try
+    /// that comes free.
+    #[test]
+    fn a_stream_of_made_up_zaps_does_not_keep_a_real_one_waiting() {
+        let mut q = ZapQueue::default();
+        let start = Instant::now();
+        let real = zap(1);
+        for i in 0..200 {
+            let now = start + Duration::from_secs(5 * i);
+            if i == 60 {
+                q.add(real.clone(), "a", 10_000);
+            }
+            let fake = zap(100 + i);
+            q.add(fake.clone(), "a", 10_000);
+            for ev in q.in_turn(Some(fake.id), now) {
+                if q.is_paused("a", now) {
+                    break;
+                }
+                if ev.id == real.id {
+                    return;
+                }
+                q.failed(&ev.id, now);
+            }
+        }
+        panic!("the real one never got its turn");
+    }
+
+    #[test]
+    fn failures_at_one_mint_leave_the_others_alone() {
+        let mut q = ZapQueue::default();
+        let now = Instant::now();
+        for i in 0..MAX_FAILED as u64 {
+            let fake = zap(i);
+            q.add(fake.clone(), "a", 10_000);
+            q.failed(&fake.id, now);
+        }
+        assert!(q.is_paused("a", now));
+        assert!(!q.is_paused("b", now));
+        assert!(!q.is_paused("a", now + FAILED_WITHIN));
     }
 
     #[test]
@@ -196,7 +269,7 @@ mod tests {
             q.add(zap(at), "a", 10);
         }
         q.remove_up_to(Timestamp::from(2));
-        assert_eq!(q.in_turn(None)[0].created_at.as_secs(), 3);
+        assert_eq!(q.in_turn(None, Instant::now())[0].created_at.as_secs(), 3);
         assert_eq!(q.len(), 1);
     }
 }

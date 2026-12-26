@@ -38,10 +38,6 @@ const MAX_SPENT_IN_A_ROW: usize = 30;
 /// A signer that took this long may have been overtaken by another app.
 const SLOW_SIGNER: Duration = Duration::from_secs(5);
 const MAX_SHOWN: usize = 200;
-/// How many claims may fail in this time. Each asks the mint several
-/// questions, and anyone can send zaps that fail.
-const MAX_FAILED: usize = 60;
-const FAILED_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// How many pages of [`queue::MAX`] zaps one round reads, from this computer
 /// and from each relay.
 const MAX_PAGES: usize = 10;
@@ -88,7 +84,6 @@ pub(super) struct Scruple {
     saved_until: Mutex<Option<u64>>,
     /// Mints that gave no answer in the last round.
     unreachable: Mutex<HashSet<String>>,
-    failures: Mutex<Vec<Instant>>,
     started: std::sync::atomic::AtomicBool,
 }
 
@@ -103,7 +98,6 @@ impl Scruple {
             past: Mutex::default(),
             saved_until: Mutex::default(),
             unreachable: Mutex::default(),
-            failures: Mutex::default(),
             started: Default::default(),
         }
     }
@@ -773,7 +767,7 @@ impl Core {
     async fn claim_waiting(&self, active: &Active, came: Option<EventId>) {
         let me = active.me();
         self.queue_zaps(active, came).await;
-        let events = self.scruple.unclaimed.lock().in_turn(came);
+        let events = self.scruple.unclaimed.lock().in_turn(came, Instant::now());
         let mut unreachable: HashSet<String> = HashSet::new();
         let mut problem = None;
         let mut spent_in_a_row = 0;
@@ -790,12 +784,8 @@ impl Core {
             if unreachable.contains(&mint) {
                 continue;
             }
-            {
-                let mut failures = self.scruple.failures.lock();
-                failures.retain(|at| at.elapsed() < FAILED_WITHIN);
-                if failures.len() >= MAX_FAILED {
-                    break;
-                }
+            if (self.scruple.unclaimed.lock()).is_paused(&mint, Instant::now()) {
+                continue;
             }
             match self.scruple().claim(zap).await {
                 Ok(record) => {
@@ -825,17 +815,12 @@ impl Core {
                         // The others from that mint would fail the same way.
                         Problem::Unreachable => {
                             unreachable.insert(mint);
-                            continue;
                         }
                         // It may fit once some of the money is spent.
-                        Problem::Full => {
-                            self.scruple.unclaimed.lock().hold(&ev.id);
-                            continue;
-                        }
+                        Problem::Full => self.scruple.unclaimed.lock().hold(&ev.id),
                         // Anything else gets a second try, in case it passes.
-                        _ => self.scruple.unclaimed.lock().failed(&ev.id),
+                        _ => (self.scruple.unclaimed.lock()).failed(&ev.id, Instant::now()),
                     }
-                    self.scruple.failures.lock().push(Instant::now());
                 }
             }
         }
